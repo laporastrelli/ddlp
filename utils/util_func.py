@@ -274,9 +274,11 @@ def nms_single(boxes, scores, iou_thresh=0.5, return_scores=False, remove_ind=No
     nms_indices = ops.nms(boxes.float(), scores, iou_thresh)
     # remove low scoring indices from nms output
     if remove_ind is not None:
-        # final_indices = [ind for ind in nms_indices if ind not in remove_ind]
-        final_indices = list(set(nms_indices.data.cpu().numpy()) - set(remove_ind))
-        # print(f'removed indices: {remove_ind}')
+        # Preserve torchvision NMS order (descending confidence) while removing
+        # low-score entries. Using set-difference here would scramble ordering.
+        remove_set = set(int(v) for v in np.asarray(remove_ind).reshape(-1).tolist())
+        kept_list = [int(v) for v in nms_indices.detach().cpu().tolist() if int(v) not in remove_set]
+        final_indices = torch.as_tensor(kept_list, dtype=torch.long, device=boxes.device)
     else:
         final_indices = nms_indices
     nms_boxes = boxes[final_indices]  # [n_bb_nms, 4]

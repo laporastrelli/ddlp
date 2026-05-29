@@ -653,7 +653,7 @@ class ObjectDLP(nn.Module):
                  use_resblock=False, scale_std=0.3, offset_std=0.2, obj_on_alpha=0.1, obj_on_beta=0.1,
                  use_correlation_heatmaps=False, enable_enc_attn=False, filtering_heuristic='variance',
                  use_depth=True, use_transparency=True, use_scale=True, fixed_scale_value=None,
-                 use_recentering=False):
+                 use_recentering=False, use_fg_derived_bg_mask=True, use_additive_composition=False):
         super(ObjectDLP, self).__init__()
         """
         cdim: channels of the input image (3...)
@@ -701,6 +701,8 @@ class ObjectDLP(nn.Module):
         self.use_transparency = use_transparency
         self.use_scale = use_scale
         self.use_recentering = use_recentering
+        self.use_fg_derived_bg_mask = use_fg_derived_bg_mask
+        self.use_additive_composition = use_additive_composition
         self.obj_patch_size = np.round(anchor_s * image_size).astype(int)
         # print(f'object patch size: {self.obj_patch_size}')
         self.cdim = cdim
@@ -752,6 +754,14 @@ class ObjectDLP(nn.Module):
     def init_weights(self):
         self.fg_module.init_weights()
         self.bg_module.init_weights()
+
+    def _compose_bg_fg(self, bg, dec_objects_trans, bg_mask):
+        if self.use_additive_composition:
+            return bg + dec_objects_trans
+        if self.use_fg_derived_bg_mask:
+            return bg_mask * bg + dec_objects_trans
+        # If FG-derived masks are disabled and additive is off, fall back to additive compositing.
+        return bg + dec_objects_trans
 
     def info(self):
         log_str = f'prior (patch) kp filtering: {self.n_kp_total} -> prior kp: {self.n_kp_prior}\n'
@@ -1027,14 +1037,19 @@ class ObjectDLP(nn.Module):
         z_offset = fg_dict['z_offset']
 
         # background
-        if bg_masks_from_fg:
-            with torch.no_grad():
-                fg_dec_out = self.fg_module.decode_all(z, z_features, z_obj_on, z_depth=z_depth, noisy=noisy,
-                                                       z_scale=z_scale)
-            bg_mask = fg_dec_out['bg_mask']
+        if self.use_fg_derived_bg_mask:
+            if bg_masks_from_fg:
+                with torch.no_grad():
+                    fg_dec_out = self.fg_module.decode_all(z, z_features, z_obj_on, z_depth=z_depth, noisy=noisy,
+                                                           z_scale=z_scale)
+                bg_mask = fg_dec_out['bg_mask']
+            else:
+                bg_mask = self.get_bg_mask_from_particle_glimpses(z, z_obj_on, mask_size=x.shape[-1])
+            bg_enc_mask = bg_mask
         else:
-            bg_mask = self.get_bg_mask_from_particle_glimpses(z, z_obj_on, mask_size=x.shape[-1])
-        bg_dict = self.bg_module.encode_all(x, bg_mask, deterministic)
+            bg_mask = torch.ones(z.shape[0], 1, x.shape[-1], x.shape[-1], device=x.device, dtype=x.dtype)
+            bg_enc_mask = None
+        bg_dict = self.bg_module.encode_all(x, bg_enc_mask, deterministic)
         mu_bg = bg_dict['mu_bg']
         logvar_bg = bg_dict['logvar_bg']
         z_bg = bg_dict['z_bg']
@@ -1059,10 +1074,13 @@ class ObjectDLP(nn.Module):
         dec_objects = fg_dict['dec_objects']
         dec_objects_trans = fg_dict['dec_objects_trans']
         alpha_masks = fg_dict['alpha_masks']
-        bg_mask = fg_dict['bg_mask']
+        if self.use_fg_derived_bg_mask:
+            bg_mask = fg_dict['bg_mask']
+        else:
+            bg_mask = torch.ones_like(fg_dict['bg_mask'])
         # background
         bg = self.bg_module.decode_all(z_bg)
-        rec = bg_mask * bg + dec_objects_trans
+        rec = self._compose_bg_fg(bg, dec_objects_trans, bg_mask)
         decoder_out = {'rec': rec, 'dec_objects': dec_objects, 'dec_objects_trans': dec_objects_trans,
                        'bg': bg, 'alpha_masks': alpha_masks}
 
@@ -1103,15 +1121,21 @@ class ObjectDLP(nn.Module):
         z_scale = fg_dict['z_scale']
 
         # decoder
-        bg_mask = fg_dict['bg_mask']
+        if self.use_fg_derived_bg_mask:
+            bg_mask = fg_dict['bg_mask']
+        else:
+            bg_mask = torch.ones_like(fg_dict['bg_mask'])
         dec_objects = fg_dict['dec_objects_original']
         dec_objects_trans = fg_dict['dec_objects']
         alpha_masks = fg_dict['alpha_masks']
 
-        if bg_masks_from_fg:
-            bg_enc_mask = bg_mask
+        if self.use_fg_derived_bg_mask:
+            if bg_masks_from_fg:
+                bg_enc_mask = bg_mask
+            else:
+                bg_enc_mask = self.get_bg_mask_from_particle_glimpses(z, z_obj_on, mask_size=x.shape[-1])
         else:
-            bg_enc_mask = self.get_bg_mask_from_particle_glimpses(z, z_obj_on, mask_size=x.shape[-1])
+            bg_enc_mask = None
         bg_dict = self.bg_module(x, bg_enc_mask, deterministic)
         mu_bg = bg_dict['mu_bg']
         logvar_bg = bg_dict['logvar_bg']
@@ -1120,7 +1144,7 @@ class ObjectDLP(nn.Module):
         bg = bg_dict['bg_rec']
 
         # stitch
-        rec = bg_mask * bg + dec_objects_trans
+        rec = self._compose_bg_fg(bg, dec_objects_trans, bg_mask)
 
         output_dict = {}
         output_dict['kp_p'] = kp_p
@@ -1328,7 +1352,8 @@ class ObjectDynamicsDLP(nn.Module):
                  timestep_horizon=10, enable_enc_attn=False, use_correlation_heatmaps=True,
                  use_resblock=False, scale_std=0.3, offset_std=0.2, obj_on_alpha=0.1, obj_on_beta=0.1, pint_layers=6,
                  pint_heads=8, pint_dim=256, filtering_heuristic='variance', use_depth=True,
-                 use_transparency=True, use_scale=True, fixed_scale_value=None, use_recentering=False):
+                 use_transparency=True, use_scale=True, fixed_scale_value=None, use_recentering=False,
+                 use_fg_derived_bg_mask=True, use_sequence_shared_bg=False, use_additive_composition=False):
         super(ObjectDynamicsDLP, self).__init__()
         """
         cdim: channels of the input image (3...)
@@ -1377,6 +1402,9 @@ class ObjectDynamicsDLP(nn.Module):
         self.use_transparency = use_transparency
         self.use_scale = use_scale
         self.use_recentering = use_recentering
+        self.use_fg_derived_bg_mask = use_fg_derived_bg_mask
+        self.use_sequence_shared_bg = use_sequence_shared_bg
+        self.use_additive_composition = use_additive_composition
         self.obj_patch_size = np.round(anchor_s * (image_size - 1)).astype(int)
         # print(f'object patch size: {self.obj_patch_size}')
         self.enable_enc_attn = enable_enc_attn
@@ -1443,6 +1471,50 @@ class ObjectDynamicsDLP(nn.Module):
     def init_weights(self):
         self.fg_module.init_weights()
         self.bg_module.init_weights()
+
+    def _shuffle_bg_latents_within_sequence(self, z_bg, batch_size, timestep_horizon):
+        """
+        Shuffle background latents along time for each sequence independently.
+        Input z_bg is flattened as [bs * T, bg_feat_dim].
+        """
+        if timestep_horizon <= 1:
+            return z_bg
+
+        z_bg_seq = z_bg.view(batch_size, timestep_horizon, *z_bg.shape[1:])
+        perm = torch.stack(
+            [torch.randperm(timestep_horizon, device=z_bg.device) for _ in range(batch_size)],
+            dim=0
+        )
+        gather_idx = perm
+        for _ in range(z_bg_seq.dim() - 2):
+            gather_idx = gather_idx.unsqueeze(-1)
+        gather_idx = gather_idx.expand_as(z_bg_seq)
+        z_bg_shuffled = torch.gather(z_bg_seq, dim=1, index=gather_idx)
+        return z_bg_shuffled.reshape_as(z_bg)
+
+    def _share_bg_latents_within_sequence(self, z_bg, batch_size, timestep_horizon):
+        if timestep_horizon <= 1:
+            return z_bg
+        z_bg_seq = z_bg.view(batch_size, timestep_horizon, *z_bg.shape[1:])
+        z_bg_shared = z_bg_seq.mean(dim=1, keepdim=True).expand_as(z_bg_seq)
+        return z_bg_shared.reshape_as(z_bg)
+
+    def _prepare_bg_latents_for_reconstruction(self, z_bg, batch_size, timestep_horizon, apply_bg_shuffle=False):
+        if self.use_sequence_shared_bg:
+            return self._share_bg_latents_within_sequence(z_bg, batch_size, timestep_horizon)
+        if apply_bg_shuffle:
+            return self._shuffle_bg_latents_within_sequence(z_bg, batch_size, timestep_horizon)
+        return z_bg
+
+    def _compose_bg_fg(self, bg, dec_objects_trans, bg_mask):
+        if self.use_additive_composition:
+            return bg + dec_objects_trans
+        if self.use_fg_derived_bg_mask:
+            return bg_mask * bg + dec_objects_trans
+        # If FG-derived masks are disabled and additive is off, fall back to additive compositing.
+        return bg + dec_objects_trans
+
+    def reset_prior(self):
         self.fg_module.prior.reset_parameters()
 
     def info(self):
@@ -1661,10 +1733,13 @@ class ObjectDynamicsDLP(nn.Module):
         dec_objects = fg_dict['dec_objects']
         dec_objects_trans = fg_dict['dec_objects_trans']
         alpha_masks = fg_dict['alpha_masks']
-        bg_mask = fg_dict['bg_mask']
+        if self.use_fg_derived_bg_mask:
+            bg_mask = fg_dict['bg_mask']
+        else:
+            bg_mask = torch.ones_like(fg_dict['bg_mask'])
         # background
         bg = self.bg_module.decode_all(z_bg)
-        rec = bg_mask * bg + dec_objects_trans
+        rec = self._compose_bg_fg(bg, dec_objects_trans, bg_mask)
         decoder_out = {'rec': rec, 'dec_objects': dec_objects, 'dec_objects_trans': dec_objects_trans,
                        'bg': bg, 'alpha_masks': alpha_masks}
 
@@ -1694,19 +1769,27 @@ class ObjectDynamicsDLP(nn.Module):
         z_scale = fg_dict['z_scale']
 
         # decoder
-        bg_mask = fg_dict['bg_mask']
+        if self.use_fg_derived_bg_mask:
+            bg_mask = fg_dict['bg_mask']
+        else:
+            bg_mask = torch.ones_like(fg_dict['bg_mask'])
         dec_objects_trans = fg_dict['dec_objects']
 
-        if bg_masks_from_fg:
-            bg_enc_mask = bg_mask
+        if self.use_fg_derived_bg_mask:
+            if bg_masks_from_fg:
+                bg_enc_mask = bg_mask
+            else:
+                bg_enc_mask = self.get_bg_mask_from_particle_glimpses(z, z_obj_on, mask_size=x_in.shape[-1])
         else:
-            bg_enc_mask = self.get_bg_mask_from_particle_glimpses(z, z_obj_on, mask_size=x_in.shape[-1])
+            bg_enc_mask = None
         bg_dict = self.bg_module(x_in, bg_enc_mask, deterministic)
-        z_bg = bg_dict['z_bg']
-        bg = bg_dict['bg_rec']
+        z_bg = self._prepare_bg_latents_for_reconstruction(
+            bg_dict['z_bg'], batch_size, timestep_horizon, apply_bg_shuffle=False
+        )
+        bg = self.bg_module.decode_all(z_bg)
 
         # stitch
-        rec = bg_mask * bg + dec_objects_trans
+        rec = self._compose_bg_fg(bg, dec_objects_trans, bg_mask)
         rec = rec.view(batch_size, -1, *rec.shape[1:])
 
         z_v = z.view(batch_size, timestep_horizon, *z.shape[1:])
@@ -2167,7 +2250,8 @@ class ObjectDynamicsDLP(nn.Module):
         return output_dict
 
     def forward(self, x, deterministic=False, bg_masks_from_fg=False, x_prior=None, warmup=False, noisy=False,
-                forward_dyn=True, train_enc_prior=True, num_static_frames=4, continuation_state=None):
+                forward_dyn=True, train_enc_prior=True, num_static_frames=4, continuation_state=None,
+                apply_bg_shuffle=False):
         # x: [bs, T + 1, ...]
         batch_size, timestep_horizon = x.size(0), x.size(1)
         # timestep_horizon = timestep_horizon - 1
@@ -2209,24 +2293,33 @@ class ObjectDynamicsDLP(nn.Module):
         z_scale = fg_dict['z_scale']
 
         # decoder
-        bg_mask = fg_dict['bg_mask']
+        if self.use_fg_derived_bg_mask:
+            bg_mask = fg_dict['bg_mask']
+        else:
+            bg_mask = torch.ones_like(fg_dict['bg_mask'])
         dec_objects = fg_dict['dec_objects_original']
         dec_objects_trans = fg_dict['dec_objects']
         alpha_masks = fg_dict['alpha_masks']
 
-        if bg_masks_from_fg:
-            bg_enc_mask = bg_mask
+        if self.use_fg_derived_bg_mask:
+            if bg_masks_from_fg:
+                bg_enc_mask = bg_mask
+            else:
+                bg_enc_mask = self.get_bg_mask_from_particle_glimpses(z, z_obj_on, mask_size=x_in.shape[-1])
         else:
-            bg_enc_mask = self.get_bg_mask_from_particle_glimpses(z, z_obj_on, mask_size=x_in.shape[-1])
+            bg_enc_mask = None
         bg_dict = self.bg_module(x_in, bg_enc_mask, deterministic)
         mu_bg = bg_dict['mu_bg']
         logvar_bg = bg_dict['logvar_bg']
         z_bg = bg_dict['z_bg']
         z_kp_bg = bg_dict['z_kp']
-        bg = bg_dict['bg_rec']
+        z_bg = self._prepare_bg_latents_for_reconstruction(
+            z_bg, batch_size, timestep_horizon, apply_bg_shuffle=apply_bg_shuffle
+        )
+        bg = self.bg_module.decode_all(z_bg)
 
         # stitch
-        rec = bg_mask * bg + dec_objects_trans
+        rec = self._compose_bg_fg(bg, dec_objects_trans, bg_mask)
 
         # dynamics - all but the last timestep
         if forward_dyn:

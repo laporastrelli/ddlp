@@ -77,5 +77,8 @@
   "use_transparency": false,
   "use_scale": false,
   "fixed_scale_value": 0.25,
-  "use_recentering": true
+  "use_recentering": true,
+  "use_bg_shuffle": false,
+  "bg_shuffle_prob": 1.0,
+  "bg_shuffle_start_epoch": 0
 }

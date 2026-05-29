@@ -71,6 +71,79 @@ def _load_checkpoint_into_model(model, checkpoint_path, device, strict=True):
     return checkpoint
 
 
+def _infer_checkpoint_stem_from_dir(checkpoint_dir):
+    """
+    Infer checkpoint file stem from output directory name.
+
+    Example:
+      280426_154701_threebody_ddlp_minimal_off_cnt_BIG_r3_t10_latent
+      -> threebody_ddlp_minimal_off_cnt_BIG_r3_t10_latent
+    """
+    checkpoint_dir_name = os.path.basename(os.path.normpath(checkpoint_dir))
+    parts = checkpoint_dir_name.split("_")
+    if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
+        return "_".join(parts[2:])
+    return checkpoint_dir_name
+
+
+def _resolve_checkpoint_path(checkpoint_dir, checkpoint_name):
+    """
+    Resolve checkpoint path across full/minimal DDLP naming conventions.
+    """
+    saves_dir = os.path.join(checkpoint_dir, "saves")
+    if not os.path.isdir(saves_dir):
+        raise FileNotFoundError(f"Checkpoint saves directory not found: {saves_dir}")
+
+    checkpoint_stem = _infer_checkpoint_stem_from_dir(checkpoint_dir)
+    if checkpoint_stem == "":
+        raise ValueError(f"Could not infer checkpoint stem from directory: {checkpoint_dir!r}")
+
+    checkpoint_name_str = None if checkpoint_name is None else str(checkpoint_name).strip()
+    checkpoint_name_lc = None if checkpoint_name_str is None else checkpoint_name_str.lower()
+
+    if checkpoint_name is None:
+        candidate_names = [f"{checkpoint_stem}.pth"]
+    elif checkpoint_name_lc in {"latest", "last", "final"}:
+        # Canonical "latest" training save is usually <stem>.pth.
+        candidate_names = [f"{checkpoint_stem}.pth"]
+    elif checkpoint_name_lc.endswith(".pth"):
+        candidate_names = [checkpoint_name_str]
+    elif "best" in checkpoint_name_lc:
+        candidate_names = [
+            f"{checkpoint_stem}_best_lpips.pth",
+            f"{checkpoint_stem}_best.pth",
+            f"{checkpoint_name_str}.pth",
+        ]
+    else:
+        candidate_names = [checkpoint_name_str, f"{checkpoint_name_str}.pth"]
+
+    # De-duplicate while preserving order
+    candidate_names = list(dict.fromkeys(candidate_names))
+    for name in candidate_names:
+        candidate_path = os.path.join(saves_dir, name)
+        if os.path.exists(candidate_path):
+            return candidate_path
+
+    # If user requested "latest" explicitly and canonical save is missing,
+    # fallback to the most recently modified checkpoint in saves/.
+    if checkpoint_name_lc in {"latest", "last", "final"}:
+        available_pth_paths = [
+            os.path.join(saves_dir, f) for f in os.listdir(saves_dir) if f.endswith(".pth")
+        ]
+        if len(available_pth_paths) > 0:
+            latest_path = max(available_pth_paths, key=lambda p: os.path.getmtime(p))
+            return latest_path
+
+    available_pths = sorted([f for f in os.listdir(saves_dir) if f.endswith(".pth")])
+    raise FileNotFoundError(
+        "Checkpoint file not found.\n"
+        f"  checkpoint_dir: {checkpoint_dir}\n"
+        f"  searched in:   {saves_dir}\n"
+        f"  tried names:   {candidate_names}\n"
+        f"  available:     {available_pths}"
+    )
+
+
 #####################################################################################
 def create_pred_only_trajectory_videos(video_data_list, save_dir='./', mode='valid'):
     """
@@ -1701,6 +1774,29 @@ def evaluate_noisy_gt_reference_metrics(
 #####################################################################################
 
 #####################################################################################
+def _resolve_mode_filtering_report_path(report_path, mode, filename_suffix=None):
+    """Expand a base report path into a split-specific report filename."""
+    mode_tag = str(mode).strip().lower()
+    mode_tag = "".join(ch if ch.isalnum() else "_" for ch in mode_tag).strip("_")
+    if mode_tag == "":
+        mode_tag = "unknown"
+    suffix_tag = None
+    if filename_suffix is not None:
+        suffix_tag = str(filename_suffix).strip().lower()
+        suffix_tag = "".join(ch if ch.isalnum() else "_" for ch in suffix_tag).strip("_")
+        if suffix_tag == "":
+            suffix_tag = None
+
+    report_root, report_name = os.path.split(report_path)
+    report_stem, report_ext = os.path.splitext(report_name)
+    if report_ext.lower() != ".json":
+        report_stem = report_name
+        report_ext = ".json"
+    if suffix_tag is None:
+        return os.path.join(report_root, f"{report_stem}_{mode_tag}{report_ext}")
+    return os.path.join(report_root, f"{report_stem}_{mode_tag}_{suffix_tag}{report_ext}")
+
+
 def _update_filtering_report_json(
     report_path,
     mode,
@@ -1709,17 +1805,26 @@ def _update_filtering_report_json(
     kept,
     filtered_ids,
     filtered_details,
+    filtering_method=None,
+    filtering_method_description=None,
+    filename_suffix=None,
 ):
-    """Write or update filtering report JSON at a shared path."""
+    """Write or update filtering report JSON for a specific dataset split."""
     if report_path is None:
         return
 
-    os.makedirs(os.path.dirname(report_path), exist_ok=True)
+    mode_report_path = _resolve_mode_filtering_report_path(
+        report_path,
+        mode,
+        filename_suffix=filename_suffix,
+    )
+
+    os.makedirs(os.path.dirname(mode_report_path), exist_ok=True)
 
     payload = {}
-    if os.path.exists(report_path):
+    if os.path.exists(mode_report_path):
         try:
-            with open(report_path, "r") as f:
+            with open(mode_report_path, "r") as f:
                 payload = json.load(f)
             if not isinstance(payload, dict):
                 payload = {}
@@ -1729,7 +1834,7 @@ def _update_filtering_report_json(
     payload.setdefault("schema_version", "1.0")
     payload.setdefault("modes", {})
     payload["last_updated_utc"] = time_module.strftime("%Y-%m-%dT%H:%M:%SZ", time_module.gmtime())
-    payload["modes"][mode] = {
+    mode_payload = {
         "extraction_method": extraction_method,
         "total_trajectories_seen": int(total_seen),
         "kept_trajectories": int(kept),
@@ -1738,11 +1843,16 @@ def _update_filtering_report_json(
         "filtered_fraction": float(len(filtered_ids) / max(total_seen, 1)),
         "filtered_trajectories": filtered_details,
     }
+    if filtering_method is not None:
+        mode_payload["filtering_method"] = str(filtering_method)
+    if filtering_method_description is not None:
+        mode_payload["filtering_method_description"] = str(filtering_method_description)
+    payload["modes"][mode] = mode_payload
 
-    with open(report_path, "w") as f:
+    with open(mode_report_path, "w") as f:
         json.dump(payload, f, indent=2)
 
-    print(f"Saved filtering report to: {report_path}")
+    print(f"Saved filtering report to: {mode_report_path}")
 
 #####################################################################################
 
@@ -2035,9 +2145,18 @@ def _encode_sequence_model(sequence_model, x, config, label="model"):
     """Run DDLP temporal encoding and return outputs shaped [B,T,...]."""
     T = x.shape[1]
     timestep_horizon = config['timestep_horizon']
+    num_static_frames = int(config.get('num_static_frames', 4))
+    train_enc_prior = bool(config.get('train_enc_prior', True))
 
     if T <= timestep_horizon:
-        raw_output = sequence_model(x, x_prior=x, deterministic=True, forward_dyn=True)
+        raw_output = sequence_model(
+            x,
+            x_prior=x,
+            deterministic=True,
+            forward_dyn=True,
+            train_enc_prior=train_enc_prior,
+            num_static_frames=num_static_frames,
+        )
         return _reshape_sequence_model_output(raw_output, sequence_model, x)
 
     print(f"Autoregressive encoding ({label}): {T} frames in chunks of {timestep_horizon}")
@@ -2073,6 +2192,8 @@ def _encode_sequence_model(sequence_model, x, config, label="model"):
             x_prior=x_prior_chunk.contiguous(),
             deterministic=True,
             forward_dyn=True,
+            train_enc_prior=train_enc_prior,
+            num_static_frames=num_static_frames,
             continuation_state=continuation_state,
         )
         all_outputs.append(chunk_output)
@@ -2391,10 +2512,6 @@ def video_to_trajectory(
         raise ValueError(
             "latent_position_variant='both' with visualize_trajectories=True is supported only for extraction_method='latent'."
         )
-    if evaluate_latent_alignment and filtering_report_path is not None:
-        print("[INFO] evaluate_latent_alignment=True: disabling filtering_report.json output.")
-        filtering_report_path = None
-
     noisy_gt_reference_only = (
         evaluate_noisy_gt_reference
         and (not evaluate_latent_alignment)
@@ -2569,8 +2686,12 @@ def video_to_trajectory(
     all_coordinates = []  # To store predicted coordinates for all videos in the batch for trajectory plotting
     all_coordinates_smoothed = []  # To store smoothed predicted coordinates for all videos in the batch for trajectory plotting
     all_coordinates_recentered = []  # secondary coordinates for latent_position_variant='both'
+    all_coordinates_strict = []  # latent trajectories kept by the strict encoding-failure filter
+    all_coordinates_recentered_strict = []
     gt_coordinates = []  # To store ground-truth coordinates for latent alignment evaluation
+    gt_coordinates_strict = []
     gt_raw_physical_coordinates = []  # Raw physical GT in [y,x] order for optional latent alignment metrics
+    gt_raw_physical_coordinates_strict = []
     all_frame_mse_per_video = []  # frame-wise reconstruction MSE, list of [T]
     nonlinear_probe_nominal = {"p": [], "s": [], "d": [], "tau": [], "feat": []}
     nonlinear_probe_recentered = {"p": [], "s": [], "d": [], "tau": [], "feat": []}
@@ -2585,10 +2706,30 @@ def video_to_trajectory(
     kept_trajectories = 0
     filtered_trajectory_ids = []
     filtered_trajectory_details = []
+    strict_kept_trajectories = 0
+    strict_filtered_trajectory_ids = []
+    strict_filtered_trajectory_details = []
 
-    def _register_filtered_trajectory(trajectory_id, batch_idx, video_idx, reason, gt_n_particles, detected_counts, first_faulty_t=None):
-        filtered_trajectory_ids.append(int(trajectory_id))
-        filtered_trajectory_details.append({
+    current_filtering_method = (
+        "latent_anchor_frame_or_temporal_topk_fallback"
+        if extraction_method == 'latent'
+        else "bbox_strict_all_timesteps_detection_count"
+    )
+    current_filtering_description = (
+        "For latent extraction, select slots from the strongest frame with enough NMS detections; "
+        "if none exists, fall back to temporal mean top-k when enough model slots exist."
+        if extraction_method == 'latent'
+        else "For bbox extraction, filter any trajectory with too few detections at any timestep."
+    )
+    strict_filtering_method = "latent_strict_any_timestep_nms_count_below_gt"
+    strict_filtering_description = (
+        "Filter any latent trajectory whose NMS particle count is below the GT object count "
+        "for at least one timestep; this is the same predicate used for encoding_failures/."
+    )
+
+    def _append_filter_detail(target_ids, target_details, trajectory_id, batch_idx, video_idx, reason, gt_n_particles, detected_counts, first_faulty_t=None):
+        target_ids.append(int(trajectory_id))
+        target_details.append({
             "trajectory_id": int(trajectory_id),
             "batch_idx": int(batch_idx),
             "video_idx_in_batch": int(video_idx),
@@ -2597,6 +2738,32 @@ def video_to_trajectory(
             "detected_particles_per_timestep": [int(v) for v in detected_counts],
             "first_faulty_timestep": None if first_faulty_t is None else int(first_faulty_t),
         })
+
+    def _register_filtered_trajectory(trajectory_id, batch_idx, video_idx, reason, gt_n_particles, detected_counts, first_faulty_t=None):
+        _append_filter_detail(
+            filtered_trajectory_ids,
+            filtered_trajectory_details,
+            trajectory_id,
+            batch_idx,
+            video_idx,
+            reason,
+            gt_n_particles,
+            detected_counts,
+            first_faulty_t=first_faulty_t,
+        )
+
+    def _register_strict_filtered_trajectory(trajectory_id, batch_idx, video_idx, reason, gt_n_particles, detected_counts, first_faulty_t=None):
+        _append_filter_detail(
+            strict_filtered_trajectory_ids,
+            strict_filtered_trajectory_details,
+            trajectory_id,
+            batch_idx,
+            video_idx,
+            reason,
+            gt_n_particles,
+            detected_counts,
+            first_faulty_t=first_faulty_t,
+        )
 
     def _get_diagnostic_frame_indices(total_timesteps, anchor_t, window_size):
         half_window = window_size // 2
@@ -2905,6 +3072,7 @@ def video_to_trajectory(
             batch_coordinates_recentered = []
             batch_gt_coordinates = []
             batch_gt_raw_physical_coordinates = []
+            batch_strict_keep_mask = []
             batch_latent_scale_raw = []
             batch_latent_depth_raw = []
             batch_latent_tau_raw = []
@@ -2949,6 +3117,17 @@ def video_to_trajectory(
                         nms_counts_per_t.append(len(idx_list))
                     failure_times = [t for t, c in enumerate(nms_counts_per_t) if c < gt_n_particles]
                     failure_time = failure_times[0] if len(failure_times) > 0 else None
+                    strict_trajectory_filtered = failure_time is not None
+                    if strict_trajectory_filtered:
+                        _register_strict_filtered_trajectory(
+                            trajectory_id=trajectory_id,
+                            batch_idx=batch_idx,
+                            video_idx=video_idx,
+                            reason='strict_insufficient_particles_any_timestep',
+                            gt_n_particles=gt_n_particles,
+                            detected_counts=nms_counts_per_t,
+                            first_faulty_t=failure_time,
+                        )
 
                     # Diagnostic visualizations for failure and non-failure cases (latent alignment mode only)
                     if (
@@ -3028,39 +3207,96 @@ def video_to_trajectory(
                         )
                         num_success_videos_plotted += 1
 
-                    # Strict filtering across all timesteps:
-                    # if ANY timestep has fewer detected particles than GT, drop trajectory.
-                    if failure_time is not None:
-                        print(
-                            f"  [FILTER] Video {video_idx} (trajectory_id={trajectory_id}) skipped: "
-                            f"detected<{gt_n_particles} at t={failure_time}."
-                        )
-                        _register_filtered_trajectory(
-                            trajectory_id=trajectory_id,
-                            batch_idx=batch_idx,
-                            video_idx=video_idx,
-                            reason='insufficient_particles_any_timestep',
-                            gt_n_particles=gt_n_particles,
-                            detected_counts=nms_counts_per_t,
-                            first_faulty_t=failure_time,
-                        )
-                        continue
+                    # For minimal-latent checkpoints, per-frame NMS counts can transiently dip
+                    # below GT cardinality even when the trajectory is still usable. We therefore
+                    # select particle indices from the strongest available frame instead of
+                    # requiring detected>=GT for every timestep.
+                    n_slots = int(mu_tot_nominal.shape[2])
+                    candidate_frames = [t for t, c in enumerate(nms_counts_per_t) if c >= gt_n_particles]
+                    selection_source = None
+                    anchor_t = None
 
-                    filtered_indices = nms_indices_per_t[0]  # [K] selected particle indices from first frame
+                    if len(candidate_frames) > 0:
+                        # Prefer frames with more detected slots; tie-break by higher mean score.
+                        anchor_t = max(
+                            candidate_frames,
+                            key=lambda t: (
+                                int(nms_counts_per_t[t]),
+                                float(bb_scores[video_idx, t].mean().item()),
+                            ),
+                        )
+                        candidate_indices = list(nms_indices_per_t[anchor_t])
+                        if len(candidate_indices) > gt_n_particles:
+                            ranked = sorted(
+                                candidate_indices,
+                                key=lambda idx: float(bb_scores[video_idx, anchor_t, idx].item()),
+                                reverse=True,
+                            )
+                            filtered_indices = ranked[:gt_n_particles]
+                        else:
+                            filtered_indices = candidate_indices[:gt_n_particles]
+                        selection_source = f"nms_anchor_t{anchor_t}"
+                    else:
+                        if n_slots < gt_n_particles:
+                            print(
+                                f"  [FILTER] Video {video_idx} (trajectory_id={trajectory_id}) skipped: "
+                                f"model has only {n_slots} latent slots, GT has {gt_n_particles} objects."
+                            )
+                            _register_filtered_trajectory(
+                                trajectory_id=trajectory_id,
+                                batch_idx=batch_idx,
+                                video_idx=video_idx,
+                                reason='insufficient_model_slots_vs_gt',
+                                gt_n_particles=gt_n_particles,
+                                detected_counts=nms_counts_per_t,
+                                first_faulty_t=failure_time,
+                            )
+                            if not strict_trajectory_filtered:
+                                _register_strict_filtered_trajectory(
+                                    trajectory_id=trajectory_id,
+                                    batch_idx=batch_idx,
+                                    video_idx=video_idx,
+                                    reason='insufficient_model_slots_vs_gt',
+                                    gt_n_particles=gt_n_particles,
+                                    detected_counts=nms_counts_per_t,
+                                    first_faulty_t=failure_time,
+                                )
+                            continue
+
+                        # Fallback: use globally strongest slots by temporal mean score.
+                        slot_strength = bb_scores[video_idx].mean(dim=0)  # [n_slots]
+                        topk = torch.topk(slot_strength, k=gt_n_particles, largest=True).indices
+                        filtered_indices = topk.detach().cpu().tolist()
+                        selection_source = "score_topk_fallback"
+                        print(
+                            f"  [WARN] Video {video_idx} (trajectory_id={trajectory_id}): "
+                            "no frame had enough NMS detections; using top-k score fallback."
+                        )
+
                     if len(filtered_indices) != gt_n_particles:
                         print(
                             f"  [FILTER] Video {video_idx} (trajectory_id={trajectory_id}) skipped: "
-                            f"t=0 selected {len(filtered_indices)} particles, GT has {gt_n_particles}."
+                            f"selected {len(filtered_indices)} particles, GT has {gt_n_particles}."
                         )
                         _register_filtered_trajectory(
                             trajectory_id=trajectory_id,
                             batch_idx=batch_idx,
                             video_idx=video_idx,
-                            reason='t0_count_mismatch_gt',
+                            reason='selected_count_mismatch_gt',
                             gt_n_particles=gt_n_particles,
                             detected_counts=nms_counts_per_t,
-                            first_faulty_t=0,
+                            first_faulty_t=anchor_t if anchor_t is not None else failure_time,
                         )
+                        if not strict_trajectory_filtered:
+                            _register_strict_filtered_trajectory(
+                                trajectory_id=trajectory_id,
+                                batch_idx=batch_idx,
+                                video_idx=video_idx,
+                                reason='selected_count_mismatch_gt',
+                                gt_n_particles=gt_n_particles,
+                                detected_counts=nms_counts_per_t,
+                                first_faulty_t=anchor_t if anchor_t is not None else failure_time,
+                            )
                         continue
                     
                     # Extract continuous latent positions for filtered particles across all timesteps
@@ -3093,6 +3329,16 @@ def video_to_trajectory(
                             detected_counts=nms_counts_per_t,
                             first_faulty_t=None,
                         )
+                        if not strict_trajectory_filtered:
+                            _register_strict_filtered_trajectory(
+                                trajectory_id=trajectory_id,
+                                batch_idx=batch_idx,
+                                video_idx=video_idx,
+                                reason='post_extract_count_mismatch_gt',
+                                gt_n_particles=gt_n_particles,
+                                detected_counts=nms_counts_per_t,
+                                first_faulty_t=None,
+                            )
                         continue
 
                     if collect_nonlinear_probe_inputs:
@@ -3130,6 +3376,9 @@ def video_to_trajectory(
                         kp_range=kp_range,
                     )
                     batch_gt_coordinates.append(gt_latent_yx)  # [T, n_objects, 2] in DDLP latent [y,x]
+                    batch_strict_keep_mask.append(not strict_trajectory_filtered)
+                    if not strict_trajectory_filtered:
+                        strict_kept_trajectories += 1
 
                     if collect_raw_physical_targets:
                         dataset_item_idx = batch_idx * batch_size + video_idx
@@ -3143,6 +3392,7 @@ def video_to_trajectory(
                         if gt_raw_physical_yx is None:
                             collect_raw_physical_targets = False
                             gt_raw_physical_coordinates = []
+                            gt_raw_physical_coordinates_strict = []
                             batch_gt_raw_physical_coordinates = []
                             raw_physical_unavailable_reason = raw_reason
                             print(
@@ -3152,6 +3402,7 @@ def video_to_trajectory(
                         elif gt_raw_physical_yx.shape != gt_latent_yx.shape:
                             collect_raw_physical_targets = False
                             gt_raw_physical_coordinates = []
+                            gt_raw_physical_coordinates_strict = []
                             batch_gt_raw_physical_coordinates = []
                             raw_physical_unavailable_reason = (
                                 f"raw physical shape {gt_raw_physical_yx.shape} does not match "
@@ -3374,6 +3625,11 @@ def video_to_trajectory(
                 # reordered_batch_coordinates is a list of [T, N, 2] numpy arrays, stack to [B, T, N, 2]
                 batch_reordered_coordinates = np.stack(reordered_batch_coordinates, axis=0)
                 all_coordinates.append(batch_reordered_coordinates)  # [B, T, n_kp, 2]
+                strict_indices = [
+                    i for i, keep in enumerate(batch_strict_keep_mask) if keep
+                ] if extraction_method == 'latent' else []
+                if extraction_method == 'latent' and len(strict_indices) > 0:
+                    all_coordinates_strict.append(batch_reordered_coordinates[strict_indices])
                 # Keep a separate "smoothed" container only for bbox extraction.
                 # For latent extraction, smoothed == reordered by design.
                 if extraction_method == 'bbox':
@@ -3381,6 +3637,10 @@ def video_to_trajectory(
                 elif extraction_method == 'latent' and latent_position_variant == 'both':
                     batch_reordered_coordinates_recentered = np.stack(reordered_batch_coordinates_recentered, axis=0)
                     all_coordinates_recentered.append(batch_reordered_coordinates_recentered)
+                    if len(strict_indices) > 0:
+                        all_coordinates_recentered_strict.append(
+                            batch_reordered_coordinates_recentered[strict_indices]
+                        )
 
             if collect_nonlinear_probe_inputs:
                 if reordered_batch_permutations is None:
@@ -3471,12 +3731,24 @@ def video_to_trajectory(
             # if evaluating latent alignment, also store the ground-truth coordinates for this batch for later comparison with predicted coordinates in latent space
             if needs_alignment_targets:
                 gt_coordinates.append(batch_gt_coordinates)  # list of [B, T, n_kp, 2] np arrays for each batch    
+                strict_indices_for_gt = [
+                    i for i, keep in enumerate(batch_strict_keep_mask) if keep
+                ] if extraction_method == 'latent' else []
+                if len(strict_indices_for_gt) > 0:
+                    gt_coordinates_strict.append(
+                        [batch_gt_coordinates[i] for i in strict_indices_for_gt]
+                    )
                 if collect_raw_physical_targets:
                     if len(batch_gt_raw_physical_coordinates) == len(batch_gt_coordinates):
                         gt_raw_physical_coordinates.append(batch_gt_raw_physical_coordinates)
+                        if len(strict_indices_for_gt) > 0:
+                            gt_raw_physical_coordinates_strict.append(
+                                [batch_gt_raw_physical_coordinates[i] for i in strict_indices_for_gt]
+                            )
                     else:
                         collect_raw_physical_targets = False
                         gt_raw_physical_coordinates = []
+                        gt_raw_physical_coordinates_strict = []
                         raw_physical_unavailable_reason = (
                             "raw physical target count did not match kept image-space target count "
                             f"for batch {batch_idx}"
@@ -3594,10 +3866,27 @@ def video_to_trajectory(
         kept=kept_trajectories,
         filtered_ids=filtered_trajectory_ids,
         filtered_details=filtered_trajectory_details,
+        filtering_method=current_filtering_method,
+        filtering_method_description=current_filtering_description,
     )
+    if extraction_method == 'latent' and evaluate_latent_alignment:
+        _update_filtering_report_json(
+            report_path=filtering_report_path,
+            mode=mode,
+            extraction_method=extraction_method,
+            total_seen=total_trajectories_seen,
+            kept=strict_kept_trajectories,
+            filtered_ids=strict_filtered_trajectory_ids,
+            filtered_details=strict_filtered_trajectory_details,
+            filtering_method=strict_filtering_method,
+            filtering_method_description=strict_filtering_description,
+            filename_suffix="strict",
+        )
 
     # After processing all batches, concatenate all_coordinates 
     all_coordinates_recentered_agg = None
+    all_coordinates_strict_agg = None
+    all_coordinates_recentered_strict_agg = None
     nonlinear_probe_payload = None
     if extract_coordinates:
         if len(all_coordinates) == 0:
@@ -3617,6 +3906,13 @@ def video_to_trajectory(
                         "latent_position_variant='both' requested but no recentered trajectories were collected."
                     )
                 all_coordinates_recentered_agg = np.concatenate(all_coordinates_recentered, axis=0)
+            if len(all_coordinates_strict) > 0:
+                all_coordinates_strict_agg = np.concatenate(all_coordinates_strict, axis=0)
+            if latent_position_variant == 'both' and len(all_coordinates_recentered_strict) > 0:
+                all_coordinates_recentered_strict_agg = np.concatenate(
+                    all_coordinates_recentered_strict,
+                    axis=0,
+                )
 
         if collect_nonlinear_probe_inputs:
             if len(nonlinear_probe_nominal["p"]) == 0:
@@ -3659,8 +3955,11 @@ def video_to_trajectory(
         print(f"\nExtracted predicted coordinates for {all_coordinates.shape[0]} videos with shape: {all_coordinates.shape}")
     
     gt_coordinates_ = None
+    gt_coordinates_strict_ = None
     gt_raw_physical_coordinates_ = None
+    gt_raw_physical_coordinates_strict_ = None
     raw_physical_gt_metadata = None
+    raw_physical_gt_metadata_strict = None
     if needs_alignment_targets:
         if len(gt_coordinates) == 0:
             raise ValueError(
@@ -3668,6 +3967,8 @@ def video_to_trajectory(
                 f"(mode={mode}). All trajectories were filtered out."
             )
         gt_coordinates_ = np.concatenate(gt_coordinates, axis=0)  # [total_videos, T, n_kp, 2]
+        if len(gt_coordinates_strict) > 0:
+            gt_coordinates_strict_ = np.concatenate(gt_coordinates_strict, axis=0)
         if collect_raw_physical_targets and len(gt_raw_physical_coordinates) > 0:
             gt_raw_physical_coordinates_ = np.concatenate(gt_raw_physical_coordinates, axis=0)
             if gt_raw_physical_coordinates_.shape != gt_coordinates_.shape:
@@ -3687,12 +3988,26 @@ def video_to_trajectory(
                     "T": int(gt_raw_physical_coordinates_.shape[1]),
                     "N": int(gt_raw_physical_coordinates_.shape[2]),
                 }
+                if len(gt_raw_physical_coordinates_strict) > 0:
+                    gt_raw_physical_coordinates_strict_ = np.concatenate(
+                        gt_raw_physical_coordinates_strict,
+                        axis=0,
+                    )
+                    if (
+                        gt_coordinates_strict_ is not None
+                        and gt_raw_physical_coordinates_strict_.shape == gt_coordinates_strict_.shape
+                    ):
+                        raw_physical_gt_metadata_strict = dict(raw_physical_gt_metadata)
+                        raw_physical_gt_metadata_strict["num_videos"] = int(
+                            gt_raw_physical_coordinates_strict_.shape[0]
+                        )
+                    else:
+                        gt_raw_physical_coordinates_strict_ = None
         elif raw_physical_unavailable_reason is not None:
             raw_physical_gt_metadata = {
                 "source": "unavailable",
                 "reason": raw_physical_unavailable_reason,
             }
-
     if return_nonlinear_probe_payload:
         if nonlinear_probe_payload is None or gt_coordinates_ is None:
             raise RuntimeError(
@@ -3744,6 +4059,22 @@ def video_to_trajectory(
                 use_hungarian_for_correlation=use_hungarian_for_correlation,
                 reorder_method=reorder_method,
             )
+            current_filtering_metadata = {
+                "filtering_method": current_filtering_method,
+                "filtering_method_description": current_filtering_description,
+                "num_trajectories_seen": int(total_trajectories_seen),
+                "num_trajectories_kept": int(kept_trajectories),
+                "num_trajectories_filtered": int(len(filtered_trajectory_ids)),
+                "report_filename_suffix": None,
+            }
+            strict_filtering_metadata = {
+                "filtering_method": strict_filtering_method,
+                "filtering_method_description": strict_filtering_description,
+                "num_trajectories_seen": int(total_trajectories_seen),
+                "num_trajectories_kept": int(strict_kept_trajectories),
+                "num_trajectories_filtered": int(len(strict_filtered_trajectory_ids)),
+                "report_filename_suffix": "strict",
+            }
 
             if latent_position_variant == 'both':
                 if all_coordinates_recentered_agg is None:
@@ -3803,6 +4134,7 @@ def video_to_trajectory(
                         'latent_recenter_source': latent_recenter_source,
                         'latent_recenter_nms_source': latent_recenter_nms_source,
                         'latent_recenter_eps': float(latent_recenter_eps),
+                        'filtering': current_filtering_metadata,
                         'metric_definitions': {
                             'velocity': 'first temporal difference q[t+1] - q[t]',
                             'discrete_acceleration': (
@@ -3820,6 +4152,83 @@ def video_to_trajectory(
                     with open(metrics_path, 'w') as f:
                         json.dump(combined_metrics, f, indent=2)
                     print(f"Saved combined latent alignment metrics to: {metrics_path}")
+
+                    strict_metrics_filename = (
+                        f"latent_alignment_metrics_{extraction_method}_{mode}_variant_both"
+                        f"_source_{latent_recenter_source}_nms_{latent_recenter_nms_source}"
+                        f"_reorder_{reorder_method}_hungarian_{'on' if use_hungarian_for_correlation else 'off'}"
+                        f"_strict.json"
+                    )
+                    strict_metrics_path = os.path.join(save_dir_metrics, strict_metrics_filename)
+                    strict_metrics_ready = (
+                        all_coordinates_strict_agg is not None
+                        and all_coordinates_recentered_strict_agg is not None
+                        and gt_coordinates_strict_ is not None
+                        and all_coordinates_strict_agg.shape == gt_coordinates_strict_.shape
+                        and all_coordinates_recentered_strict_agg.shape == gt_coordinates_strict_.shape
+                    )
+                    if strict_metrics_ready:
+                        nominal_metrics_strict = evaluate_latent_alignment_metrics(
+                            all_coordinates_strict_agg,
+                            gt_coordinates_strict_,
+                            save_dir=None,
+                            raw_physical_gt_coordinates=gt_raw_physical_coordinates_strict_,
+                            raw_physical_gt_metadata=raw_physical_gt_metadata_strict,
+                            metrics_filename_extra_parts=['variant_nominal', 'strict'],
+                            extra_metadata={
+                                'latent_position_variant': 'nominal',
+                                'latent_recenter_source': latent_recenter_source,
+                                'latent_recenter_nms_source': latent_recenter_nms_source,
+                                'latent_recenter_eps': latent_recenter_eps,
+                                'filtering': strict_filtering_metadata,
+                            },
+                            **metrics_common,
+                        )
+                        recentered_metrics_strict = evaluate_latent_alignment_metrics(
+                            all_coordinates_recentered_strict_agg,
+                            gt_coordinates_strict_,
+                            save_dir=None,
+                            raw_physical_gt_coordinates=gt_raw_physical_coordinates_strict_,
+                            raw_physical_gt_metadata=raw_physical_gt_metadata_strict,
+                            metrics_filename_extra_parts=[
+                                'variant_recentered',
+                                f'source_{latent_recenter_source}',
+                                f'nms_{latent_recenter_nms_source}',
+                                'strict',
+                            ],
+                            extra_metadata={
+                                'latent_position_variant': 'recentered',
+                                'latent_recenter_source': latent_recenter_source,
+                                'latent_recenter_nms_source': latent_recenter_nms_source,
+                                'latent_recenter_eps': latent_recenter_eps,
+                                'filtering': strict_filtering_metadata,
+                            },
+                            **metrics_common,
+                        )
+                        combined_metrics_strict = dict(combined_metrics)
+                        combined_metrics_strict['filtering'] = strict_filtering_metadata
+                        combined_metrics_strict['nominal'] = nominal_metrics_strict
+                        combined_metrics_strict['recentered'] = recentered_metrics_strict
+                    else:
+                        combined_metrics_strict = {
+                            'comparison_type': 'nominal_vs_recentered',
+                            'mode': mode,
+                            'extraction_method': extraction_method,
+                            'reorder_method': reorder_method,
+                            'use_hungarian_for_correlation': bool(use_hungarian_for_correlation),
+                            'latent_recenter_source': latent_recenter_source,
+                            'latent_recenter_nms_source': latent_recenter_nms_source,
+                            'latent_recenter_eps': float(latent_recenter_eps),
+                            'filtering': strict_filtering_metadata,
+                            'status': 'no_trajectories_after_strict_filtering',
+                            'message': (
+                                'Strict encoding-failure filtering removed all trajectories, '
+                                'so correlation metrics could not be computed.'
+                            ),
+                        }
+                    with open(strict_metrics_path, 'w') as f:
+                        json.dump(combined_metrics_strict, f, indent=2)
+                    print(f"Saved strict combined latent alignment metrics to: {strict_metrics_path}")
 
             else:
                 metrics_common_with_save = dict(metrics_common)
@@ -4976,25 +5385,22 @@ def main():
         pint_dim=config.get('pint_dim', 128),
         use_correlation_heatmaps=config.get('use_correlation_heatmaps', False),
         enable_enc_attn=config.get('enable_enc_attn', False),
-        filtering_heuristic=config.get('filtering_heuristic', 'variance')
+        filtering_heuristic=config.get('filtering_heuristic', 'variance'),
+        use_depth=config.get('use_depth', True),
+        use_transparency=config.get('use_transparency', True),
+        use_scale=config.get('use_scale', True),
+        fixed_scale_value=config.get('fixed_scale_value', config['anchor_s']),
+        use_recentering=config.get('use_recentering', False),
+        use_fg_derived_bg_mask=config.get('use_fg_derived_bg_mask', True),
+        use_sequence_shared_bg=config.get('use_sequence_shared_bg', False),
+        use_additive_composition=config.get('use_additive_composition', False),
     ).to(device)
     
     # Load checkpoint
-    checkpoint_stem = 'twobody_ddlp_minimal_off_cnt'
-    if 'BIG' in args.checkpoint.upper():
-        checkpoint_stem = f"{checkpoint_stem}_BIG"
-
-    if args.checkpoint_name is None:
-        checkpoint_path = os.path.join(args.checkpoint, 'saves', f"{checkpoint_stem}.pth")
-    else:
-        if args.checkpoint_name.lower().find('best') != -1:
-            checkpoint_path = os.path.join(
-                args.checkpoint, 'saves', f"{checkpoint_stem}_best_lpips.pth"
-            )
-        else:
-            checkpoint_path = os.path.join(args.checkpoint, 'saves', args.checkpoint_name)
-    if not os.path.exists(checkpoint_path):
-        raise FileNotFoundError(f"Checkpoint file not found: {checkpoint_path}")
+    checkpoint_path = _resolve_checkpoint_path(
+        checkpoint_dir=args.checkpoint,
+        checkpoint_name=args.checkpoint_name,
+    )
     if os.path.exists(checkpoint_path):
         checkpoint = torch.load(checkpoint_path, map_location=device)
         # Handle different checkpoint formats
@@ -5085,13 +5491,26 @@ def main():
             ),
         )
 
-    filtering_report_path = None if (bool(args.evaluate_latent_alignment) or bool(args.evaluate_latent_alignment_nonlinear)) else os.path.join(extraction_eval_root, "filtering_report.json")
+    filtering_report_path = None
+    if not bool(args.convert_to_ghnn):
+        filtering_report_path = os.path.join(extraction_eval_root, "filtering_report.json")
     if active_save_dir is not None:
         os.makedirs(active_save_dir, exist_ok=True)
     if active_latent_eval_save_dir is not None:
         os.makedirs(active_latent_eval_save_dir, exist_ok=True)
-    if filtering_report_path is not None and os.path.exists(filtering_report_path):
-        os.remove(filtering_report_path)
+    if filtering_report_path is not None:
+        cleanup_modes = [args.mode]
+        for cleanup_mode in cleanup_modes:
+            mode_report_path = _resolve_mode_filtering_report_path(filtering_report_path, cleanup_mode)
+            if os.path.exists(mode_report_path):
+                os.remove(mode_report_path)
+            strict_mode_report_path = _resolve_mode_filtering_report_path(
+                filtering_report_path,
+                cleanup_mode,
+                filename_suffix="strict",
+            )
+            if os.path.exists(strict_mode_report_path):
+                os.remove(strict_mode_report_path)
     print(f"Results root: {extraction_eval_root}")
     if active_save_dir is not None:
         print(f"Visualization outputs: {active_save_dir}")
@@ -5102,9 +5521,11 @@ def main():
     else:
         print("Latent-eval outputs: disabled for this run")
     if filtering_report_path is not None:
-        print(f"Filtering report: {filtering_report_path}")
+        print(f"Filtering report template: {filtering_report_path}")
+        print(f"Filtering report for this run: {_resolve_mode_filtering_report_path(filtering_report_path, args.mode)}")
     else:
-        print("Filtering report: disabled for latent-alignment evaluation")
+        if bool(args.convert_to_ghnn):
+            print("Filtering report: disabled for GHNN dataset extraction runs")
 
     # Evaluate or convert to GHNN format
     if bool(args.evaluate_latent_alignment_nonlinear):

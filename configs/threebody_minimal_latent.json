@@ -1,7 +1,7 @@
 {
   "ds": "threebody",
   "root": "/data2/users/lr4617/data_threebody_video/three_body_unified_BIG_radius_3_hdf5",
-  "device": "cuda:0",
+  "device": "cuda:1",
   "batch_size": 32,
   "lr": 0.0002,
   "kp_activation": "tanh",
@@ -77,5 +77,8 @@
   "use_transparency": false,
   "use_scale": false,
   "fixed_scale_value": 0.125,
-  "use_recentering": true
+  "use_recentering": true,
+  "use_bg_shuffle": true,
+  "bg_shuffle_prob": 1.0,
+  "bg_shuffle_start_epoch": 3
 }

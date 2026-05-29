@@ -88,6 +88,14 @@ def train_ddlp(config_path='./configs/balls.json'):
     use_scale = config.get('use_scale', True)
     fixed_scale_value = config.get('fixed_scale_value', anchor_s)
     use_recentering = config.get('use_recentering', False)
+    use_fg_derived_bg_mask = config.get('use_fg_derived_bg_mask', True)
+    use_sequence_shared_bg = config.get('use_sequence_shared_bg', False)
+    use_additive_composition = config.get('use_additive_composition', False)
+    use_bg_shuffle = config.get('use_bg_shuffle', False)
+    bg_shuffle_prob = float(config.get('bg_shuffle_prob', 1.0))
+    bg_shuffle_start_epoch = int(config.get('bg_shuffle_start_epoch', 0))
+    if bg_shuffle_prob < 0.0 or bg_shuffle_prob > 1.0:
+        raise ValueError(f"bg_shuffle_prob must be in [0, 1], got {bg_shuffle_prob}")
 
     # optimization
     warmup_epoch = config['warmup_epoch']
@@ -131,8 +139,13 @@ def train_ddlp(config_path='./configs/balls.json'):
                               pint_dim=pint_dim, use_correlation_heatmaps=use_correlation_heatmaps,
                               enable_enc_attn=enable_enc_attn, filtering_heuristic=filtering_heuristic,
                               use_depth=use_depth, use_transparency=use_transparency, use_scale=use_scale,
-                              fixed_scale_value=fixed_scale_value, use_recentering=use_recentering).to(device)
+                              fixed_scale_value=fixed_scale_value, use_recentering=use_recentering,
+                              use_fg_derived_bg_mask=use_fg_derived_bg_mask,
+                              use_sequence_shared_bg=use_sequence_shared_bg,
+                              use_additive_composition=use_additive_composition).to(device)
     print(model.info())
+    if use_bg_shuffle:
+        print(f"background shuffle enabled: prob={bg_shuffle_prob}, start_epoch={bg_shuffle_start_epoch}")
 
     # prepare saving location
     run_name = f'{ds}_ddlp' + run_prefix
@@ -282,11 +295,17 @@ def train_ddlp(config_path='./configs/balls.json'):
             x_prior = x  # the input image to the prior is the same as the posterior
             noisy = (epoch < (warmup_epoch + 1))
             forward_dyn = (epoch >= start_epoch)  # forward through the dynamics module
+            apply_bg_shuffle = (
+                use_bg_shuffle and
+                (not use_sequence_shared_bg) and
+                epoch >= bg_shuffle_start_epoch and
+                np.random.rand() < bg_shuffle_prob
+            )
             
             # iteration-wise forward pass
             model_output = model(x, x_prior=x_prior, warmup=(epoch < warmup_epoch), noisy=noisy, bg_masks_from_fg=False,
                                  forward_dyn=forward_dyn, train_enc_prior=train_enc_prior,
-                                 num_static_frames=num_static_frames)
+                                 num_static_frames=num_static_frames, apply_bg_shuffle=apply_bg_shuffle)
             
             # calculate loss
             if epoch >= start_epoch:

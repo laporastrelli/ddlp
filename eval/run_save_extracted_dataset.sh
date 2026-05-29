@@ -2,11 +2,11 @@
 set -euo pipefail
 
 # -------- user config --------
-REPO_DIR="/data2/users/lr4617/ddlp"
+REPO_DIR="/data2/users/lr4617/ddlp_minimal"
 SCRIPT="${REPO_DIR}/eval/eval_bounding_boxes.py"
-CHECKPOINT="/data2/users/lr4617/ddlp/outputs/040426_084653_twobody_ddlp_minimal_off_cnt_BIG"
+CHECKPOINT="/data2/users/lr4617/ddlp_minimal/outputs/280426_154656_twobody_ddlp_minimal_off_cnt_BIG_latent"
 CHECKPOINT_NAME="best"
-DEVICE="cuda:0"
+DEVICE="cuda:3"
 BATCH_SIZE=10
 LATENT_RECENTER_SOURCE="patch_alpha"
 LATENT_RECENTER_NMS_SOURCE="nominal"
