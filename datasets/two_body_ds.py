@@ -20,7 +20,15 @@ class TwoBodyDataset(Dataset):
         sample_length: Number of consecutive frames to sample
         ep_len: Episode length in the HDF5 file (determined automatically)
     """
-    def __init__(self, root, mode, sample_length=20, ep_len=None):
+    def __init__(
+        self,
+        root,
+        mode,
+        sample_length=20,
+        ep_len=None,
+        train_max_frames=60,
+        train_window_mode="non_overlapping",
+    ):
         assert mode in ['train', 'val', 'valid', 'test']
         if mode == 'valid':
             mode = 'val'
@@ -42,7 +50,20 @@ class TwoBodyDataset(Dataset):
         
         if self.mode == 'train':
             # Training: truncate to 60 frames, then create non-overlapping subsequences
-            self.max_train_frames = 60
+            self.max_train_frames = min(
+                self.ep_len, int(train_max_frames)
+            )
+            self.train_window_mode = str(
+                train_window_mode
+            ).strip().lower()
+            if self.train_window_mode not in {
+                "non_overlapping",
+                "sliding",
+                "random",
+            }:
+                raise ValueError(
+                    f"Unknown train_window_mode: {train_window_mode}"
+                )
             
             # Special case: if sample_length > 60 (e.g., animation_horizon=120),
             # use full episode length for animation visualization (don't create subsequences)
@@ -52,7 +73,14 @@ class TwoBodyDataset(Dataset):
                 self.use_subsequences = False
                 print(f"Training (animation/eval mode): Using full episodes truncated to {self.max_eval_frames} frames (sample_length={sample_length} > max_train_frames={self.max_train_frames})")
             else:
-                self.seq_per_episode = self.max_train_frames // sample_length
+                if self.train_window_mode == "non_overlapping":
+                    self.seq_per_episode = (
+                        self.max_train_frames // sample_length
+                    )
+                else:
+                    self.seq_per_episode = (
+                        self.max_train_frames - sample_length + 1
+                    )
                 self.use_subsequences = True
                 print(f"Training: Using first {self.max_train_frames} frames, creating {self.seq_per_episode} subsequences of length {sample_length}")
         else:
@@ -76,7 +104,19 @@ class TwoBodyDataset(Dataset):
                 subseq_idx = index % self.seq_per_episode
                 
                 # Extract non-overlapping subsequence from first 60 frames
-                start_frame = subseq_idx * self.sample_length
+                if self.train_window_mode == "random":
+                    start_frame = int(
+                        np.random.randint(
+                            0,
+                            self.max_train_frames
+                            - self.sample_length
+                            + 1,
+                        )
+                    )
+                elif self.train_window_mode == "sliding":
+                    start_frame = subseq_idx
+                else:
+                    start_frame = subseq_idx * self.sample_length
                 end_frame = start_frame + self.sample_length
                 
                 img = imgs[episode_idx][start_frame:end_frame]

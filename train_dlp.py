@@ -84,6 +84,8 @@ def train_dlp(config_path='./configs/shapes.json'):
     use_scale = config.get('use_scale', True)
     fixed_scale_value = config.get('fixed_scale_value', anchor_s)
     use_recentering = config.get('use_recentering', False)
+    recenter_update_position = bool(config.get('recenter_update_position', True))
+    recenter_weight_mode = config.get('recenter_weight_mode', 'alpha')
 
     # optimization
     warmup_epoch = config['warmup_epoch']
@@ -116,7 +118,9 @@ def train_dlp(config_path='./configs/shapes.json'):
                       use_correlation_heatmaps=use_correlation_heatmaps, use_tracking=use_tracking,
                       enable_enc_attn=enable_enc_attn, filtering_heuristic=filtering_heuristic,
                       use_depth=use_depth, use_transparency=use_transparency, use_scale=use_scale,
-                      fixed_scale_value=fixed_scale_value, use_recentering=use_recentering).to(device)
+                      fixed_scale_value=fixed_scale_value, use_recentering=use_recentering,
+                      recenter_update_position=recenter_update_position,
+                      recenter_weight_mode=recenter_weight_mode).to(device)
     print(model.info())
     # prepare saving location
     run_name = f'{ds}_dlp' + run_prefix
@@ -338,7 +342,8 @@ def train_dlp(config_path='./configs/shapes.json'):
                                         dim=0).data.cpu(), '{}/image_{}.jpg'.format(fig_dir, epoch),
                               nrow=8, pad_value=1)
             with torch.no_grad():
-                _, dec_objects_rgb = torch.split(dec_objects_original, [1, 3], dim=2)
+                dec_objects_alpha, dec_objects_rgb = torch.split(dec_objects_original, [1, 3], dim=2)
+                dec_objects_alpha = dec_objects_alpha.reshape(-1, *dec_objects_alpha.shape[2:])
                 dec_objects_rgb = dec_objects_rgb.reshape(-1, *dec_objects_rgb.shape[2:])
                 cropped_objects_original = cropped_objects_original.clone().reshape(-1, 3,
                                                                                     cropped_objects_original.shape[
@@ -349,9 +354,18 @@ def train_dlp(config_path='./configs/shapes.json'):
                     cropped_objects_original = F.interpolate(cropped_objects_original,
                                                              size=dec_objects_rgb.shape[-1],
                                                              align_corners=False, mode='bilinear')
+                dec_alpha_vis = dec_objects_alpha.repeat(1, 3, 1, 1)
+                bg_rgb = bg.mean(dim=(-2, -1), keepdim=True)
+                bg_rgb = bg_rgb.unsqueeze(1).expand(-1, dec_objects_original.shape[1], -1, -1, -1)
+                bg_rgb = bg_rgb.reshape(-1, bg_rgb.shape[-3], 1, 1)
+                fg_residual = (dec_objects_alpha * (dec_objects_rgb - bg_rgb).abs()).clamp(0, 1)
             vutils.save_image(
-                torch.cat([cropped_objects_original[:max_imgs * 2, -3:], dec_objects_rgb[:max_imgs * 2, -3:]],
-                          dim=0).data.cpu(), '{}/image_obj_{}.jpg'.format(fig_dir, epoch),
+                torch.cat([
+                    cropped_objects_original[:max_imgs * 2, -3:],
+                    dec_objects_rgb[:max_imgs * 2, -3:],
+                    dec_alpha_vis[:max_imgs * 2, -3:],
+                    fg_residual[:max_imgs * 2, -3:]
+                ], dim=0).data.cpu(), '{}/image_obj_{}.jpg'.format(fig_dir, epoch),
                 nrow=8, pad_value=1)
 
             torch.save(model.state_dict(), os.path.join(save_dir, f'{ds}_dlp{run_prefix}.pth'))

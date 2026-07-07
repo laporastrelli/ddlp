@@ -20,6 +20,7 @@ import torchvision.transforms as transforms
 import torchvision.ops as ops
 from typing import Tuple
 import sys
+from utils.scale_utils import normalize_scale_for_spatial_transform
 
 
 def color_map(num=100):
@@ -230,7 +231,7 @@ def get_bb_from_masks(masks, width, height):
     return output_dict
 
 
-def get_bb_from_z_scale(kp, z_scale, width, height, scale_normalized=False):
+def get_bb_from_z_scale(kp, z_scale, width, height, scale_normalized=False, scale_min=None, scale_max=None):
     # extracts bounding boxes (bb) from keypoints and scales.
     # kp: [n_kp, 2], range: (-1, 1)
     # z_scale: [n_kp, 2], range: (0, 1)
@@ -241,8 +242,9 @@ def get_bb_from_z_scale(kp, z_scale, width, height, scale_normalized=False):
     if scale_normalized:
         scale_norm = z_scale
     else:
-        # scale_norm = 0.5 + z_scale / 2
-        scale_norm = torch.sigmoid(z_scale)
+        scale_norm = normalize_scale_for_spatial_transform(
+            z_scale, scale_min=scale_min, scale_max=scale_max
+        )
     for i in range(n_kp):
         x_kp = kp_norm[i, 1] * width
         x_scale = scale_norm[i, 1] * width
@@ -456,7 +458,7 @@ def plot_bb_on_image_batch_from_masks_nms(
 
 
 def plot_bb_on_image_from_z_scale_nms(kp, z_scale, image_tensor, scores, iou_thresh=0.5, thickness=1, hard_thresh=None,
-                                      scale_normalized=False):
+                                      scale_normalized=False, scale_min=None, scale_max=None):
     # plot bounding boxes on a single image, use non-maximal suppression to filter low-scoring bbs.
     # kp: [n_kp, 2], range: (-1, 1)
     # z_scale: [n_kp, 2], range: (0, 1)
@@ -468,7 +470,10 @@ def plot_bb_on_image_from_z_scale_nms(kp, z_scale, image_tensor, scores, iou_thr
     cm = cmap[:n_kp].astype(int)
     count = 0
     # get bb coor
-    coors = get_bb_from_z_scale(kp, z_scale, width, height, scale_normalized=scale_normalized)  # [n_masks, 4]
+    coors = get_bb_from_z_scale(
+        kp, z_scale, width, height, scale_normalized=scale_normalized,
+        scale_min=scale_min, scale_max=scale_max
+    )  # [n_masks, 4]
     # remove low-score bb
     if hard_thresh is None:
         low_score_ind = get_low_score_bb_single(scores, mode='mean', hard_thresh=2.0)
@@ -504,7 +509,7 @@ def plot_bb_on_image_from_z_scale_nms(kp, z_scale, image_tensor, scores, iou_thr
 
 def plot_bb_on_image_batch_from_z_scale_nms(kp_batch_tensor, z_scale_batch_tensor, img_batch_tensor, scores,
                                             iou_thresh=0.5, thickness=1, max_imgs=8, hard_thresh=None,
-                                            scale_normalized=False):
+                                            scale_normalized=False, scale_min=None, scale_max=None):
     # plot bounding boxes on a batch of images, use non-maximal suppression to filter low-scoring bbs.
     # kp_batch_tensor: [batch_size, n_kp, 2]
     # z_scale_batch_tensor: [batch_size, n_kp, 2]
@@ -515,7 +520,8 @@ def plot_bb_on_image_batch_from_z_scale_nms(kp_batch_tensor, z_scale_batch_tenso
         img_np, nms_indices = plot_bb_on_image_from_z_scale_nms(kp_batch_tensor[i], z_scale_batch_tensor[i],
                                                                 img_batch_tensor[i], scores[i], iou_thresh,
                                                                 thickness=thickness, hard_thresh=hard_thresh,
-                                                                scale_normalized=scale_normalized)
+                                                                scale_normalized=scale_normalized,
+                                                                scale_min=scale_min, scale_max=scale_max)
         img_tensor = torch.tensor(img_np).float() / 255.0
         img_with_bb.append(img_tensor.permute(2, 0, 1))
         indices.append(nms_indices)
@@ -697,7 +703,7 @@ def spatial_transform(image, z_pos, z_scale, out_dims, inverse=False, eps=1e-9):
 
 
 @torch.no_grad()
-def generate_correlation_maps(x, kp, patch_size, previous_objects=None, z_scale=None):
+def generate_correlation_maps(x, kp, patch_size, previous_objects=None, z_scale=None, scale_min=None, scale_max=None):
     """
     Generates correlation heatmaps between patches of size `patch_size` extracted from `kp` and `x`, where the template
     to match is given by patches from the previous timestep `previous_objects`.
@@ -719,8 +725,9 @@ def generate_correlation_maps(x, kp, patch_size, previous_objects=None, z_scale=
     if z_scale is None:
         z_scale = (patch_size / img_size) * torch.ones_like(kp)
     else:
-        # assume z_scale is not normalized, need to bring to [0, 1]
-        z_scale = torch.sigmoid(z_scale)
+        z_scale = normalize_scale_for_spatial_transform(
+            z_scale, scale_min=scale_min, scale_max=scale_max
+        )
     z_pos = kp.reshape(-1, kp.shape[-1])  # [bs * n_kp, 2]
     z_scale = z_scale.view(-1, z_scale.shape[-1])
     out_dims = (batch_size * n_kp, x.shape[1], patch_size, patch_size)

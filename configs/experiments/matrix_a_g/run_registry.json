@@ -1,0 +1,425 @@
+{
+  "manifest": "/data2/users/lr4617/ddlp_minimal_equivariant/experiments/matrix_a_g.yaml",
+  "runs": [
+    {
+      "dataset": "twobody",
+      "cell": "A",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/twobody/A/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/A/seed_0/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/A/seed_0/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/A/seed_0/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/A/seed_0/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "twobody",
+      "cell": "A",
+      "seed": 1,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/twobody/A/seed_1.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/A/seed_1/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/A/seed_1/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/A/seed_1/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/A/seed_1/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "twobody",
+      "cell": "A",
+      "seed": 2,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/twobody/A/seed_2.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/A/seed_2/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/A/seed_2/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/A/seed_2/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/A/seed_2/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "twobody",
+      "cell": "B",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/twobody/B/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/B/seed_0/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/B/seed_0/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/B/seed_0/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/B/seed_0/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "twobody",
+      "cell": "B",
+      "seed": 1,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/twobody/B/seed_1.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/B/seed_1/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/B/seed_1/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/B/seed_1/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/B/seed_1/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "twobody",
+      "cell": "B",
+      "seed": 2,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/twobody/B/seed_2.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/B/seed_2/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/B/seed_2/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/B/seed_2/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/B/seed_2/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "twobody",
+      "cell": "C",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/twobody/C/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/C/seed_0/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/C/seed_0/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/C/seed_0/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/C/seed_0/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "twobody",
+      "cell": "C",
+      "seed": 1,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/twobody/C/seed_1.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/C/seed_1/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/C/seed_1/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/C/seed_1/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/C/seed_1/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "twobody",
+      "cell": "C",
+      "seed": 2,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/twobody/C/seed_2.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/C/seed_2/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/C/seed_2/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/C/seed_2/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/C/seed_2/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "twobody",
+      "cell": "D",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/twobody/D/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/D/seed_0/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/D/seed_0/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/D/seed_0/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/D/seed_0/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "twobody",
+      "cell": "D",
+      "seed": 1,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/twobody/D/seed_1.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/D/seed_1/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/D/seed_1/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/D/seed_1/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/D/seed_1/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "twobody",
+      "cell": "D",
+      "seed": 2,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/twobody/D/seed_2.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/D/seed_2/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/D/seed_2/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/D/seed_2/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/D/seed_2/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "twobody",
+      "cell": "E",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/twobody/E/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/E/seed_0/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/E/seed_0/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/E/seed_0/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/E/seed_0/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "twobody",
+      "cell": "E",
+      "seed": 1,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/twobody/E/seed_1.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/E/seed_1/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/E/seed_1/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/E/seed_1/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/E/seed_1/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "twobody",
+      "cell": "E",
+      "seed": 2,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/twobody/E/seed_2.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/E/seed_2/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/E/seed_2/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/E/seed_2/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/E/seed_2/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "twobody",
+      "cell": "F",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/twobody/F/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/F/seed_0/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/F/seed_0/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/F/seed_0/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/F/seed_0/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "twobody",
+      "cell": "F",
+      "seed": 1,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/twobody/F/seed_1.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/F/seed_1/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/F/seed_1/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/F/seed_1/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/F/seed_1/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "twobody",
+      "cell": "F",
+      "seed": 2,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/twobody/F/seed_2.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/F/seed_2/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/F/seed_2/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/F/seed_2/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/F/seed_2/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "twobody",
+      "cell": "G",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/twobody/G/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/G/seed_0/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/G/seed_0/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/G/seed_0/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/G/seed_0/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "twobody",
+      "cell": "G",
+      "seed": 1,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/twobody/G/seed_1.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/G/seed_1/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/G/seed_1/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/G/seed_1/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/G/seed_1/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "twobody",
+      "cell": "G",
+      "seed": 2,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/twobody/G/seed_2.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/G/seed_2/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/G/seed_2/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/G/seed_2/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/twobody/G/seed_2/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "A",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/A/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/A/seed_0/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/A/seed_0/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/A/seed_0/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/A/seed_0/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "A",
+      "seed": 1,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/A/seed_1.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/A/seed_1/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/A/seed_1/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/A/seed_1/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/A/seed_1/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "A",
+      "seed": 2,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/A/seed_2.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/A/seed_2/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/A/seed_2/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/A/seed_2/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/A/seed_2/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "B",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/B/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/B/seed_0/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/B/seed_0/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/B/seed_0/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/B/seed_0/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "B",
+      "seed": 1,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/B/seed_1.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/B/seed_1/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/B/seed_1/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/B/seed_1/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/B/seed_1/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "B",
+      "seed": 2,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/B/seed_2.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/B/seed_2/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/B/seed_2/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/B/seed_2/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/B/seed_2/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "C",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/C/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/C/seed_0/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/C/seed_0/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/C/seed_0/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/C/seed_0/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "C",
+      "seed": 1,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/C/seed_1.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/C/seed_1/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/C/seed_1/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/C/seed_1/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/C/seed_1/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "C",
+      "seed": 2,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/C/seed_2.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/C/seed_2/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/C/seed_2/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/C/seed_2/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/C/seed_2/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "D",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/D/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/D/seed_0/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/D/seed_0/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/D/seed_0/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/D/seed_0/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "D",
+      "seed": 1,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/D/seed_1.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/D/seed_1/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/D/seed_1/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/D/seed_1/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/D/seed_1/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "D",
+      "seed": 2,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/D/seed_2.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/D/seed_2/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/D/seed_2/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/D/seed_2/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/D/seed_2/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "E",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/E/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/E/seed_0/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/E/seed_0/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/E/seed_0/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/E/seed_0/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "E",
+      "seed": 1,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/E/seed_1.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/E/seed_1/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/E/seed_1/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/E/seed_1/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/E/seed_1/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "E",
+      "seed": 2,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/E/seed_2.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/E/seed_2/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/E/seed_2/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/E/seed_2/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/E/seed_2/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "F",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/F/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/F/seed_0/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/F/seed_0/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/F/seed_0/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/F/seed_0/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "F",
+      "seed": 1,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/F/seed_1.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/F/seed_1/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/F/seed_1/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/F/seed_1/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/F/seed_1/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "F",
+      "seed": 2,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/F/seed_2.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/F/seed_2/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/F/seed_2/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/F/seed_2/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/F/seed_2/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "G",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/G/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G/seed_0/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G/seed_0/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G/seed_0/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G/seed_0/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "G",
+      "seed": 1,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/G/seed_1.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G/seed_1/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G/seed_1/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G/seed_1/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G/seed_1/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "G",
+      "seed": 2,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/G/seed_2.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G/seed_2/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G/seed_2/stage1/saves/stage1_native_best.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G/seed_2/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G/seed_2/stage2/saves/stage2_rollout_best.pth"
+    }
+  ]
+}

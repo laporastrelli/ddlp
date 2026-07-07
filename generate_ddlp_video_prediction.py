@@ -11,6 +11,7 @@ import torch
 from models import ObjectDynamicsDLP
 # util functions
 from eval.eval_model import animate_trajectory_ddlp
+from utils.model_config import stage6_position_model_kwargs
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="DDLP Video Prediction")
@@ -83,12 +84,68 @@ if __name__ == '__main__':
                               obj_on_beta=config['obj_on_beta'], pint_heads=config['pint_heads'],
                               pint_layers=config['pint_layers'], pint_dim=config['pint_dim'],
                               use_correlation_heatmaps=use_correlation_heatmaps,
-                              enable_enc_attn=enable_enc_attn, filtering_heuristic=filtering_heuristic).to(device)
+                              enable_enc_attn=enable_enc_attn, filtering_heuristic=filtering_heuristic,
+                              use_depth=config.get('use_depth', True),
+                              use_transparency=config.get('use_transparency', True),
+                              use_scale=config.get('use_scale', True),
+                              fixed_scale_value=config.get('fixed_scale_value', config['anchor_s']),
+                              scale_mode=config.get('scale_mode', 'framewise_debug'),
+                              scale_decode_mode=config.get('scale_decode_mode', 'spatial_transform_only'),
+                              scale_moment_factor=config.get('scale_moment_factor', None),
+                              scale_moment_eps=config.get('scale_moment_eps', 1e-6),
+                              scale_moment_detach=config.get('scale_moment_detach', True),
+                              scale_min=config.get('scale_min', None),
+                              scale_max=config.get('scale_max', None),
+                              use_recentering=config.get('use_recentering', False),
+                              recenter_update_position=config.get('recenter_update_position', True),
+                              recenter_weight_mode=config.get('recenter_weight_mode', 'alpha'),
+                              use_fg_derived_bg_mask=config.get('use_fg_derived_bg_mask', True),
+                              use_sequence_shared_bg=config.get('use_sequence_shared_bg', False),
+                              use_additive_composition=config.get('use_additive_composition', False),
+                              composition_mode=config.get('composition_mode', 'legacy_depth'),
+                              content_mode=config.get('content_mode', 'framewise_debug'),
+                              use_fixed_background=config.get('use_fixed_background', False),
+                              fixed_bg_value=config.get('fixed_bg_value', 1.0),
+                              learn_fixed_background=config.get('learn_fixed_background', True),
+                              learn_fixed_RGB_background=config.get('learn_fixed_RGB_background', False),
+                              proposal_type=config.get('proposal_type', 'patch'),
+                              proposal_selection_method=config.get('proposal_selection_method', None),
+                              n_proposal_candidates=config.get('n_proposal_candidates', None),
+                              proposal_nms_iou_thresh=config.get('proposal_nms_iou_thresh', 0.1),
+                              proposal_nms_box_size_px=config.get('proposal_nms_box_size_px', None),
+                              proposal_soft_tau=config.get('proposal_soft_tau', 0.1),
+                              proposal_soft_sinkhorn_iters=config.get('proposal_soft_sinkhorn_iters', 5),
+                              proposal_entmax_alpha=config.get('proposal_entmax_alpha', 1.5),
+                              proposal_entmax_tau=config.get('proposal_entmax_tau', 0.1),
+                              proposal_soft_nms_gamma=config.get('proposal_soft_nms_gamma', 4.0),
+                              proposal_soft_nms_sigma_px=config.get('proposal_soft_nms_sigma_px', 12.0),
+                              proposal_slot_attention_iters=config.get('proposal_slot_attention_iters', 3),
+                              proposal_slot_attention_dim=config.get('proposal_slot_attention_dim', 64),
+                              proposal_slot_attention_tau=config.get('proposal_slot_attention_tau', 1.0),
+                              proposal_slot_attention_use_position=config.get('proposal_slot_attention_use_position', True),
+                              proposal_slot_attention_use_variance=config.get('proposal_slot_attention_use_variance', True),
+                              proposal_slot_attention_use_score=config.get('proposal_slot_attention_use_score', True),
+                              proposal_heatmap_temperature=config.get('proposal_heatmap_temperature', 1.0),
+                              proposal_backbone=config.get('proposal_backbone', 'dilated_fcn'),
+                              proposal_entropy_loss_weight=config.get('proposal_entropy_loss_weight', 0.0),
+                              proposal_diversity_loss_weight=config.get('proposal_diversity_loss_weight', 0.0),
+                              proposal_mask_activation=config.get('proposal_mask_activation', 'softplus'),
+                              proposal_min_mass=config.get('proposal_min_mass', 1e-3),
+                              proposal_min_mass_loss_weight=config.get('proposal_min_mass_loss_weight', 0.0),
+                              proposal_area_loss_weight=config.get('proposal_area_loss_weight', 0.0),
+                              proposal_overlap_loss_weight=config.get('proposal_overlap_loss_weight', 0.0),
+                              **stage6_position_model_kwargs(config)).to(device)
     if checkpoint_path.endswith('.pth'):
         ckpt_path = checkpoint_path
     else:
         ckpt_path = os.path.join(dir_path, f'saves/{model_ckpt_name if use_last else model_best_ckpt_name}')
-    model.load_state_dict(torch.load(ckpt_path, map_location=device))
+    checkpoint = torch.load(ckpt_path, map_location=device)
+    state_dict = (
+        checkpoint['model_state_dict']
+        if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint
+        else checkpoint
+    )
+    model.load_state_dict(state_dict)
     model.eval()
     model.requires_grad_(False)
     print(f"loaded model from {ckpt_path}")

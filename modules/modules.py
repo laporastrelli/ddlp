@@ -10,6 +10,8 @@ import torch
 import torch.nn.functional as F
 import torch.nn as nn
 from utils.util_func import spatial_transform, generate_correlation_maps
+from utils.scale_utils import normalize_scale_for_spatial_transform, validate_scale_bounds
+from utils.variance_utils import bounded_logvar_from_raw
 
 
 # ResBlock from: https://pytorch.org/vision/0.8/_modules/torchvision/models/resnet.html
@@ -567,7 +569,7 @@ class ParticleFilterMixer(nn.Module):
     """
 
     def __init__(self, anchor_size, image_size, n_kp_prior, n_kp_enc, cnn_channels=(16, 16, 32), margin=0, ch=3,
-                 use_resblock=False, hidden_dims=(256, 128)):
+                 use_resblock=False, hidden_dims=(256, 128), scale_min=None, scale_max=None):
         super().__init__()
         self.anchor_size = anchor_size
         self.channels = cnn_channels
@@ -580,6 +582,7 @@ class ParticleFilterMixer(nn.Module):
         self.n_kp_prior = n_kp_prior
         self.n_kp_enc = n_kp_enc
         self.hidden_dims = hidden_dims
+        self.scale_min, self.scale_max = validate_scale_bounds(scale_min, scale_max)
         hidden_dim_1 = hidden_dims[0]
         hidden_dim_2 = hidden_dims[1]
 
@@ -659,8 +662,9 @@ class ParticleFilterMixer(nn.Module):
         if z_scale is None:
             z_scale = (self.patch_size / img_size) * torch.ones_like(kp)
         else:
-            # assume unnormalized z_scale
-            z_scale = torch.sigmoid(z_scale)
+            z_scale = normalize_scale_for_spatial_transform(
+                z_scale, scale_min=self.scale_min, scale_max=self.scale_max
+            )
         z_pos = kp.reshape(-1, kp.shape[-1]).detach()
         z_scale = z_scale.view(-1, z_scale.shape[-1])
         out_dims = (batch_size * n_kp, x.shape[1], self.patch_size, self.patch_size)
@@ -708,7 +712,10 @@ class ParticleAttributeEncoder(nn.Module):
 
     def __init__(self, anchor_size, image_size, cnn_channels=(16, 16, 32), margin=0, ch=3, max_offset=1.0,
                  kp_activation='tanh', use_resblock=False, use_correlation_heatmaps=False, enable_attn=False,
-                 hidden_dims=(256, 256), attn_dropout=0.1):
+                 hidden_dims=(256, 256), attn_dropout=0.1, scale_min=None, scale_max=None,
+                 posterior_logvar_parameterization="unbounded",
+                 posterior_std_min_px=0.1, posterior_std_init_px=0.5,
+                 posterior_std_max_px=4.0):
         super().__init__()
         # use_correlation_heatmaps: use correlation heatmaps as input to model particle properties (e.g., xy offset)
         self.anchor_size = anchor_size
@@ -724,6 +731,17 @@ class ParticleAttributeEncoder(nn.Module):
         self.kp_activation = kp_activation
         self.max_offset = max_offset  # max offset of x-y, [-max_offset, +max_offset]
         self.hidden_dims = hidden_dims
+        self.scale_min, self.scale_max = validate_scale_bounds(scale_min, scale_max)
+        self.posterior_logvar_parameterization = str(
+            posterior_logvar_parameterization
+        ).strip().lower()
+        if self.posterior_logvar_parameterization not in {"unbounded", "bounded"}:
+            raise ValueError(
+                "posterior_logvar_parameterization must be 'unbounded' or 'bounded'"
+            )
+        self.posterior_std_min_px = float(posterior_std_min_px)
+        self.posterior_std_init_px = float(posterior_std_init_px)
+        self.posterior_std_max_px = float(posterior_std_max_px)
         hidden_dim_1 = hidden_dims[0]
         hidden_dim_2 = hidden_dims[1]
 
@@ -760,6 +778,15 @@ class ParticleAttributeEncoder(nn.Module):
         self.scale_xy_head = nn.Linear(hidden_dim_2, 4)  # mu_sx, logvar_sx, mu_sy, logvar_sy
         self.obj_on_head = nn.Linear(hidden_dim_2, 2)  # [log_obj_on_a, log_obj_on_b]
         self.depth_head = nn.Linear(hidden_dim_2, 2)  # mu_depth, logvar_depth
+        if self.posterior_logvar_parameterization == "bounded":
+            self.reset_position_logvar_outputs()
+
+    def reset_position_logvar_outputs(self):
+        """Reset only the existing x/y log-variance rows."""
+        with torch.no_grad():
+            for head in (self.x_head, self.y_head):
+                head.weight[1].zero_()
+                head.bias[1].zero_()
 
     def forward(self, x, kp, z_scale=None, previous_objects=None):
         # x: [bs, ch, image_size, image_size]
@@ -770,7 +797,8 @@ class ParticleAttributeEncoder(nn.Module):
         _, n_kp, _ = kp.shape
         if self.use_correlation_heatmaps:
             cropped_objects = generate_correlation_maps(x, kp, self.patch_size, previous_objects=previous_objects,
-                                                        z_scale=z_scale)
+                                                        z_scale=z_scale, scale_min=self.scale_min,
+                                                        scale_max=self.scale_max)
             # [batch_size * n_kp, ch + 1, patch_size, patch_size]
         else:
             x_repeated = x.unsqueeze(1).repeat(1, n_kp, 1, 1, 1)  # [batch_size, n_kp, ch, image_size, image_size]
@@ -778,8 +806,9 @@ class ParticleAttributeEncoder(nn.Module):
             if z_scale is None:
                 z_scale = (self.patch_size / img_size) * torch.ones_like(kp)
             else:
-                # assume unnormalized z_scale
-                z_scale = torch.sigmoid(z_scale)
+                z_scale = normalize_scale_for_spatial_transform(
+                    z_scale, scale_min=self.scale_min, scale_max=self.scale_max
+                )
             z_pos = kp.reshape(-1, kp.shape[-1])
             z_scale = z_scale.view(-1, z_scale.shape[-1])
             out_dims = (batch_size * n_kp, x.shape[1], self.patch_size, self.patch_size)
@@ -817,7 +846,17 @@ class ParticleAttributeEncoder(nn.Module):
         mu_y, logvar_y = stats_y.chunk(chunks=2, dim=-1)
 
         mu = torch.cat([mu_x, mu_y], dim=-1)
-        logvar = torch.cat([logvar_x, logvar_y], dim=-1)
+        raw_logvar = torch.cat([logvar_x, logvar_y], dim=-1)
+        if self.posterior_logvar_parameterization == "bounded":
+            logvar = bounded_logvar_from_raw(
+                raw_logvar,
+                image_size=self.image_size,
+                std_min_px=self.posterior_std_min_px,
+                std_init_px=self.posterior_std_init_px,
+                std_max_px=self.posterior_std_max_px,
+            )
+        else:
+            logvar = raw_logvar
 
         scale_xy = self.scale_xy_head(backbone_features)
         scale_xy = scale_xy.view(batch_size, n_kp, -1)
@@ -850,7 +889,8 @@ class ParticleFeaturesEncoder(nn.Module):
     """
 
     def __init__(self, anchor_size, features_dim, image_size, cnn_channels=(16, 16, 32), margin=0, ch=3,
-                 use_resblock=False, enable_attn=False, hidden_dims=(256, 256), attn_dropout=0.1):
+                 use_resblock=False, enable_attn=False, hidden_dims=(256, 256), attn_dropout=0.1,
+                 scale_min=None, scale_max=None):
         super().__init__()
         # use_correlation_heatmaps: use correlation heatmaps as input to model particle properties (e.g., xy offset)
         self.anchor_size = anchor_size
@@ -864,6 +904,7 @@ class ParticleFeaturesEncoder(nn.Module):
         self.use_resblock = use_resblock
         self.features_dim = features_dim
         self.hidden_dims = hidden_dims
+        self.scale_min, self.scale_max = validate_scale_bounds(scale_min, scale_max)
         hidden_dim_1 = hidden_dims[0]
         hidden_dim_2 = hidden_dims[1]
 
@@ -908,8 +949,9 @@ class ParticleFeaturesEncoder(nn.Module):
         if z_scale is None:
             z_scale = (self.patch_size / img_size) * torch.ones_like(kp)
         else:
-            # assume unnormalized z_scale
-            z_scale = torch.sigmoid(z_scale)
+            z_scale = normalize_scale_for_spatial_transform(
+                z_scale, scale_min=self.scale_min, scale_max=self.scale_max
+            )
         z_pos = kp.reshape(-1, kp.shape[-1])
         z_scale = z_scale.view(-1, z_scale.shape[-1])
         out_dims = (batch_size * n_kp, x.shape[1], self.patch_size, self.patch_size)

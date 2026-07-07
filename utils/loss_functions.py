@@ -127,6 +127,17 @@ def calc_kl(logvar, mu, mu_o=0.0, logvar_o=0.0, reduce='sum', balance=0.5):
     return kl
 
 
+def calc_kl_diag_gaussians(mu_q, logvar_q, mu_p, logvar_p):
+    """Elementwise-coordinate KL(q || p), summed over the final dimension."""
+    return 0.5 * (
+        logvar_p
+        - logvar_q
+        + torch.exp(logvar_q - logvar_p)
+        + (mu_q - mu_p).pow(2) * torch.exp(-logvar_p)
+        - 1.0
+    ).sum(dim=-1)
+
+
 def calc_kl_bern(post_prob, prior_prob, eps=1e-15, reduce='none'):
     """
     Compute kl divergence of Bernoulli variable

@@ -8,6 +8,8 @@ import matplotlib.pyplot as plt
 from tqdm import tqdm
 import matplotlib
 import argparse
+from pathlib import Path
+import random
 # torch
 import torch
 import torch.nn.functional as F
@@ -30,13 +32,48 @@ torch.backends.cudnn.benchmark = False
 torch.backends.cudnn.deterministic = True
 
 
-def train_ddlp(config_path='./configs/balls.json'):
+def offset_scale_for_epoch(epoch, disabled_epochs=0, ramp_epochs=0):
+    disabled_epochs = max(0, int(disabled_epochs))
+    ramp_epochs = max(0, int(ramp_epochs))
+    if epoch < disabled_epochs:
+        return 0.0
+    if ramp_epochs <= 0:
+        return 1.0
+    return float(min(1.0, (epoch - disabled_epochs + 1) / ramp_epochs))
+
+
+def dynamics_beta_for_epoch(epoch, beta_max, start_epoch=0, ramp_epochs=0):
+    if epoch < int(start_epoch):
+        return 0.0
+    ramp_epochs = max(0, int(ramp_epochs))
+    if ramp_epochs == 0:
+        return float(beta_max)
+    progress = (float(epoch) - float(start_epoch)) / float(ramp_epochs)
+    return float(beta_max) * min(max(progress, 0.0), 1.0)
+
+
+def train_ddlp(
+    config_path='./configs/balls.json',
+    *,
+    num_epochs_override=None,
+):
     # load config
     try:
         config = get_config(config_path)
     except FileNotFoundError:
         raise SystemExit("config file not found")
+    if num_epochs_override is not None:
+        num_epochs_override = int(num_epochs_override)
+        if num_epochs_override <= 0:
+            raise ValueError("num_epochs_override must be positive")
+        config['num_epochs'] = num_epochs_override
     hparams = config  # to save a copy of the hyper-parameters
+    seed = int(config.get('seed', 0))
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
     
     # data and general
     ds = config['ds']
@@ -59,7 +96,7 @@ def train_ddlp(config_path='./configs/balls.json'):
     scheduler_gamma = config['scheduler_gamma']
     eval_im_metrics = config['eval_im_metrics']
     cond_steps = config['cond_steps']  # conditional frames for the dynamics module during inference
-    device = config['device']
+    device = os.environ.get('DDLP_DEVICE', config['device'])
     if 'cuda' in device:
         device = torch.device(f'{device}' if torch.cuda.is_available() else 'cpu')
     else:
@@ -87,15 +124,133 @@ def train_ddlp(config_path='./configs/balls.json'):
     use_transparency = config.get('use_transparency', True)
     use_scale = config.get('use_scale', True)
     fixed_scale_value = config.get('fixed_scale_value', anchor_s)
+    scale_mode = config.get('scale_mode', 'framewise_debug')
+    scale_decode_mode = config.get('scale_decode_mode', 'spatial_transform_only')
+    scale_moment_factor = config.get('scale_moment_factor', None)
+    scale_moment_eps = config.get('scale_moment_eps', 1e-6)
+    scale_moment_detach = config.get('scale_moment_detach', True)
+    scale_min = config.get('scale_min', None)
+    scale_max = config.get('scale_max', None)
     use_recentering = config.get('use_recentering', False)
+    recenter_update_position = bool(config.get('recenter_update_position', True))
+    recenter_weight_mode = config.get('recenter_weight_mode', 'alpha')
     use_fg_derived_bg_mask = config.get('use_fg_derived_bg_mask', True)
     use_sequence_shared_bg = config.get('use_sequence_shared_bg', False)
     use_additive_composition = config.get('use_additive_composition', False)
+    composition_mode = config.get('composition_mode', 'legacy_depth')
+    content_mode = config.get('content_mode', 'framewise_debug')
+    background_mode = config.get('background_mode', None)
+    use_fixed_background = config.get('use_fixed_background', False)
+    fixed_bg_value = float(config.get('fixed_bg_value', 1.0))
+    learn_fixed_background = bool(config.get('learn_fixed_background', True))
+    learn_fixed_RGB_background = bool(config.get('learn_fixed_RGB_background', False))
+    sequence_encoder_mode = str(config.get('sequence_encoder_mode', 'legacy')).strip().lower()
+    dynamics_mode = str(config.get('dynamics_mode', 'scheduled')).strip().lower()
+    deterministic_model = bool(config.get('deterministic_model', False))
+    dynamics_prior_type = config.get('dynamics_prior_type', 'legacy')
+    position_prior_type = config.get('position_prior_type', None)
+    dynamics_dt = float(config.get('dynamics_dt', 1.0))
+    dynamics_relation_aggregation = config.get(
+        'dynamics_relation_aggregation',
+        config.get('relation_aggregation', 'gated_sum'),
+    )
+    dynamics_acceleration_bound_enabled = bool(
+        config.get('dynamics_acceleration_bound_enabled', False)
+    )
+    dynamics_max_acceleration_px = float(
+        config.get('dynamics_max_acceleration_px', 1.0)
+    )
+    dynamics_environment_enabled = bool(
+        config.get('dynamics_environment_enabled', True)
+    )
+    dynamics_environment_grid_size = int(
+        config.get('dynamics_environment_grid_size', 8)
+    )
+    position_bound_loss_weight = float(
+        config.get('position_bound_loss_weight', 0.0)
+    )
+    attribute_prior_type = config.get(
+        'attribute_prior_type', 'static_broadcast'
+    )
+    training_stage = str(
+        config.get('training_stage', 'native_ddlp')
+    ).strip().lower()
+    if training_stage not in {'native_ddlp', 'stage1'}:
+        raise ValueError(
+            "train_ddlp.py implements Stage 1 native DDLP training. "
+            "Use train_prior_rollout.py for Stage 2."
+        )
+    dynamics_temporal_relative_bias = bool(
+        config.get('dynamics_temporal_relative_bias', True)
+    )
+    dynamics_particle_index_bias = bool(
+        config.get('dynamics_particle_index_bias', False)
+    )
+    dynamics_relation_dim = int(config.get('dynamics_relation_dim', 64))
+    dynamics_max_delta = float(config.get('dynamics_max_delta', 1.0))
+    posterior_position_mode = config.get('posterior_position_mode', 'legacy')
+    posterior_logvar_parameterization = config.get(
+        'posterior_logvar_parameterization', 'unbounded'
+    )
+    posterior_std_min_px = float(config.get('posterior_std_min_px', 0.1))
+    posterior_std_init_px = float(config.get('posterior_std_init_px', 0.5))
+    posterior_std_max_px = float(config.get('posterior_std_max_px', 4.0))
+    tracking_position_source = config.get('tracking_position_source', 'sample')
+    posterior_stochastic_start_epoch = config.get(
+        'posterior_stochastic_start_epoch', None
+    )
+    if posterior_stochastic_start_epoch is not None:
+        posterior_stochastic_start_epoch = int(
+            posterior_stochastic_start_epoch
+        )
+    beta_dyn_ramp_epochs = int(config.get('beta_dyn_ramp_epochs', 0))
+    checkpoint_load_mode = str(
+        config.get('checkpoint_load_mode', 'resume')
+    ).strip().lower()
+    if checkpoint_load_mode not in {'resume', 'weights_only'}:
+        raise ValueError(
+            "checkpoint_load_mode must be 'resume' or 'weights_only', "
+            f"got {checkpoint_load_mode!r}"
+        )
+    reset_posterior_logvar_on_load = bool(
+        config.get('reset_posterior_logvar_on_load', False)
+    )
+    proposal_type = config.get('proposal_type', 'patch')
+    proposal_selection_method = config.get('proposal_selection_method', None)
+    n_proposal_candidates = config.get('n_proposal_candidates', None)
+    proposal_nms_iou_thresh = config.get('proposal_nms_iou_thresh', 0.1)
+    proposal_nms_box_size_px = config.get('proposal_nms_box_size_px', None)
+    proposal_soft_tau = config.get('proposal_soft_tau', 0.1)
+    proposal_soft_sinkhorn_iters = config.get('proposal_soft_sinkhorn_iters', 5)
+    proposal_entmax_alpha = config.get('proposal_entmax_alpha', 1.5)
+    proposal_entmax_tau = config.get('proposal_entmax_tau', 0.1)
+    proposal_soft_nms_gamma = config.get('proposal_soft_nms_gamma', 4.0)
+    proposal_soft_nms_sigma_px = config.get('proposal_soft_nms_sigma_px', 12.0)
+    proposal_slot_attention_iters = config.get('proposal_slot_attention_iters', 3)
+    proposal_slot_attention_dim = config.get('proposal_slot_attention_dim', 64)
+    proposal_slot_attention_tau = config.get('proposal_slot_attention_tau', 1.0)
+    proposal_slot_attention_use_position = config.get('proposal_slot_attention_use_position', True)
+    proposal_slot_attention_use_variance = config.get('proposal_slot_attention_use_variance', True)
+    proposal_slot_attention_use_score = config.get('proposal_slot_attention_use_score', True)
+    proposal_heatmap_temperature = config.get('proposal_heatmap_temperature', 1.0)
+    proposal_backbone = config.get('proposal_backbone', 'dilated_fcn')
+    proposal_entropy_loss_weight = config.get('proposal_entropy_loss_weight', 0.0)
+    proposal_diversity_loss_weight = config.get('proposal_diversity_loss_weight', 0.0)
+    proposal_mask_activation = config.get('proposal_mask_activation', 'softplus')
+    proposal_min_mass = config.get('proposal_min_mass', 1e-3)
+    proposal_min_mass_loss_weight = config.get('proposal_min_mass_loss_weight', 0.0)
+    proposal_area_loss_weight = config.get('proposal_area_loss_weight', 0.0)
+    proposal_overlap_loss_weight = config.get('proposal_overlap_loss_weight', 0.0)
     use_bg_shuffle = config.get('use_bg_shuffle', False)
     bg_shuffle_prob = float(config.get('bg_shuffle_prob', 1.0))
     bg_shuffle_start_epoch = int(config.get('bg_shuffle_start_epoch', 0))
     if bg_shuffle_prob < 0.0 or bg_shuffle_prob > 1.0:
         raise ValueError(f"bg_shuffle_prob must be in [0, 1], got {bg_shuffle_prob}")
+    offset_warmup_epochs = int(config.get('offset_warmup_epochs', 0))
+    offset_warmup_ramp_epochs = int(config.get('offset_warmup_ramp_epochs', 0))
+    offset_warmup_force_framewise = bool(config.get('offset_warmup_force_framewise', True))
+    if offset_warmup_epochs < 0 or offset_warmup_ramp_epochs < 0:
+        raise ValueError("offset_warmup_epochs and offset_warmup_ramp_epochs must be non-negative")
 
     # optimization
     warmup_epoch = config['warmup_epoch']
@@ -123,7 +278,14 @@ def train_ddlp(config_path='./configs/balls.json'):
     start_epoch = config['start_dyn_epoch']
 
     # load data
-    dataset = get_video_dataset(ds, root, seq_len=timestep_horizon + 1, mode='train', image_size=image_size)
+    dataset = get_video_dataset(
+        ds,
+        root,
+        seq_len=timestep_horizon + 1,
+        mode='train',
+        image_size=image_size,
+        dataset_kwargs=config.get('dataset_kwargs'),
+    )
     dataloader = DataLoader(dataset, shuffle=True, batch_size=batch_size, num_workers=4, pin_memory=True,
                             drop_last=True)
     # model
@@ -140,20 +302,89 @@ def train_ddlp(config_path='./configs/balls.json'):
                               enable_enc_attn=enable_enc_attn, filtering_heuristic=filtering_heuristic,
                               use_depth=use_depth, use_transparency=use_transparency, use_scale=use_scale,
                               fixed_scale_value=fixed_scale_value, use_recentering=use_recentering,
+                              recenter_update_position=recenter_update_position,
+                              recenter_weight_mode=recenter_weight_mode,
+                              scale_mode=scale_mode,
+                              scale_decode_mode=scale_decode_mode,
+                              scale_moment_factor=scale_moment_factor,
+                              scale_moment_eps=scale_moment_eps,
+                              scale_moment_detach=scale_moment_detach,
+                              scale_min=scale_min,
+                              scale_max=scale_max,
                               use_fg_derived_bg_mask=use_fg_derived_bg_mask,
                               use_sequence_shared_bg=use_sequence_shared_bg,
-                              use_additive_composition=use_additive_composition).to(device)
+                              use_additive_composition=use_additive_composition,
+                              composition_mode=composition_mode, content_mode=content_mode,
+                              background_mode=background_mode,
+                              use_fixed_background=use_fixed_background, fixed_bg_value=fixed_bg_value,
+                              learn_fixed_background=learn_fixed_background,
+                              learn_fixed_RGB_background=learn_fixed_RGB_background,
+                              proposal_type=proposal_type,
+                              proposal_selection_method=proposal_selection_method,
+                              n_proposal_candidates=n_proposal_candidates,
+                              proposal_nms_iou_thresh=proposal_nms_iou_thresh,
+                              proposal_nms_box_size_px=proposal_nms_box_size_px,
+                              proposal_soft_tau=proposal_soft_tau,
+                              proposal_soft_sinkhorn_iters=proposal_soft_sinkhorn_iters,
+                              proposal_entmax_alpha=proposal_entmax_alpha,
+                              proposal_entmax_tau=proposal_entmax_tau,
+                              proposal_soft_nms_gamma=proposal_soft_nms_gamma,
+                              proposal_soft_nms_sigma_px=proposal_soft_nms_sigma_px,
+                              proposal_slot_attention_iters=proposal_slot_attention_iters,
+                              proposal_slot_attention_dim=proposal_slot_attention_dim,
+                              proposal_slot_attention_tau=proposal_slot_attention_tau,
+                              proposal_slot_attention_use_position=proposal_slot_attention_use_position,
+                              proposal_slot_attention_use_variance=proposal_slot_attention_use_variance,
+                              proposal_slot_attention_use_score=proposal_slot_attention_use_score,
+                              proposal_heatmap_temperature=proposal_heatmap_temperature,
+                              proposal_backbone=proposal_backbone,
+                              proposal_entropy_loss_weight=proposal_entropy_loss_weight,
+                              proposal_diversity_loss_weight=proposal_diversity_loss_weight,
+                              proposal_mask_activation=proposal_mask_activation,
+                              proposal_min_mass=proposal_min_mass,
+                              proposal_min_mass_loss_weight=proposal_min_mass_loss_weight,
+                              proposal_area_loss_weight=proposal_area_loss_weight,
+                              proposal_overlap_loss_weight=proposal_overlap_loss_weight,
+                              dynamics_prior_type=dynamics_prior_type,
+                              dynamics_temporal_relative_bias=dynamics_temporal_relative_bias,
+                              dynamics_particle_index_bias=dynamics_particle_index_bias,
+                              dynamics_relation_dim=dynamics_relation_dim,
+                              dynamics_max_delta=dynamics_max_delta,
+                              posterior_position_mode=posterior_position_mode,
+                              posterior_logvar_parameterization=posterior_logvar_parameterization,
+                              posterior_std_min_px=posterior_std_min_px,
+                              posterior_std_init_px=posterior_std_init_px,
+                              posterior_std_max_px=posterior_std_max_px,
+                              tracking_position_source=tracking_position_source,
+                              dataset_name=ds,
+                              position_prior_type=position_prior_type,
+                              dynamics_dt=dynamics_dt,
+                              dynamics_relation_aggregation=dynamics_relation_aggregation,
+                              dynamics_acceleration_bound_enabled=dynamics_acceleration_bound_enabled,
+                              dynamics_max_acceleration_px=dynamics_max_acceleration_px,
+                              dynamics_environment_enabled=dynamics_environment_enabled,
+                              dynamics_environment_grid_size=dynamics_environment_grid_size,
+                              position_bound_loss_weight=position_bound_loss_weight,
+                              attribute_prior_type=attribute_prior_type).to(device)
     print(model.info())
     if use_bg_shuffle:
         print(f"background shuffle enabled: prob={bg_shuffle_prob}, start_epoch={bg_shuffle_start_epoch}")
 
     # prepare saving location
     run_name = f'{ds}_ddlp' + run_prefix
-    log_dir = prepare_logdir(runname=run_name, src_dir='./outputs')
+    configured_output_dir = config.get('output_dir')
+    if configured_output_dir:
+        log_dir = str(Path(configured_output_dir).expanduser().resolve())
+    else:
+        log_dir = prepare_logdir(runname=run_name, src_dir='./outputs')
     if not os.path.exists(log_dir):
         os.makedirs(log_dir)
     fig_dir = os.path.join(log_dir, 'figures')
     save_dir = os.path.join(log_dir, 'saves')
+    # Matrix runs provide an explicit output directory instead of going
+    # through prepare_logdir(), so create the same required subdirectories.
+    os.makedirs(fig_dir, exist_ok=True)
+    os.makedirs(save_dir, exist_ok=True)
     save_config(log_dir, hparams)
 
     # prepare loss functions
@@ -172,8 +403,41 @@ def train_ddlp(config_path='./configs/balls.json'):
     if load_model and pretrained_path is not None:
         try:
             checkpoint = torch.load(pretrained_path, map_location=device)
+            if checkpoint_load_mode == 'weights_only':
+                state_dict = (
+                    checkpoint['model_state_dict']
+                    if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint
+                    else checkpoint
+                )
+                if model.uses_factorized_position_prior:
+                    state_dict = {
+                        key: value for key, value in state_dict.items()
+                        if not key.startswith('dyn_module.')
+                    }
+                incompatible = model.load_state_dict(state_dict, strict=False)
+                allowed_missing_prefixes = (
+                    'position_dyn_module.',
+                    'dyn_module.',
+                    'attribute_dyn_module.',
+                )
+                unexpected_missing = [
+                    key for key in incompatible.missing_keys
+                    if not key.startswith(allowed_missing_prefixes)
+                ]
+                if unexpected_missing or incompatible.unexpected_keys:
+                    raise ValueError(
+                        "Unexpected checkpoint incompatibility in weights-only mode. "
+                        f"missing={unexpected_missing}, "
+                        f"unexpected={incompatible.unexpected_keys}"
+                    )
+                if reset_posterior_logvar_on_load:
+                    model.reset_position_logvar_outputs()
+                train_start_epoch = 0
+                resume_iteration = None
+                print("Loaded checkpoint weights only; optimizer, scheduler, and epoch were reset.")
+                print(f"  - initialized new keys: {incompatible.missing_keys}")
             # Support both old format (state_dict only) and new format (full checkpoint)
-            if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
+            elif isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
                 # NEW FORMAT: Full checkpoint with optimizer and scheduler states
                 model.load_state_dict(checkpoint['model_state_dict'])
                 optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
@@ -225,8 +489,10 @@ def train_ddlp(config_path='./configs/balls.json'):
         except ValueError:
             # Re-raise ValueError to stop execution
             raise
-        except Exception as e:
-            print(f"✗ Error loading checkpoint: {e}")
+        except Exception as exc:
+            raise RuntimeError(
+                f"failed to load model checkpoint: {pretrained_path}"
+            ) from exc
 
     # log statistics
     losses = []
@@ -293,8 +559,44 @@ def train_ddlp(config_path='./configs/balls.json'):
             # prepare model inputs
             x = batch[0].to(device) # get video of size [batch_size, seq_len, ch, h, w] 
             x_prior = x  # the input image to the prior is the same as the posterior
-            noisy = (epoch < (warmup_epoch + 1))
-            forward_dyn = (epoch >= start_epoch)  # forward through the dynamics module
+            if posterior_stochastic_start_epoch is None:
+                deterministic_this_epoch = deterministic_model
+            else:
+                deterministic_this_epoch = (
+                    epoch < posterior_stochastic_start_epoch
+                )
+            noisy = (
+                (not deterministic_this_epoch)
+                and (epoch < (warmup_epoch + 1))
+            )
+            if sequence_encoder_mode == 'tracking':
+                use_tracking_encoder = True
+            elif sequence_encoder_mode == 'framewise':
+                use_tracking_encoder = False
+            else:
+                # legacy behavior ties tracking to start_dyn_epoch
+                use_tracking_encoder = (epoch >= start_epoch)
+            offset_scale = offset_scale_for_epoch(
+                epoch, disabled_epochs=offset_warmup_epochs,
+                ramp_epochs=offset_warmup_ramp_epochs
+            )
+            if offset_warmup_force_framewise and offset_scale < 1.0:
+                use_tracking_encoder = False
+
+            if dynamics_mode == 'none':
+                run_dynamics = False
+            elif dynamics_mode in ('always', 'on', 'true'):
+                run_dynamics = True
+            else:
+                # scheduled + legacy default
+                run_dynamics = (epoch >= start_epoch)
+            beta_dyn_epoch = dynamics_beta_for_epoch(
+                epoch,
+                beta_dyn,
+                start_epoch=start_epoch,
+                ramp_epochs=beta_dyn_ramp_epochs,
+            )
+
             apply_bg_shuffle = (
                 use_bg_shuffle and
                 (not use_sequence_shared_bg) and
@@ -303,18 +605,21 @@ def train_ddlp(config_path='./configs/balls.json'):
             )
             
             # iteration-wise forward pass
-            model_output = model(x, x_prior=x_prior, warmup=(epoch < warmup_epoch), noisy=noisy, bg_masks_from_fg=False,
-                                 forward_dyn=forward_dyn, train_enc_prior=train_enc_prior,
-                                 num_static_frames=num_static_frames, apply_bg_shuffle=apply_bg_shuffle)
+            model_output = model(x, x_prior=x_prior, deterministic=deterministic_this_epoch,
+                                 warmup=(epoch < warmup_epoch), noisy=noisy, bg_masks_from_fg=False,
+                                 forward_dyn=run_dynamics, train_enc_prior=train_enc_prior,
+                                 num_static_frames=num_static_frames, apply_bg_shuffle=apply_bg_shuffle,
+                                 use_tracking_encoder=use_tracking_encoder, run_dynamics=run_dynamics,
+                                 offset_scale=offset_scale)
             
             # calculate loss
-            if epoch >= start_epoch:
+            if run_dynamics:
                 discount = iteration / torch.tensor(max_iterations_per_step, device=x.device)
                 discount = discount.clamp(0.0, 1.0)
                 iteration += 1
 
                 all_losses = model.calc_elbo(x, model_output, warmup=(epoch < warmup_epoch), beta_kl=beta_kl,
-                                             beta_dyn=beta_dyn, beta_rec=beta_rec, kl_balance=kl_balance,
+                                             beta_dyn=beta_dyn_epoch, beta_rec=beta_rec, kl_balance=kl_balance,
                                              dynamic_discount=discount, recon_loss_type=recon_loss_type,
                                              recon_loss_func=recon_loss_func, beta_dyn_rec=beta_dyn_rec,
                                              num_static=num_static_frames, noisy=noisy)
@@ -340,6 +645,8 @@ def train_ddlp(config_path='./configs/balls.json'):
             logvar_offset = model_output['logvar_offset']
             rec_x = model_output['rec']
             mu_scale = model_output['mu_scale']
+            z_scale_decode = model_output.get('z_scale_decode', mu_scale)
+            z_scale_static = model_output.get('z_scale_static', None)
             mu_depth = model_output['mu_depth']
             
             # object stuff
@@ -416,13 +723,27 @@ def train_ddlp(config_path='./configs/balls.json'):
         log_str += f'kl_balance: {kl_balance:.3f}, kl_kp: {losses_kl_kp[-1]:.3f}, kl_feat: {losses_kl_feat[-1]:.3f}\n'
         log_str += f'kl_scale: {losses_kl_scale[-1]:.3f}, kl_depth: {losses_kl_depth[-1]:.3f}, kl_obj_on: {losses_kl_obj_on[-1]:.3f}\n'
         log_str += f'kl_dyn: {losses_kl_dyn[-1]:.3f}\n'
+        log_str += f'beta_dyn_effective: {dynamics_beta_for_epoch(epoch, beta_dyn, start_epoch, beta_dyn_ramp_epochs):.6f}\n'
         log_str += f'mu max: {mu_tot.max()}, mu min: {mu_tot.min()}\n'
         log_str += f'mu offset max: {mu_offset.max()}, mu offset min: {mu_offset.min()}\n'
+        log_str += f'offset scale: {offset_scale:.3f}\n'
         log_str += f'val loss (freq: {eval_epoch_freq}): {valid_loss:.3f},' \
                    f' best: {best_valid_loss:.3f} @ epoch: {best_valid_epoch}\n'
         if obj_on is not None:
             log_str += f'obj_on max: {obj_on.max()}, obj_on min: {obj_on.min()}\n'
-            log_str += f'scale max: {mu_scale.sigmoid().max()}, scale min: {mu_scale.sigmoid().min()}\n'
+            scale_norm = model.fg_module._scale_logits_to_norm(mu_scale)
+            scale_decode_norm = model.fg_module._scale_logits_to_norm(z_scale_decode)
+            log_str += f'scale max: {scale_norm.max()}, scale min: {scale_norm.min()}\n'
+            log_str += f'decode scale max: {scale_decode_norm.max()}, decode scale min: {scale_decode_norm.min()}\n'
+            if z_scale_static is not None:
+                scale_static_norm = model.fg_module._scale_logits_to_norm(z_scale_static)
+                log_str += f'static scale max: {scale_static_norm.max()}, static scale min: {scale_static_norm.min()}\n'
+            if 'scale_temporal_var_raw' in model_output:
+                log_str += (
+                    f'scale temporal var raw/decode: '
+                    f'{model_output["scale_temporal_var_raw"].detach().item():.6f} / '
+                    f'{model_output["scale_temporal_var_decode"].detach().item():.6f}\n'
+                )
             log_str += f'depth max: {mu_depth.max()}, depth min: {mu_depth.min()}\n'
         if eval_im_metrics:
             log_str += f'val lpips (freq: {eval_epoch_freq}): {val_lpips:.3f},' \
@@ -462,13 +783,14 @@ def train_ddlp(config_path='./configs/balls.json'):
 
             # plot bounding boxes using top-k keypoints and their corresponding scales, with NMS
             kp_batch = mu_plot
-            scale_batch = mu_scale
+            scale_batch = model.fg_module._scale_logits_to_norm(z_scale_decode)
             img_with_masks_nms, nms_ind = plot_bb_on_image_batch_from_z_scale_nms(
                 kp_batch, scale_batch, x,
                 scores=bb_scores,
                 iou_thresh=iou_thresh,
                 thickness=1, max_imgs=max_imgs,
-                hard_thresh=hard_threshold
+                hard_thresh=hard_threshold,
+                scale_normalized=True
             )
             alpha_masks = torch.where(alpha_masks < 0.05, 0.0, 1.0)
             img_with_masks_alpha_nms, _ = plot_bb_on_image_batch_from_masks_nms(
@@ -503,7 +825,8 @@ def train_ddlp(config_path='./configs/balls.json'):
             '{}/image_{}.jpg'.format(fig_dir, epoch), nrow=8, pad_value=1)
 
             with torch.no_grad():
-                _, dec_objects_rgb = torch.split(dec_objects_original, [1, 3], dim=2)
+                dec_objects_alpha, dec_objects_rgb = torch.split(dec_objects_original, [1, 3], dim=2)
+                dec_objects_alpha = dec_objects_alpha.reshape(-1, *dec_objects_alpha.shape[2:])
                 dec_objects_rgb = dec_objects_rgb.reshape(-1, *dec_objects_rgb.shape[2:])
                 cropped_objects_original = cropped_objects_original.clone().reshape(-1, 3,
                                                                                     cropped_objects_original.shape[
@@ -514,9 +837,18 @@ def train_ddlp(config_path='./configs/balls.json'):
                     cropped_objects_original = F.interpolate(cropped_objects_original,
                                                              size=dec_objects_rgb.shape[-1],
                                                              align_corners=False, mode='bilinear')
+                dec_alpha_vis = dec_objects_alpha.repeat(1, 3, 1, 1)
+                bg_rgb = bg.mean(dim=(-2, -1), keepdim=True)
+                bg_rgb = bg_rgb.unsqueeze(1).expand(-1, dec_objects_original.shape[1], -1, -1, -1)
+                bg_rgb = bg_rgb.reshape(-1, bg_rgb.shape[-3], 1, 1)
+                fg_residual = (dec_objects_alpha * (dec_objects_rgb - bg_rgb).abs()).clamp(0, 1)
             vutils.save_image(
-                torch.cat([cropped_objects_original[:max_imgs * 2, -3:], dec_objects_rgb[:max_imgs * 2, -3:]],
-                          dim=0).data.cpu(), '{}/image_obj_{}.jpg'.format(fig_dir, epoch),
+                torch.cat([
+                    cropped_objects_original[:max_imgs * 2, -3:],
+                    dec_objects_rgb[:max_imgs * 2, -3:],
+                    dec_alpha_vis[:max_imgs * 2, -3:],
+                    fg_residual[:max_imgs * 2, -3:]
+                ], dim=0).data.cpu(), '{}/image_obj_{}.jpg'.format(fig_dir, epoch),
                 nrow=8, pad_value=1)
 
             checkpoint = {
@@ -524,9 +856,14 @@ def train_ddlp(config_path='./configs/balls.json'):
                 'optimizer_state_dict': optimizer.state_dict(),
                 'scheduler_state_dict': scheduler.state_dict(),
                 'epoch': epoch,
-                'iteration': iteration
+                'iteration': iteration,
+                'training_stage': 'native_ddlp',
             }
             torch.save(checkpoint, os.path.join(save_dir, f'{ds}_ddlp{run_prefix}.pth'))
+            torch.save(
+                checkpoint,
+                os.path.join(save_dir, 'stage1_native_last.pth'),
+            )
             animate_trajectory_ddlp(model, config, epoch, device=device, fig_dir=fig_dir,
                                     timestep_horizon=animation_horizon,
                                     num_trajetories=1, train=True, cond_steps=cond_steps)
@@ -537,7 +874,9 @@ def train_ddlp(config_path='./configs/balls.json'):
                                                       recon_loss_type=recon_loss_type, device=device,
                                                       save_image=True, fig_dir=fig_dir, topk=topk,
                                                       recon_loss_func=recon_loss_func, beta_rec=beta_rec,
-                                                      beta_dyn=beta_dyn, iou_thresh=iou_thresh,
+                                                      beta_dyn=dynamics_beta_for_epoch(
+                                                          epoch, beta_dyn, start_epoch, beta_dyn_ramp_epochs
+                                                      ), iou_thresh=iou_thresh,
                                                       timestep_horizon=timestep_horizon,
                                                       animation_horizon=animation_horizon,
                                                       beta_kl=beta_kl, kl_balance=kl_balance, beta_dyn_rec=beta_dyn_rec)
@@ -555,11 +894,16 @@ def train_ddlp(config_path='./configs/balls.json'):
                     'optimizer_state_dict': optimizer.state_dict(),
                     'scheduler_state_dict': scheduler.state_dict(),
                     'epoch': epoch,
-                    'iteration': iteration
+                    'iteration': iteration,
+                    'training_stage': 'native_ddlp',
                 }
                 torch.save(checkpoint,
                            os.path.join(save_dir,
                                         f'{ds}_ddlp{run_prefix}_best.pth'))
+                torch.save(
+                    checkpoint,
+                    os.path.join(save_dir, 'stage1_native_best.pth'),
+                )
             torch.cuda.empty_cache()
             if eval_im_metrics and epoch > 0:
                 # Use animation_horizon for image metrics evaluation
@@ -583,10 +927,17 @@ def train_ddlp(config_path='./configs/balls.json'):
                         'optimizer_state_dict': optimizer.state_dict(),
                         'scheduler_state_dict': scheduler.state_dict(),
                         'epoch': epoch,
-                        'iteration': iteration
+                        'iteration': iteration,
+                        'training_stage': 'native_ddlp',
                     }
                     torch.save(checkpoint,
                                os.path.join(save_dir, f'{ds}_ddlp{run_prefix}_best_lpips.pth'))
+                    torch.save(
+                        checkpoint,
+                        os.path.join(
+                            save_dir, 'stage1_native_best_lpips.pth'
+                        ),
+                    )
                 torch.cuda.empty_cache()
         
         # collect validation losses
@@ -621,6 +972,18 @@ def train_ddlp(config_path='./configs/balls.json'):
             plt.savefig(f'{fig_dir}/{run_name}_graph.jpg')
             plt.close('all')
     
+    final_checkpoint = {
+        'model_state_dict': model.state_dict(),
+        'optimizer_state_dict': optimizer.state_dict(),
+        'scheduler_state_dict': scheduler.state_dict(),
+        'epoch': num_epochs - 1,
+        'iteration': iteration,
+        'training_stage': 'native_ddlp',
+    }
+    torch.save(
+        final_checkpoint,
+        os.path.join(save_dir, 'stage1_native_last.pth'),
+    )
     return model
 
 
@@ -628,6 +991,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="DDLP Single-GPU Training")
     parser.add_argument("-d", "--dataset", type=str, default='balls',
                         help="dataset of to train the model on: ['traffic', 'clevrer', 'obj3d128', 'phyre']")
+    parser.add_argument(
+        "--num-epochs",
+        type=int,
+        default=None,
+        help="Override num_epochs from the JSON configuration.",
+    )
     args = parser.parse_args()
     ds = args.dataset
     if ds.endswith('json'):
@@ -635,4 +1004,4 @@ if __name__ == "__main__":
     else:
         conf_path = os.path.join('./configs', f'{ds}.json')
 
-    train_ddlp(conf_path)
+    train_ddlp(conf_path, num_epochs_override=args.num_epochs)

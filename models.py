@@ -13,14 +13,101 @@ from modules.modules import KeyPointCNNOriginal, VariationalKeyPointPatchEncoder
 
 from modules.modules import ParticleAttributeEncoder, ParticleFeaturesEncoder, ParticleFilterMixer
 from modules.dynamics_modules import DynamicsDLP
+from modules.position_dynamics import V2ModeBPositionPrior
+from modules.motion_priors.factory import (
+    build_position_prior,
+    resolve_position_prior_type,
+)
+from modules.attribute_dynamics import (
+    AttributeDynamicsDLP,
+    normalize_attribute_prior_type,
+)
+from modules.proposal_selection import (
+    ENTMAX_METHODS,
+    SLOT_ATTENTION_METHODS,
+    ProposalSlotAttention,
+    is_legacy_proposal_selection,
+    normalize_proposal_selection_method,
+    proposal_scores_from_variance,
+    select_soft_nms_entmax,
+    select_topk_variance,
+    select_variance_nms,
+    soft_assign_proposals,
+    standardize_scores,
+)
+from modules.proposal_modules import (
+    FullImageHeatmapProposal,
+    MaskCentroidProposal,
+    normalize_proposal_type,
+)
 # util functions
 from utils.util_func import reparameterize, create_masks_fast, spatial_transform, calc_model_size
-from utils.loss_functions import ChamferLossKL, calc_kl, calc_reconstruction_loss, VGGDistance, calc_kl_beta_dist
+from utils.loss_functions import (
+    ChamferLossKL,
+    calc_kl,
+    calc_kl_beta_dist,
+    calc_kl_diag_gaussians,
+    calc_reconstruction_loss,
+    VGGDistance,
+)
+from utils.scale_utils import norm_scale_to_logits, scale_logits_to_norm, validate_scale_bounds
 
 
-def _safe_logit(value, eps=1e-6):
-    value = min(max(float(value), eps), 1.0 - eps)
-    return float(np.log(value / (1.0 - value)))
+def _canonical_scale_mode(mode):
+    if mode is None:
+        return "framewise_debug"
+    mode_l = str(mode).strip().lower()
+    if mode_l in ("framewise", "framewise_debug"):
+        return "framewise_debug"
+    if mode_l in ("first", "first_frame"):
+        return "first_frame"
+    if mode_l in ("burnin", "burnin_mean", "static_burnin_mean", "context_mean"):
+        return "burnin_mean"
+    if mode_l in (
+        "proposal_moment",
+        "proposal_moment_static",
+        "geometric_moment",
+        "burnin_moment",
+        "moment_static",
+    ):
+        return "proposal_moment"
+    if mode_l in ("fixed", "fixed_scale"):
+        return "fixed"
+    raise ValueError(
+        f"unknown scale_mode: {mode}. "
+        "Expected 'framewise_debug', 'first_frame', 'burnin_mean', "
+        "'proposal_moment', or 'fixed'."
+    )
+
+
+def _canonical_scale_decode_mode(mode):
+    if mode is None:
+        return "spatial_transform_only"
+    mode_l = str(mode).strip().lower()
+    if mode_l in ("spatial_transform_only", "renderer_only", "stn_only"):
+        return "spatial_transform_only"
+    raise ValueError(
+        f"unknown scale_decode_mode: {mode}. "
+        "Only 'spatial_transform_only' is currently supported."
+    )
+
+
+def _canonical_dynamics_prior_type(prior_type, dataset_name=None):
+    return resolve_position_prior_type(prior_type, dataset_name)
+
+
+def _canonical_posterior_position_mode(mode):
+    if mode is None:
+        return "legacy"
+    mode_l = str(mode).strip().lower()
+    if mode_l in {"legacy", "global_deterministic_flag"}:
+        return "legacy"
+    if mode_l in {"stochastic_conditional", "conditional"}:
+        return "stochastic_conditional"
+    raise ValueError(
+        f"unknown posterior_position_mode: {mode}. "
+        "Expected 'legacy' or 'stochastic_conditional'."
+    )
 
 
 def _build_local_grid(h, w, device, dtype):
@@ -48,6 +135,33 @@ def _alpha_centroid_yx(alpha_maps, eps=1e-6):
     return centroid_yx, valid_mask
 
 
+def _canonical_composition_mode(mode):
+    if mode is None:
+        return "legacy_depth"
+    mode_l = str(mode).strip().lower()
+    if mode_l in ("additive_alpha", "premult_alpha"):
+        return "premult_alpha"
+    if mode_l in ("legacy", "legacy_depth", "depth", "depth_softmax"):
+        return "legacy_depth"
+    return mode_l
+
+
+def _canonical_recenter_weight_mode(mode):
+    if mode is None:
+        return "alpha"
+    mode_l = str(mode).strip().lower()
+    if mode_l in ("alpha", "alpha_mask"):
+        return "alpha"
+    if mode_l in ("alpha_rgb_bgdiff", "alpha_bgdiff", "foreground_residual"):
+        return "alpha_rgb_bgdiff"
+    if mode_l in ("rgb_bgdiff", "rgb_residual", "foreground_rgb_residual"):
+        return "rgb_bgdiff"
+    raise ValueError(
+        f"unknown recenter_weight_mode: {mode}. "
+        "Expected 'alpha', 'alpha_rgb_bgdiff', or 'rgb_bgdiff'."
+    )
+
+
 class FgDLP(nn.Module):
     def __init__(self, cdim=3, enc_channels=(16, 16, 32), prior_channels=(16, 16, 32), image_size=64, n_kp=1,
                  pad_mode='replicate', sigma=1.0, dropout=0.0,
@@ -55,7 +169,16 @@ class FgDLP(nn.Module):
                  kp_range=(-1, 1), kp_activation="tanh", anchor_s=0.25,
                  use_resblock=False, use_correlation_heatmaps=True, enable_enc_attn=False,
                  filtering_heuristic='variance', use_depth=True, use_transparency=True,
-                 use_scale=True, fixed_scale_value=None, use_recentering=False):
+                 use_scale=True, fixed_scale_value=None, use_recentering=False,
+                 recenter_update_position=True, composition_mode="legacy_depth",
+                 recenter_weight_mode="alpha", proposal_type="patch",
+                 n_proposal_candidates=None,
+                 proposal_heatmap_temperature=1.0, proposal_backbone="dilated_fcn",
+                 proposal_mask_activation="softplus", proposal_min_mass=1e-3,
+                 scale_min=None, scale_max=None,
+                 posterior_logvar_parameterization="unbounded",
+                 posterior_std_min_px=0.1, posterior_std_init_px=0.5,
+                 posterior_std_max_px=4.0):
         super(FgDLP, self).__init__()
         """
         DLP Foreground Module -- extract objects from an image
@@ -97,6 +220,23 @@ class FgDLP(nn.Module):
         self.use_transparency = use_transparency
         self.use_scale = use_scale
         self.use_recentering = use_recentering
+        self.recenter_update_position = bool(recenter_update_position)
+        self.composition_mode = _canonical_composition_mode(composition_mode)
+        self.recenter_weight_mode = _canonical_recenter_weight_mode(recenter_weight_mode)
+        self.proposal_type = normalize_proposal_type(proposal_type)
+        self.n_proposal_candidates = (
+            n_kp_enc if n_proposal_candidates is None else int(n_proposal_candidates)
+        )
+        if self.proposal_type != "patch" and self.n_proposal_candidates < self.n_kp_enc:
+            raise ValueError(
+                "n_proposal_candidates must be >= n_kp_enc for full-image proposal modules. "
+                f"Got n_proposal_candidates={self.n_proposal_candidates}, n_kp_enc={self.n_kp_enc}."
+            )
+        self.proposal_heatmap_temperature = float(proposal_heatmap_temperature)
+        self.proposal_backbone = str(proposal_backbone).strip().lower()
+        self.proposal_mask_activation = str(proposal_mask_activation).strip().lower()
+        self.proposal_min_mass = float(proposal_min_mass)
+        self.scale_min, self.scale_max = validate_scale_bounds(scale_min, scale_max)
         self.fixed_scale_value = anchor_s if fixed_scale_value is None else fixed_scale_value
         self.obj_patch_size = np.round(anchor_s * (image_size - 1)).astype(int)
         self.exclusive_patches = False
@@ -105,7 +245,12 @@ class FgDLP(nn.Module):
         self.use_correlation_heatmaps = use_correlation_heatmaps
         self.enable_enc_attn = enable_enc_attn
         self.register_buffer('fixed_scale_logit',
-                             torch.tensor(_safe_logit(self.fixed_scale_value), dtype=torch.float32))
+                             torch.tensor(
+                                 norm_scale_to_logits(
+                                     self.fixed_scale_value, self.scale_min, self.scale_max
+                                 ),
+                                 dtype=torch.float32,
+                             ))
         assert filtering_heuristic in ['distance', 'variance',
                                        'random', 'none'], f'unknown filtering heuristic: {filtering_heuristic}'
         self.filtering_heuristic = filtering_heuristic
@@ -117,6 +262,25 @@ class FgDLP(nn.Module):
                                                      pad_mode=pad_mode, sigma=sigma, dropout=dropout,
                                                      learnable_logvar=False, learned_feature_dim=0,
                                                      use_resblock=self.use_resblock)
+        if self.proposal_type == "patch":
+            self.proposal_module = None
+        elif self.proposal_type == "full_image_heatmap":
+            self.proposal_module = FullImageHeatmapProposal(
+                cdim=cdim, image_size=image_size, n_kp=self.n_proposal_candidates, kp_range=kp_range,
+                pad_mode=pad_mode, temperature=self.proposal_heatmap_temperature,
+                backbone=self.proposal_backbone
+            )
+        elif self.proposal_type == "mask_centroid":
+            self.proposal_module = MaskCentroidProposal(
+                cdim=cdim, image_size=image_size, n_kp=self.n_proposal_candidates, kp_range=kp_range,
+                pad_mode=pad_mode, activation=self.proposal_mask_activation,
+                min_mass=self.proposal_min_mass, backbone=self.proposal_backbone
+            )
+        else:
+            raise ValueError(
+                f"unknown proposal_type: {proposal_type}. "
+                "Expected 'patch', 'full_image_heatmap', or 'mask_centroid'."
+            )
 
         # posterior encoder
         if self.filtering_heuristic == 'none':
@@ -124,7 +288,9 @@ class FgDLP(nn.Module):
             self.particle_mixer = ParticleFilterMixer(anchor_size=anchor_s, image_size=image_size,
                                                       margin=0, ch=cdim, n_kp_prior=self.n_kp_total,
                                                       n_kp_enc=self.n_kp_enc,
-                                                      cnn_channels=prior_channels)
+                                                      cnn_channels=prior_channels,
+                                                      scale_min=self.scale_min,
+                                                      scale_max=self.scale_max)
         else:
             self.particle_mixer = nn.Identity()
         # attribute encoder - anchor (z_a), offset (z_o), scale (z_s), transparency (z_t) and depth (z_d)
@@ -134,13 +300,21 @@ class FgDLP(nn.Module):
                                                                use_resblock=self.use_resblock,
                                                                max_offset=1.0, cnn_channels=prior_channels,
                                                                use_correlation_heatmaps=use_correlation_heatmaps,
-                                                               enable_attn=self.enable_enc_attn, attn_dropout=0.0)
+                                                               enable_attn=self.enable_enc_attn, attn_dropout=0.0,
+                                                               scale_min=self.scale_min,
+                                                               scale_max=self.scale_max,
+                                                               posterior_logvar_parameterization=posterior_logvar_parameterization,
+                                                               posterior_std_min_px=posterior_std_min_px,
+                                                               posterior_std_init_px=posterior_std_init_px,
+                                                               posterior_std_max_px=posterior_std_max_px)
         # appearance encoder - visual features encoder (z_f)
         self.particle_features_enc = ParticleFeaturesEncoder(anchor_s, learned_feature_dim,
                                                              image_size,
                                                              cnn_channels=prior_channels,
                                                              margin=0, enable_attn=self.enable_enc_attn,
-                                                             attn_dropout=0.0)
+                                                             attn_dropout=0.0,
+                                                             scale_min=self.scale_min,
+                                                             scale_max=self.scale_max)
 
         # object decoder
         self.object_dec = ObjectDecoderCNN(patch_size=(self.obj_patch_size, self.obj_patch_size), num_chans=4,
@@ -150,7 +324,10 @@ class FgDLP(nn.Module):
     def get_parameters(self, prior=True, encoder=True, decoder=True):
         parameters = []
         if prior:
-            parameters.extend(list(self.prior.parameters()))
+            if self.proposal_module is None:
+                parameters.extend(list(self.prior.parameters()))
+            else:
+                parameters.extend(list(self.proposal_module.parameters()))
         if encoder:
             parameters.extend(list(self.particle_mixer.parameters()))
             parameters.extend(list(self.particle_attribute_enc.parameters()))
@@ -163,7 +340,10 @@ class FgDLP(nn.Module):
     def set_require_grad(self, prior_value=True, enc_value=True, dec_value=True):
         # prior
         for param in self.prior.parameters():
-            param.requires_grad = prior_value
+            param.requires_grad = prior_value and self.proposal_module is None
+        if self.proposal_module is not None:
+            for param in self.proposal_module.parameters():
+                param.requires_grad = prior_value
         # encoder
         for param in self.particle_mixer.parameters():
             param.requires_grad = enc_value
@@ -190,15 +370,67 @@ class FgDLP(nn.Module):
                 # use pytorch's default
                 pass
 
+    def reset_position_logvar_outputs(self):
+        self.particle_attribute_enc.reset_position_logvar_outputs()
+
     def _constant_scale_like(self, reference, normalized=False):
         scalar = self.fixed_scale_value if normalized else float(self.fixed_scale_logit.item())
         scalar_t = torch.tensor(scalar, device=reference.device, dtype=reference.dtype)
         return torch.ones_like(reference) * scalar_t
 
-    def _recenter_decoded_objects(self, dec_objects, z_kp, z_scale=None, eps=1e-6):
+    def _scale_logits_to_norm(self, scale_logits):
+        return scale_logits_to_norm(scale_logits, scale_min=self.scale_min, scale_max=self.scale_max)
+
+    def _prepare_recenter_background(self, bg_reference, dec_objects):
+        bsz, _, _, patch_h, patch_w = dec_objects.shape
+        if bg_reference is None:
+            bg_reference = torch.ones(
+                1, self.cdim, 1, 1, device=dec_objects.device, dtype=dec_objects.dtype
+            )
+        else:
+            bg_reference = bg_reference.to(device=dec_objects.device, dtype=dec_objects.dtype)
+
+        if bg_reference.dim() == 1:
+            bg_reference = bg_reference.view(1, self.cdim, 1, 1)
+        elif bg_reference.dim() == 2:
+            bg_reference = bg_reference[:, :, None, None]
+        elif bg_reference.dim() == 4 and bg_reference.shape[-2:] != (1, 1):
+            bg_reference = bg_reference.mean(dim=(-2, -1), keepdim=True)
+        elif bg_reference.dim() == 5 and bg_reference.shape[-2:] != (patch_h, patch_w):
+            bg_reference = bg_reference.mean(dim=(-2, -1), keepdim=True)
+
+        if bg_reference.dim() == 4:
+            if bg_reference.shape[0] == 1 and bsz != 1:
+                bg_reference = bg_reference.expand(bsz, -1, -1, -1)
+            bg_reference = bg_reference[:, None]
+        elif bg_reference.dim() == 5:
+            if bg_reference.shape[0] == 1 and bsz != 1:
+                bg_reference = bg_reference.expand(bsz, -1, -1, -1, -1)
+        else:
+            raise ValueError(
+                f"Unsupported recenter background shape: {tuple(bg_reference.shape)}"
+            )
+        return bg_reference
+
+    def _recenter_weight_maps(self, dec_objects, bg_reference=None):
         alpha_patch = dec_objects[:, :, 0]
-        mu_local_yx, valid_mask = _alpha_centroid_yx(alpha_patch, eps=eps)
-        shift_local = -mu_local_yx
+        if self.recenter_weight_mode == "alpha":
+            return alpha_patch
+        if self.recenter_weight_mode == "alpha_rgb_bgdiff":
+            rgb_patch = dec_objects[:, :, 1:]
+            bg_patch = self._prepare_recenter_background(bg_reference, dec_objects)
+            bgdiff_sq = (rgb_patch - bg_patch).pow(2).sum(dim=2)
+            return alpha_patch * bgdiff_sq
+        if self.recenter_weight_mode == "rgb_bgdiff":
+            rgb_patch = dec_objects[:, :, 1:]
+            bg_patch = self._prepare_recenter_background(bg_reference, dec_objects)
+            return (rgb_patch - bg_patch).pow(2).sum(dim=2)
+        raise RuntimeError(f"Unhandled recenter_weight_mode: {self.recenter_weight_mode}")
+
+    def _recenter_decoded_objects(self, dec_objects, z_kp, z_scale=None, bg_reference=None, eps=1e-6):
+        weight_patch = self._recenter_weight_maps(dec_objects, bg_reference=bg_reference)
+        mu_local_yx, valid_mask = _alpha_centroid_yx(weight_patch, eps=eps)
+        shift_local = mu_local_yx
         bsz, n_kp, ch, patch_h, patch_w = dec_objects.shape
         dec_objects_flat = dec_objects.reshape(-1, ch, patch_h, patch_w)
         shift_flat = shift_local.reshape(-1, shift_local.shape[-1])
@@ -209,16 +441,19 @@ class FgDLP(nn.Module):
         if z_scale is None:
             scale_norm = torch.full_like(z_kp, patch_h / self.image_size)
         else:
-            scale_norm = torch.sigmoid(z_scale)
+            scale_norm = self._scale_logits_to_norm(z_scale)
         delta = scale_norm * mu_local_yx
         delta = torch.where(valid_mask.unsqueeze(-1), delta, torch.zeros_like(delta))
         z_kp_recentered = z_kp + delta
         valid_mask = valid_mask[:, :, None, None, None]
         recentered = torch.where(valid_mask, recentered, dec_objects)
-        return recentered, z_kp_recentered
+        if self.recenter_update_position:
+            return recentered, z_kp_recentered
+        return recentered, z_kp
 
     def encode_all(self, x, deterministic=False, noisy=False, warmup=False, kp_init=None, cropped_objects_prev=None,
-                   scale_prev=None, refinement_iter=False, with_offset=True):
+                   scale_prev=None, refinement_iter=False, with_offset=True, offset_scale=1.0,
+                   sample_position=None, use_mean_for_features=False, scale_override=None):
         """
         2-stage encoding:
         0. if kp_init is None: create evenly spaced anchors. kp_init is z_base.
@@ -240,9 +475,25 @@ class FgDLP(nn.Module):
         logvar = torch.zeros_like(mu)
         z_base = mu + 0.0 * logvar  # deterministic value for chamfer-kl
         kp_heatmap = None  # backward compatibility, this is not used
+        offset_scale_t = torch.as_tensor(offset_scale, device=x.device, dtype=x.dtype)
         
         # 1. posterior offsets and scale, it is okay of scale_prev is None
-        scale_in = None if (noisy or warmup) else scale_prev
+        # scale_override is used by static proposal-moment scale: it supplies
+        # a geometric log-scale mean and deliberately removes the learned
+        # residual from the scale mean.
+        if scale_override is not None:
+            scale_override = scale_override.to(device=x.device, dtype=x.dtype)
+            if scale_override.ndim == 2:
+                scale_override = scale_override.unsqueeze(-1)
+            if scale_override.shape[-1] == 1:
+                scale_override = scale_override.expand(-1, -1, 2)
+            if scale_override.shape != (batch_size, self.n_kp_enc, 2):
+                raise ValueError(
+                    "scale_override must have shape [B,n_kp_enc,2] or [B,n_kp_enc,1]; "
+                    f"got {tuple(scale_override.shape)} for B={batch_size}, n_kp_enc={self.n_kp_enc}"
+                )
+        scale_context = scale_override.detach() if scale_override is not None else scale_prev
+        scale_in = None if (noisy or warmup) else scale_context
         cropped_objects_prev = None if (noisy or warmup) else cropped_objects_prev
         particle_stats_dict = self.particle_attribute_enc(x, z_base.detach(),
                                                           previous_objects=cropped_objects_prev,
@@ -251,9 +502,11 @@ class FgDLP(nn.Module):
         # first iteration encodes the refined anchor (z_a), then a second one to lock on target better (z_o)
         if refinement_iter:
             mu_offset = particle_stats_dict['mu']
-            mu = z_base + mu_offset
+            mu = z_base + offset_scale_t * mu_offset
             z_base = mu + 0.0 * logvar
-            if scale_prev is None:
+            if scale_override is not None:
+                scale_prev = scale_override.detach()
+            elif scale_prev is None:
                 scale_prev = None if (noisy or warmup) else particle_stats_dict['mu_scale'].detach()
             cropped_objects_prev = None if (noisy or warmup) else cropped_objects_prev
             particle_stats_dict = self.particle_attribute_enc(x, z_base.detach(),
@@ -261,14 +514,17 @@ class FgDLP(nn.Module):
                                                               z_scale=scale_prev)
 
         if with_offset:
-            mu_offset = particle_stats_dict['mu']
+            mu_offset_raw = particle_stats_dict['mu']
             logvar_offset = particle_stats_dict['logvar']
         else:
-            mu_offset = torch.zeros_like(particle_stats_dict['mu'])
+            mu_offset_raw = torch.zeros_like(particle_stats_dict['mu'])
             logvar_offset = torch.zeros_like(particle_stats_dict['logvar'])
+        mu_offset = offset_scale_t * mu_offset_raw
         
         mu_scale = particle_stats_dict['mu_scale']
         logvar_scale = particle_stats_dict['logvar_scale']
+        if scale_override is not None:
+            mu_scale = scale_override
         if not self.use_scale:
             mu_scale = self._constant_scale_like(mu_scale)
             logvar_scale = torch.zeros_like(mu_scale)
@@ -296,15 +552,24 @@ class FgDLP(nn.Module):
             obj_on_beta_dist = None
 
         # reparameterize
-        if deterministic:
+        if sample_position is None:
+            sample_position = not deterministic
+        if not sample_position:
             z = mu_tot
             z_offset = mu_offset
+        else:
+            if with_offset:
+                z_offset = offset_scale_t * reparameterize(mu_offset_raw, logvar_offset)
+                z = z_base + z_offset
+            else:
+                z = mu_tot
+                z_offset = mu_offset
+
+        if deterministic:
             z_scale = mu_scale
             z_depth = mu_depth
             z_obj_on = obj_on_beta_dist.mean if self.use_transparency else torch.ones_like(obj_on_a)
         else:
-            z = reparameterize(mu_tot, logvar_tot) if with_offset else mu_tot
-            z_offset = reparameterize(mu_offset, logvar_offset)  # not used
             z_scale = reparameterize(mu_scale, logvar_scale) if self.use_scale else mu_scale
             z_depth = reparameterize(mu_depth, logvar_depth) if self.use_depth else mu_depth
             z_obj_on = obj_on_beta_dist.rsample() if self.use_transparency else torch.ones_like(obj_on_a)
@@ -322,7 +587,10 @@ class FgDLP(nn.Module):
             z_scale = z_scale.detach()
 
         # 2. posterior attributes: obj_on, depth and visual features
-        obj_enc_out = self.particle_features_enc(x, z, z_scale=z_scale.detach())
+        feature_position = mu_tot if use_mean_for_features else z
+        obj_enc_out = self.particle_features_enc(
+            x, feature_position, z_scale=z_scale.detach()
+        )
 
         mu_features = obj_enc_out['mu_features']
         logvar_features = obj_enc_out['logvar_features']
@@ -340,35 +608,79 @@ class FgDLP(nn.Module):
                        'mu_depth': mu_depth, 'logvar_depth': logvar_depth, 'z_depth': z_depth,
                        'cropped_objects': cropped_objects,
                        'mu_scale': mu_scale, 'logvar_scale': logvar_scale, 'z_scale': z_scale,
-                       'mu_offset': mu_offset, 'logvar_offset': logvar_offset, 'z_offset': z_offset}
+                       'mu_offset': mu_offset, 'logvar_offset': logvar_offset, 'z_offset': z_offset,
+                       'offset_scale': offset_scale_t.expand_as(mu_offset[..., :1])}
         return encode_dict
 
-    def encode_prior(self, x, x_prior=None, filtering_heuristic='variance', k=None):
+    def _format_prior_return(self, kp_p, var_kp_p=None, proposal_aux=None, return_var=False, return_aux=False):
+        if return_var and return_aux:
+            return kp_p, var_kp_p, proposal_aux
+        if return_var:
+            return kp_p, var_kp_p
+        if return_aux:
+            return kp_p, proposal_aux
+        return kp_p
+
+    def encode_dense_prior(self, x_prior, return_aux=False):
+        if self.proposal_module is not None:
+            proposal_out = self.proposal_module(x_prior)
+            kp_p = proposal_out["kp"]
+            var_kp_p = proposal_out["var"]
+            return (kp_p, var_kp_p, proposal_out) if return_aux else (kp_p, var_kp_p)
+
+        # encodes all patch-wise prior keypoints before filtering/top-k selection
+        kp_p, var_kp_p = self.prior(x_prior, global_kp=True)
+        kp_p = kp_p.view(x_prior.shape[0], -1, 2)  # [batch_size, n_kp_total, 2]
+        var_kp_p = var_kp_p.view(x_prior.shape[0], kp_p.shape[1], -1)  # [batch_size, n_kp_total, 3]
+        proposal_aux = {
+            "kp": kp_p,
+            "var": var_kp_p,
+            "score": proposal_scores_from_variance(var_kp_p),
+            "proposal_type": "patch",
+        }
+        return (kp_p, var_kp_p, proposal_aux) if return_aux else (kp_p, var_kp_p)
+
+    def encode_prior(self, x, x_prior=None, filtering_heuristic='variance', k=None,
+                     return_var=False, return_aux=False):
         # encodes prior keypoints by patchifying the image and applying spatial-softmax
         if k is None:
             k = self.n_kp_prior
         if x_prior is None:
             x_prior = x
-        kp_p, var_kp_p = self.prior(x_prior, global_kp=True)
-        kp_p = kp_p.view(x_prior.shape[0], -1, 2)  # [batch_size, n_kp_total, 2]
-        var_kp_p = var_kp_p.view(x_prior.shape[0], kp_p.shape[1], -1)  # [batch_size, n_kp_total, 3]
+        kp_p, var_kp_p, proposal_aux = self.encode_dense_prior(x_prior, return_aux=True)
+        if self.proposal_module is not None:
+            return self._format_prior_return(
+                kp_p, var_kp_p, proposal_aux, return_var=return_var, return_aux=return_aux
+            )
+        k = min(int(k), kp_p.shape[1])
         if filtering_heuristic == 'distance':
             # filter proposals by distance to the patches' center
             dist_from_center = self.prior.get_distance_from_patch_centers(kp_p, global_kp=True)
             _, indices = torch.topk(dist_from_center, k=k, dim=-1, largest=True)
             batch_indices = torch.arange(kp_p.shape[0]).view(-1, 1).to(kp_p.device)
             kp_p = kp_p[batch_indices, indices]
+            var_kp_p = var_kp_p[batch_indices, indices]
+            proposal_aux = {**proposal_aux, "selected_indices": indices}
         elif filtering_heuristic == 'variance':
             total_var = var_kp_p.sum(-1)
             _, indices = torch.topk(total_var, k=k, dim=-1, largest=False)
             batch_indices = torch.arange(kp_p.shape[0]).view(-1, 1).to(kp_p.device)
             kp_p = kp_p[batch_indices, indices]
+            var_kp_p = var_kp_p[batch_indices, indices]
+            proposal_aux = {**proposal_aux, "selected_indices": indices}
         elif filtering_heuristic == 'none':
-            return kp_p
+            return self._format_prior_return(
+                kp_p, var_kp_p, proposal_aux, return_var=return_var, return_aux=return_aux
+            )
         else:
             # alternatively, just sample random kp
-            kp_p = kp_p[:, torch.randperm(kp_p.shape[1])[:k]]
-        return kp_p
+            indices = torch.randperm(kp_p.shape[1], device=kp_p.device)[:k]
+            kp_p = kp_p[:, indices]
+            var_kp_p = var_kp_p[:, indices]
+            proposal_aux = {**proposal_aux, "selected_indices": indices}
+        return self._format_prior_return(
+            kp_p, var_kp_p, proposal_aux, return_var=return_var, return_aux=return_aux
+        )
 
     def translate_patches(self, kp_batch, patches_batch, scale=None, translation=None, scale_normalized=False):
         """
@@ -389,7 +701,7 @@ class FgDLP(nn.Module):
             if scale_normalized:
                 z_scale = scale
             else:
-                z_scale = torch.sigmoid(scale)  # -> [0, 1]
+                z_scale = self._scale_logits_to_norm(scale)  # -> [0, 1]
         z_pos = kp_batch.reshape(-1, kp_batch.shape[-1])  # [bs * n_kp, 2]
         z_scale = z_scale.view(-1, z_scale.shape[-1])  # [bs * n_kp, 2]
         patches_batch = patches_batch.reshape(-1, *patches_batch.shape[2:])
@@ -399,13 +711,16 @@ class FgDLP(nn.Module):
         # [bs, n_kp, ch, img_size, img_size]
         return trans_padded_patches_batch
 
-    def get_objects_alpha_rgb(self, z_kp, z_features, z_scale=None, translation=None, noisy=False):
+    def get_objects_alpha_rgb(self, z_kp, z_features, z_scale=None, translation=None, noisy=False,
+                              recenter_bg=None):
         # decode the latent particles into RGBA glimpses and place them on the canvas
         dec_objects = self.object_dec(z_features)  # [bs * n_kp, 4, patch_size, patch_size]
         dec_objects = dec_objects.view(-1, self.n_kp_enc,
                                        *dec_objects.shape[1:])  # [bs, n_kp, 4, patch_size, patch_size]
         if self.use_recentering:
-            dec_objects, z_kp = self._recenter_decoded_objects(dec_objects, z_kp, z_scale=z_scale)
+            dec_objects, z_kp = self._recenter_decoded_objects(
+                dec_objects, z_kp, z_scale=z_scale, bg_reference=recenter_bg
+            )
         # translate patches - place the decoded glimpses on the canvas
         dec_objects_trans = self.translate_patches(z_kp, dec_objects, z_scale, translation)
         dec_objects_trans = dec_objects_trans.clamp(0, 1)  # STN can change values to be < 0
@@ -435,17 +750,37 @@ class FgDLP(nn.Module):
         a_obj = importance_map * a_obj
         return a_obj, alpha_mask, dec_objects_trans
 
-    def decode_objects(self, z_kp, z_features, obj_on, z_scale=None, translation=None, noisy=False, z_depth=None):
+    def get_objects_alpha_rgb_premult_alpha(self, a_obj, rgb_obj, obj_on):
+        # additive premultiplied-alpha composition in image space
+        a_obj = obj_on[:, :, None, None, None] * a_obj
+        rgba_obj = a_obj * rgb_obj
+        dec_objects_trans = rgba_obj.sum(dim=1).clamp(0, 1)
+        alpha_total = a_obj.sum(dim=1).clamp(0, 1)
+        bg_mask = (1.0 - alpha_total).clamp(0, 1)
+        return a_obj, bg_mask, dec_objects_trans
+
+    def decode_objects(self, z_kp, z_features, obj_on, z_scale=None, translation=None, noisy=False, z_depth=None,
+                       recenter_bg=None):
         # stitching the decoded latent particles -> RGB, factoring the alpha maps and depths
         dec_objects, a_obj, rgb_obj = self.get_objects_alpha_rgb(z_kp, z_features, z_scale=z_scale,
-                                                                 translation=translation, noisy=noisy)
-        alpha_masks, bg_mask, dec_objects_trans = self.get_objects_alpha_rgb_with_depth(a_obj, rgb_obj, obj_on=obj_on,
-                                                                                        z_depth=z_depth)
+                                                                 translation=translation, noisy=noisy,
+                                                                 recenter_bg=recenter_bg)
+        if self.composition_mode == "premult_alpha":
+            alpha_masks, bg_mask, dec_objects_trans = self.get_objects_alpha_rgb_premult_alpha(
+                a_obj, rgb_obj, obj_on=obj_on
+            )
+        else:
+            alpha_masks, bg_mask, dec_objects_trans = self.get_objects_alpha_rgb_with_depth(
+                a_obj, rgb_obj, obj_on=obj_on, z_depth=z_depth
+            )
         return dec_objects, dec_objects_trans, alpha_masks, bg_mask
 
-    def decode_all(self, z, z_features, obj_on, z_depth=None, noisy=False, z_scale=None):
+    def decode_all(self, z, z_features, obj_on, z_depth=None, noisy=False, z_scale=None, recenter_bg=None):
         # a wrapper function to decode latent particles into and RGB image (no bg)
-        object_dec_out = self.decode_objects(z, z_features, obj_on, noisy=noisy, z_depth=z_depth, z_scale=z_scale)
+        object_dec_out = self.decode_objects(
+            z, z_features, obj_on, noisy=noisy, z_depth=z_depth, z_scale=z_scale,
+            recenter_bg=recenter_bg
+        )
         dec_objects, dec_objects_trans, alpha_masks, bg_mask = object_dec_out
 
         decoder_out = {'dec_objects': dec_objects, 'dec_objects_trans': dec_objects_trans,
@@ -454,18 +789,21 @@ class FgDLP(nn.Module):
         return decoder_out
 
     def forward(self, x, deterministic=False, x_prior=None, warmup=False, noisy=False,
-                cropped_objects_prev=None, mu_scale_prev=None, train_prior=True, refinement_iter=False):
+                cropped_objects_prev=None, mu_scale_prev=None, train_prior=True, refinement_iter=False,
+                recenter_bg=None, offset_scale=1.0):
         # refinement_iter: do another encoding step to get a better lock on the object's position (z_a + z_o)
         # first, extract prior KP proposals
         # prior proposals
-        kp_p = self.encode_prior(x, x_prior=x_prior, filtering_heuristic=self.filtering_heuristic)
+        kp_p, proposal_aux = self.encode_prior(
+            x, x_prior=x_prior, filtering_heuristic=self.filtering_heuristic, return_aux=True
+        )
         kp_init = kp_p if train_prior else (0.0 * kp_p + kp_p.detach())  # 0.0 * kp_p is because of distributed training
         if self.filtering_heuristic == 'none':
             # n_kp_prior -> n_kp_enc
             kp_init = self.particle_mixer(x, kp_init)
         encoder_out = self.encode_all(x, deterministic=deterministic, noisy=noisy, warmup=warmup, kp_init=kp_init,
                                       cropped_objects_prev=cropped_objects_prev, scale_prev=mu_scale_prev,
-                                      refinement_iter=refinement_iter)
+                                      refinement_iter=refinement_iter, offset_scale=offset_scale)
         # detach for the kl-divergence
         kp_p = kp_p.detach()
         mu = encoder_out['mu']
@@ -492,7 +830,10 @@ class FgDLP(nn.Module):
 
         obj_on_sample = obj_on
 
-        decoder_out = self.decode_all(z, z_features, obj_on_sample, z_depth, noisy=noisy, z_scale=z_scale)
+        decoder_out = self.decode_all(
+            z, z_features, obj_on_sample, z_depth, noisy=noisy, z_scale=z_scale,
+            recenter_bg=recenter_bg
+        )
         dec_objects = decoder_out['dec_objects']
         dec_objects_trans = decoder_out['dec_objects_trans']
         bg_mask = decoder_out['bg_mask']
@@ -500,12 +841,14 @@ class FgDLP(nn.Module):
 
         output_dict = {}
         output_dict['kp_p'] = kp_p
+        output_dict['proposal_aux'] = proposal_aux
         output_dict['mu'] = mu
         output_dict['logvar'] = logvar
         output_dict['z_base'] = z_base
         output_dict['z'] = z
         output_dict['mu_offset'] = mu_offset
         output_dict['logvar_offset'] = logvar_offset
+        output_dict['offset_scale'] = encoder_out.get('offset_scale', None)
         output_dict['mu_features'] = mu_features
         output_dict['logvar_features'] = logvar_features
         output_dict['z_features'] = z_features
@@ -653,7 +996,9 @@ class ObjectDLP(nn.Module):
                  use_resblock=False, scale_std=0.3, offset_std=0.2, obj_on_alpha=0.1, obj_on_beta=0.1,
                  use_correlation_heatmaps=False, enable_enc_attn=False, filtering_heuristic='variance',
                  use_depth=True, use_transparency=True, use_scale=True, fixed_scale_value=None,
-                 use_recentering=False, use_fg_derived_bg_mask=True, use_additive_composition=False):
+                 use_recentering=False, recenter_update_position=True,
+                 use_fg_derived_bg_mask=True, use_additive_composition=False,
+                 recenter_weight_mode="alpha"):
         super(ObjectDLP, self).__init__()
         """
         cdim: channels of the input image (3...)
@@ -701,6 +1046,8 @@ class ObjectDLP(nn.Module):
         self.use_transparency = use_transparency
         self.use_scale = use_scale
         self.use_recentering = use_recentering
+        self.recenter_update_position = bool(recenter_update_position)
+        self.recenter_weight_mode = _canonical_recenter_weight_mode(recenter_weight_mode)
         self.use_fg_derived_bg_mask = use_fg_derived_bg_mask
         self.use_additive_composition = use_additive_composition
         self.obj_patch_size = np.round(anchor_s * image_size).astype(int)
@@ -733,7 +1080,9 @@ class ObjectDLP(nn.Module):
                                use_correlation_heatmaps=use_correlation_heatmaps, enable_enc_attn=enable_enc_attn,
                                filtering_heuristic=filtering_heuristic, use_depth=use_depth,
                                use_transparency=use_transparency, use_scale=use_scale,
-                               fixed_scale_value=fixed_scale_value, use_recentering=use_recentering)
+                               fixed_scale_value=fixed_scale_value, use_recentering=use_recentering,
+                               recenter_update_position=self.recenter_update_position,
+                               recenter_weight_mode=self.recenter_weight_mode)
 
         # background module
         self.bg_module = BgDLP(cdim=cdim, enc_channels=enc_channels, image_size=image_size, pad_mode=pad_mode,
@@ -771,7 +1120,7 @@ class ObjectDLP(nn.Module):
         log_str += f'particle visual feature dim: {self.learned_feature_dim}\n'
         log_str += f'bg visual feature dim: {self.bg_learned_feature_dim}\n'
         log_str += f'posterior object patch size: {self.obj_patch_size}\n'
-        log_str += f'minimal latent flags: scale={self.use_scale}, depth={self.use_depth}, transparency={self.use_transparency}, recenter={self.use_recentering}\n'
+        log_str += f'minimal latent flags: scale={self.use_scale}, depth={self.use_depth}, transparency={self.use_transparency}, recenter={self.use_recentering}, recenter_update_position={self.recenter_update_position}, recenter_weight_mode={self.recenter_weight_mode}\n'
         # cnns output sizes
         # prior
         prior_cnn_size = self.fg_module.prior.enc.conv_output_size
@@ -826,7 +1175,7 @@ class ObjectDLP(nn.Module):
         kp_init = kp_p[:, 0]  # first timestep
         if self.filtering_heuristic == 'none':
             # n_kp_prior -> n_kp_enc
-            kp_init = self.particle_mixer(x[:, 0], kp_init)
+            kp_init = self.fg_module.particle_mixer(x[:, 0], kp_init)
         fg_dict = self.fg_module.encode_all(x[:, 0], deterministic=deterministic, warmup=warmup, noisy=noisy,
                                             kp_init=kp_init, refinement_iter=True)
         kp_p = kp_p.detach()  # freeze w.r.t to kl-divergence
@@ -1069,8 +1418,13 @@ class ObjectDLP(nn.Module):
 
     def decode_all(self, z, z_features, z_bg, obj_on, z_depth=None, noisy=False, z_scale=None):
         # a wrapper function to convert latent particles to an RGB image
+        bg = self.bg_module.decode_all(z_bg)
+        recenter_bg = bg.mean(dim=(-2, -1), keepdim=True)
         # foreground
-        fg_dict = self.fg_module.decode_all(z, z_features, obj_on, z_depth=z_depth, noisy=noisy, z_scale=z_scale)
+        fg_dict = self.fg_module.decode_all(
+            z, z_features, obj_on, z_depth=z_depth, noisy=noisy, z_scale=z_scale,
+            recenter_bg=recenter_bg
+        )
         dec_objects = fg_dict['dec_objects']
         dec_objects_trans = fg_dict['dec_objects_trans']
         alpha_masks = fg_dict['alpha_masks']
@@ -1078,8 +1432,6 @@ class ObjectDLP(nn.Module):
             bg_mask = fg_dict['bg_mask']
         else:
             bg_mask = torch.ones_like(fg_dict['bg_mask'])
-        # background
-        bg = self.bg_module.decode_all(z_bg)
         rec = self._compose_bg_fg(bg, dec_objects_trans, bg_mask)
         decoder_out = {'rec': rec, 'dec_objects': dec_objects, 'dec_objects_trans': dec_objects_trans,
                        'bg': bg, 'alpha_masks': alpha_masks}
@@ -1353,7 +1705,53 @@ class ObjectDynamicsDLP(nn.Module):
                  use_resblock=False, scale_std=0.3, offset_std=0.2, obj_on_alpha=0.1, obj_on_beta=0.1, pint_layers=6,
                  pint_heads=8, pint_dim=256, filtering_heuristic='variance', use_depth=True,
                  use_transparency=True, use_scale=True, fixed_scale_value=None, use_recentering=False,
-                 use_fg_derived_bg_mask=True, use_sequence_shared_bg=False, use_additive_composition=False):
+                 recenter_update_position=True,
+                 use_fg_derived_bg_mask=True, use_sequence_shared_bg=False, use_additive_composition=False,
+                 composition_mode="legacy_depth", content_mode="framewise_debug",
+                 background_mode=None,
+                 scale_mode="framewise_debug", scale_decode_mode="spatial_transform_only",
+                 scale_moment_factor=None, scale_moment_eps=1e-6,
+                 scale_moment_detach=True,
+                 scale_min=None, scale_max=None,
+                 use_fixed_background=False, fixed_bg_value=1.0, learn_fixed_background=True,
+                 learn_fixed_RGB_background=False, proposal_selection_method=None,
+                 proposal_nms_iou_thresh=0.1, proposal_nms_box_size_px=None,
+                 proposal_soft_tau=0.1, proposal_soft_sinkhorn_iters=5,
+                 proposal_entmax_alpha=1.5, proposal_entmax_tau=0.1,
+                 proposal_soft_nms_gamma=4.0, proposal_soft_nms_sigma_px=12.0,
+                 proposal_slot_attention_iters=3, proposal_slot_attention_dim=64,
+                 proposal_slot_attention_tau=1.0,
+                 proposal_slot_attention_use_position=True,
+                 proposal_slot_attention_use_variance=True,
+                 proposal_slot_attention_use_score=True,
+                 recenter_weight_mode="alpha", proposal_type="patch",
+                 n_proposal_candidates=None,
+                 proposal_heatmap_temperature=1.0, proposal_backbone="dilated_fcn",
+                 proposal_entropy_loss_weight=0.0, proposal_diversity_loss_weight=0.0,
+                 proposal_mask_activation="softplus", proposal_min_mass=1e-3,
+                 proposal_min_mass_loss_weight=0.0, proposal_area_loss_weight=0.0,
+                 proposal_overlap_loss_weight=0.0,
+                 dynamics_prior_type="legacy",
+                 dynamics_temporal_relative_bias=True,
+                 dynamics_particle_index_bias=False,
+                 dynamics_relation_dim=64,
+                 dynamics_max_delta=1.0,
+                 posterior_position_mode="legacy",
+                 posterior_logvar_parameterization="unbounded",
+                 posterior_std_min_px=0.1,
+                 posterior_std_init_px=0.5,
+                 posterior_std_max_px=4.0,
+                 tracking_position_source="sample",
+                 dataset_name=None,
+                 position_prior_type=None,
+                 dynamics_dt=1.0,
+                 dynamics_relation_aggregation="gated_sum",
+                 dynamics_acceleration_bound_enabled=False,
+                 dynamics_max_acceleration_px=1.0,
+                 dynamics_environment_enabled=True,
+                 dynamics_environment_grid_size=8,
+                 position_bound_loss_weight=0.0,
+                 attribute_prior_type="static_broadcast"):
         super(ObjectDynamicsDLP, self).__init__()
         """
         cdim: channels of the input image (3...)
@@ -1402,9 +1800,89 @@ class ObjectDynamicsDLP(nn.Module):
         self.use_transparency = use_transparency
         self.use_scale = use_scale
         self.use_recentering = use_recentering
+        self.recenter_update_position = bool(recenter_update_position)
+        self.recenter_weight_mode = _canonical_recenter_weight_mode(recenter_weight_mode)
         self.use_fg_derived_bg_mask = use_fg_derived_bg_mask
         self.use_sequence_shared_bg = use_sequence_shared_bg
+        self.background_mode = (
+            "sequence_mean"
+            if background_mode is None and use_sequence_shared_bg
+            else (
+                "framewise_debug"
+                if background_mode is None
+                else str(background_mode).strip().lower()
+            )
+        )
+        if self.background_mode not in {
+            "framewise_debug",
+            "sequence_mean",
+            "burnin_mean",
+            "first_frame",
+        }:
+            raise ValueError(
+                f"Unknown background_mode: {background_mode}"
+            )
         self.use_additive_composition = use_additive_composition
+        self.composition_mode = _canonical_composition_mode(composition_mode)
+        self.content_mode = str(content_mode).strip().lower()
+        self.scale_mode = _canonical_scale_mode(scale_mode)
+        self.scale_decode_mode = _canonical_scale_decode_mode(scale_decode_mode)
+        self.scale_moment_factor = (
+            float(np.sqrt(2.0)) if scale_moment_factor is None else float(scale_moment_factor)
+        )
+        if self.scale_moment_factor <= 0.0:
+            raise ValueError("scale_moment_factor must be positive")
+        self.scale_moment_eps = float(scale_moment_eps)
+        if self.scale_moment_eps <= 0.0:
+            raise ValueError("scale_moment_eps must be positive")
+        self.scale_moment_detach = bool(scale_moment_detach)
+        self.scale_min, self.scale_max = validate_scale_bounds(scale_min, scale_max)
+        self.use_fixed_background = use_fixed_background
+        self.fixed_bg_value = float(fixed_bg_value)
+        self.learn_fixed_background = bool(learn_fixed_background)
+        self.learn_fixed_RGB_background = bool(learn_fixed_RGB_background)
+        self.proposal_type = normalize_proposal_type(proposal_type)
+        self.proposal_selection_method = normalize_proposal_selection_method(proposal_selection_method)
+        self.n_proposal_candidates = (
+            n_kp_enc if n_proposal_candidates is None else int(n_proposal_candidates)
+        )
+        if self.proposal_type != "patch" and self.n_proposal_candidates < self.n_kp_enc:
+            raise ValueError(
+                "n_proposal_candidates must be >= n_kp_enc for full-image proposal modules. "
+                f"Got n_proposal_candidates={self.n_proposal_candidates}, n_kp_enc={self.n_kp_enc}."
+            )
+        self.proposal_nms_iou_thresh = float(proposal_nms_iou_thresh)
+        self.proposal_nms_box_size_px = (
+            int(proposal_nms_box_size_px) if proposal_nms_box_size_px is not None else int(round(anchor_s * image_size))
+        )
+        self.proposal_soft_tau = float(proposal_soft_tau)
+        self.proposal_soft_sinkhorn_iters = int(proposal_soft_sinkhorn_iters)
+        self.proposal_entmax_alpha = float(proposal_entmax_alpha)
+        self.proposal_entmax_tau = float(proposal_entmax_tau)
+        self.proposal_soft_nms_gamma = float(proposal_soft_nms_gamma)
+        self.proposal_soft_nms_sigma_px = float(proposal_soft_nms_sigma_px)
+        self.proposal_slot_attention_iters = int(proposal_slot_attention_iters)
+        self.proposal_slot_attention_dim = int(proposal_slot_attention_dim)
+        self.proposal_slot_attention_tau = float(proposal_slot_attention_tau)
+        self.proposal_slot_attention_use_position = bool(proposal_slot_attention_use_position)
+        self.proposal_slot_attention_use_variance = bool(proposal_slot_attention_use_variance)
+        self.proposal_slot_attention_use_score = bool(proposal_slot_attention_use_score)
+        self.proposal_var_feature_dim = 3
+        self.proposal_heatmap_temperature = float(proposal_heatmap_temperature)
+        self.proposal_backbone = str(proposal_backbone).strip().lower()
+        self.proposal_entropy_loss_weight = float(proposal_entropy_loss_weight)
+        self.proposal_diversity_loss_weight = float(proposal_diversity_loss_weight)
+        self.proposal_mask_activation = str(proposal_mask_activation).strip().lower()
+        self.proposal_min_mass = float(proposal_min_mass)
+        self.proposal_min_mass_loss_weight = float(proposal_min_mass_loss_weight)
+        self.proposal_area_loss_weight = float(proposal_area_loss_weight)
+        self.proposal_overlap_loss_weight = float(proposal_overlap_loss_weight)
+        if self.learn_fixed_background and self.learn_fixed_RGB_background:
+            raise ValueError(
+                "learn_fixed_background and learn_fixed_RGB_background are mutually exclusive. "
+                "Use learn_fixed_background=True for a learnable full-frame tensor, or "
+                "learn_fixed_RGB_background=True for a learnable RGB vector."
+            )
         self.obj_patch_size = np.round(anchor_s * (image_size - 1)).astype(int)
         # print(f'object patch size: {self.obj_patch_size}')
         self.enable_enc_attn = enable_enc_attn
@@ -1416,6 +1894,67 @@ class ObjectDynamicsDLP(nn.Module):
         self.pint_layers = pint_layers
         self.pint_heads = pint_heads
         self.pint_dim = pint_dim
+        requested_position_prior = (
+            dynamics_prior_type
+            if position_prior_type is None
+            else position_prior_type
+        )
+        self.dataset_name = dataset_name
+        self.dynamics_prior_type = _canonical_dynamics_prior_type(
+            requested_position_prior, dataset_name
+        )
+        self.position_prior_type = self.dynamics_prior_type
+        self.dynamics_dt = float(dynamics_dt)
+        self.dynamics_relation_aggregation = str(
+            dynamics_relation_aggregation
+        ).strip().lower()
+        self.dynamics_acceleration_bound_enabled = bool(
+            dynamics_acceleration_bound_enabled
+        )
+        self.dynamics_max_acceleration_px = float(
+            dynamics_max_acceleration_px
+        )
+        self.dynamics_environment_enabled = bool(
+            dynamics_environment_enabled
+        )
+        self.dynamics_environment_grid_size = int(
+            dynamics_environment_grid_size
+        )
+        self.position_bound_loss_weight = float(
+            position_bound_loss_weight
+        )
+        self.attribute_prior_type = normalize_attribute_prior_type(
+            attribute_prior_type
+        )
+        self.dynamics_temporal_relative_bias = bool(
+            dynamics_temporal_relative_bias
+        )
+        self.dynamics_particle_index_bias = bool(
+            dynamics_particle_index_bias
+        )
+        if (
+            self.dynamics_prior_type == "generic_relational_v2"
+            and self.dynamics_particle_index_bias
+        ):
+            raise ValueError("v2_mode_b forbids particle-index attention bias")
+        self.dynamics_relation_dim = int(dynamics_relation_dim)
+        self.dynamics_max_delta = float(dynamics_max_delta)
+        self.posterior_position_mode = _canonical_posterior_position_mode(
+            posterior_position_mode
+        )
+        self.posterior_logvar_parameterization = str(
+            posterior_logvar_parameterization
+        ).strip().lower()
+        self.posterior_std_min_px = float(posterior_std_min_px)
+        self.posterior_std_init_px = float(posterior_std_init_px)
+        self.posterior_std_max_px = float(posterior_std_max_px)
+        self.tracking_position_source = str(
+            tracking_position_source
+        ).strip().lower()
+        if self.tracking_position_source not in {"sample", "posterior_mean"}:
+            raise ValueError(
+                "tracking_position_source must be 'sample' or 'posterior_mean'"
+            )
         assert filtering_heuristic in ['distance', 'variance',
                                        'random', 'none'], f'unknown filtering heuristic: {filtering_heuristic}'
         self.filtering_heuristic = filtering_heuristic
@@ -1423,7 +1962,11 @@ class ObjectDynamicsDLP(nn.Module):
         # priors
         self.register_buffer('logvar_kp', torch.log(torch.tensor(sigma ** 2)))
         self.register_buffer('mu_scale_prior',
-                             torch.tensor(np.log(0.75 * self.anchor_s / (1 - 0.75 * self.anchor_s + 1e-5))))
+                             torch.tensor(
+                                 norm_scale_to_logits(
+                                     0.75 * self.anchor_s, self.scale_min, self.scale_max
+                                 )
+                             ))
         self.register_buffer('logvar_scale_p', torch.log(torch.tensor(scale_std ** 2)))
         self.register_buffer('logvar_offset_p', torch.log(torch.tensor(offset_std ** 2)))
         self.register_buffer('obj_on_a_p', torch.tensor(obj_on_alpha))
@@ -1438,11 +1981,45 @@ class ObjectDynamicsDLP(nn.Module):
                                use_resblock=self.use_resblock, use_correlation_heatmaps=use_correlation_heatmaps,
                                enable_enc_attn=self.enable_enc_attn, filtering_heuristic=filtering_heuristic,
                                use_depth=use_depth, use_transparency=use_transparency, use_scale=use_scale,
-                               fixed_scale_value=fixed_scale_value, use_recentering=use_recentering)
+                               fixed_scale_value=fixed_scale_value, use_recentering=use_recentering,
+                               recenter_update_position=self.recenter_update_position,
+                               composition_mode=self.composition_mode,
+                               recenter_weight_mode=self.recenter_weight_mode,
+                               proposal_type=self.proposal_type,
+                               n_proposal_candidates=self.n_proposal_candidates,
+                               proposal_heatmap_temperature=self.proposal_heatmap_temperature,
+                               proposal_backbone=self.proposal_backbone,
+                               proposal_mask_activation=self.proposal_mask_activation,
+                               proposal_min_mass=self.proposal_min_mass,
+                               scale_min=self.scale_min,
+                               scale_max=self.scale_max,
+                               posterior_logvar_parameterization=self.posterior_logvar_parameterization,
+                               posterior_std_min_px=self.posterior_std_min_px,
+                               posterior_std_init_px=self.posterior_std_init_px,
+                               posterior_std_max_px=self.posterior_std_max_px)
+        self.proposal_slot_attention = None
+        if self.proposal_selection_method in SLOT_ATTENTION_METHODS:
+            slot_feature_dim = self._proposal_slot_feature_dim()
+            self.proposal_slot_attention = ProposalSlotAttention(
+                input_dim=slot_feature_dim,
+                n_slots=self.n_kp_enc,
+                slot_dim=self.proposal_slot_attention_dim,
+                iters=self.proposal_slot_attention_iters,
+                tau=self.proposal_slot_attention_tau,
+            )
         # background module
         self.bg_module = BgDLP(cdim=cdim, enc_channels=enc_channels, image_size=image_size, pad_mode=pad_mode,
                                dropout=dropout, learned_feature_dim=self.bg_learned_feature_dim, n_kp_enc=n_kp_enc,
                                use_resblock=self.use_resblock)
+        fixed_bg_tensor = torch.full((1, cdim, image_size, image_size), self.fixed_bg_value, dtype=torch.float32)
+        fixed_bg_rgb = torch.full((1, cdim, 1, 1), self.fixed_bg_value, dtype=torch.float32)
+        if self.learn_fixed_RGB_background:
+            self.fixed_background_rgb = nn.Parameter(fixed_bg_rgb)
+            self.register_buffer("fixed_background", fixed_bg_tensor)
+        elif self.learn_fixed_background:
+            self.fixed_background = nn.Parameter(fixed_bg_tensor)
+        else:
+            self.register_buffer("fixed_background", fixed_bg_tensor)
 
         # dynamics module
         max_particles = n_kp_enc + 1  # particle positional bias, +1 for the bg particle
@@ -1454,23 +2031,154 @@ class ObjectDynamicsDLP(nn.Module):
                                       positional_bias=True, max_particles=max_particles, use_depth=use_depth,
                                       use_transparency=use_transparency, use_scale=use_scale,
                                       fixed_scale_value=fixed_scale_value)
+        self.position_dyn_module, resolved_prior_type = build_position_prior(
+            self.dynamics_prior_type,
+            dataset_name=self.dataset_name,
+            block_size=timestep_horizon,
+            relation_dim=self.dynamics_relation_dim,
+            edge_dim=self.dynamics_relation_dim,
+            hidden_dim=self.pint_dim,
+            n_head=self.pint_heads,
+            n_layer=self.pint_layers,
+            dropout=dropout,
+            temporal_relative_bias=self.dynamics_temporal_relative_bias,
+            particle_index_bias=self.dynamics_particle_index_bias,
+            max_delta=self.dynamics_max_delta,
+            image_size=self.image_size,
+            std_min_px=self.posterior_std_min_px,
+            std_init_px=self.posterior_std_init_px,
+            std_max_px=self.posterior_std_max_px,
+            aggregation=self.dynamics_relation_aggregation,
+            dt=self.dynamics_dt,
+            content_dim=self.learned_feature_dim,
+            acceleration_bound_enabled=(
+                self.dynamics_acceleration_bound_enabled
+            ),
+            max_acceleration_px=self.dynamics_max_acceleration_px,
+            fixed_scale_value=(
+                self.anchor_s
+                if fixed_scale_value is None
+                else fixed_scale_value
+            ),
+            environment_enabled=self.dynamics_environment_enabled,
+            environment_grid_size=self.dynamics_environment_grid_size,
+            cdim=self.cdim,
+        )
+        self.dynamics_prior_type = resolved_prior_type
+        self.position_prior_type = resolved_prior_type
+        self.uses_factorized_position_prior = (
+            self.position_dyn_module is not None
+        )
+        self.attribute_dyn_module = None
+        if (
+            self.uses_factorized_position_prior
+            and self.attribute_prior_type != "static_broadcast"
+        ):
+            self.attribute_dyn_module = AttributeDynamicsDLP(
+                learned_feature_dim,
+                self.bg_learned_feature_dim,
+                hidden_dim=pint_inner_dim,
+                projection_dim=pint_inner_dim,
+                mode=self.attribute_prior_type,
+                n_head=self.pint_heads,
+                n_layer=self.pint_layers,
+                block_size=timestep_horizon,
+                dropout=dropout,
+                positional_bias=True,
+                max_particles=max_particles,
+                use_depth=use_depth,
+                use_transparency=use_transparency,
+                use_scale=use_scale,
+                fixed_scale_value=fixed_scale_value,
+            )
         self.init_weights()
 
     def get_parameters(self, prior=True, encoder=True, decoder=True, dynamics=True):
         parameters = []
         parameters.extend(self.fg_module.get_parameters(prior, encoder, decoder))
-        parameters.extend(self.bg_module.get_parameters(prior, encoder, decoder))
+        if not self.use_fixed_background:
+            parameters.extend(self.bg_module.get_parameters(prior, encoder, decoder))
+        elif self.learn_fixed_RGB_background:
+            parameters.append(self.fixed_background_rgb)
+        elif isinstance(self.fixed_background, nn.Parameter):
+            parameters.append(self.fixed_background)
+        if prior and self.proposal_slot_attention is not None:
+            parameters.extend(self.proposal_slot_attention.parameters())
         if dynamics:
-            parameters.extend(self.dyn_module.parameters())
+            if self.uses_factorized_position_prior:
+                parameters.extend(self.position_dyn_module.parameters())
+                if self.attribute_dyn_module is not None:
+                    parameters.extend(self.attribute_dyn_module.parameters())
+            else:
+                parameters.extend(self.dyn_module.parameters())
         return parameters
+
+    def reset_position_logvar_outputs(self):
+        self.fg_module.reset_position_logvar_outputs()
+
+    def _sample_position_for_frame(self, frame_idx, deterministic, num_static_frames):
+        if deterministic:
+            return False
+        if self.posterior_position_mode == "stochastic_conditional":
+            return int(frame_idx) >= int(num_static_frames)
+        return True
+
+    def _use_mean_tracking(self):
+        return self.tracking_position_source == "posterior_mean"
 
     def set_require_grad(self, prior_value=True, enc_value=True, dec_value=True):
         self.fg_module.set_require_grad(prior_value, enc_value, dec_value)
-        self.bg_module.set_require_grad(prior_value, enc_value, dec_value)
+        if not self.use_fixed_background:
+            self.bg_module.set_require_grad(prior_value, enc_value, dec_value)
+        elif self.learn_fixed_RGB_background:
+            self.fixed_background_rgb.requires_grad = dec_value
+        elif isinstance(self.fixed_background, nn.Parameter):
+            self.fixed_background.requires_grad = dec_value
+        if self.proposal_slot_attention is not None:
+            for param in self.proposal_slot_attention.parameters():
+                param.requires_grad = prior_value
 
     def init_weights(self):
         self.fg_module.init_weights()
         self.bg_module.init_weights()
+
+    def _expand_fixed_background(self, batch_size, device=None, dtype=None):
+        bg = self.fixed_background_rgb if self.learn_fixed_RGB_background else self.fixed_background
+        if device is not None:
+            bg = bg.to(device=device)
+        if dtype is not None:
+            bg = bg.to(dtype=dtype)
+        return bg.expand(batch_size, -1, self.image_size, self.image_size)
+
+    def _encode_background(self, x, bg_enc_mask, deterministic):
+        if self.use_fixed_background:
+            bs = x.shape[0]
+            zeros = torch.zeros(bs, self.bg_learned_feature_dim, device=x.device, dtype=x.dtype)
+            z_kp = torch.zeros(bs, 1, 2, device=x.device, dtype=x.dtype)
+            bg = self._expand_fixed_background(bs, device=x.device, dtype=x.dtype)
+            return {"mu_bg": zeros, "logvar_bg": zeros, "z_bg": zeros, "z_kp": z_kp, "bg_rec": bg}
+        bg_dict = self.bg_module(x, bg_enc_mask, deterministic)
+        return {
+            "mu_bg": bg_dict["mu_bg"],
+            "logvar_bg": bg_dict["logvar_bg"],
+            "z_bg": bg_dict["z_bg"],
+            "z_kp": bg_dict["z_kp"],
+            "bg_rec": bg_dict["bg_rec"],
+        }
+
+    def _decode_background(self, z_bg):
+        if self.use_fixed_background:
+            return self._expand_fixed_background(z_bg.shape[0], device=z_bg.device, dtype=z_bg.dtype)
+        return self.bg_module.decode_all(z_bg)
+
+    def _recenter_background_reference(self, batch_size, device, dtype):
+        if self.learn_fixed_RGB_background:
+            bg = self.fixed_background_rgb
+        elif self.use_fixed_background:
+            bg = self.fixed_background.mean(dim=(-2, -1), keepdim=True)
+        else:
+            return None
+        return bg.to(device=device, dtype=dtype).expand(batch_size, -1, -1, -1)
 
     def _shuffle_bg_latents_within_sequence(self, z_bg, batch_size, timestep_horizon):
         """
@@ -1500,13 +2208,47 @@ class ObjectDynamicsDLP(nn.Module):
         return z_bg_shared.reshape_as(z_bg)
 
     def _prepare_bg_latents_for_reconstruction(self, z_bg, batch_size, timestep_horizon, apply_bg_shuffle=False):
-        if self.use_sequence_shared_bg:
+        if self.background_mode == "sequence_mean":
             return self._share_bg_latents_within_sequence(z_bg, batch_size, timestep_horizon)
         if apply_bg_shuffle:
             return self._shuffle_bg_latents_within_sequence(z_bg, batch_size, timestep_horizon)
         return z_bg
 
+    def _build_decode_background(
+        self,
+        z_bg,
+        batch_size,
+        timestep_horizon,
+        num_static_frames,
+        *,
+        apply_bg_shuffle=False,
+    ):
+        if self.background_mode in {"framewise_debug", "sequence_mean"}:
+            prepared = self._prepare_bg_latents_for_reconstruction(
+                z_bg,
+                batch_size,
+                timestep_horizon,
+                apply_bg_shuffle=apply_bg_shuffle,
+            )
+            return prepared, None
+        sequence = z_bg.view(
+            batch_size, timestep_horizon, *z_bg.shape[1:]
+        )
+        if self.background_mode == "first_frame":
+            static = sequence[:, :1]
+        else:
+            burnin = max(
+                1, min(int(num_static_frames), timestep_horizon)
+            )
+            static = sequence[:, :burnin].mean(dim=1, keepdim=True)
+        prepared = static.expand(
+            -1, timestep_horizon, *([-1] * (sequence.ndim - 2))
+        )
+        return prepared.reshape_as(z_bg), static.squeeze(1)
+
     def _compose_bg_fg(self, bg, dec_objects_trans, bg_mask):
+        if self.composition_mode == "premult_alpha":
+            return bg_mask * bg + dec_objects_trans
         if self.use_additive_composition:
             return bg + dec_objects_trans
         if self.use_fg_derived_bg_mask:
@@ -1514,8 +2256,289 @@ class ObjectDynamicsDLP(nn.Module):
         # If FG-derived masks are disabled and additive is off, fall back to additive compositing.
         return bg + dec_objects_trans
 
+    def _resolve_content_mode(self):
+        mode = self.content_mode
+        if mode == "framewise":
+            mode = "framewise_debug"
+        if mode not in {"framewise_debug", "first_frame", "burnin_mean"}:
+            mode = "framewise_debug"
+        return mode
+
+    def _build_decode_features(self, mu_features, z_features, batch_size, timestep_horizon, num_static_frames):
+        mode = self._resolve_content_mode()
+        if mode == "framewise_debug":
+            return z_features, None
+        mu_seq = mu_features.view(batch_size, timestep_horizon, *mu_features.shape[1:])
+        if mode == "first_frame":
+            c = mu_seq[:, :1]
+        else:
+            k = max(1, min(int(num_static_frames), timestep_horizon))
+            c = mu_seq[:, :k].mean(dim=1, keepdim=True)
+        z_static = c.expand(-1, timestep_horizon, -1, -1).reshape_as(z_features)
+        return z_static, c.squeeze(1)
+
+    def _resolve_scale_mode(self):
+        return _canonical_scale_mode(self.scale_mode)
+
+    def _build_decode_scales(self, mu_scale, z_scale, batch_size, timestep_horizon, num_static_frames):
+        mode = self._resolve_scale_mode()
+        if (not self.use_scale) or mode == "framewise_debug":
+            return z_scale, None
+        if mode == "fixed":
+            z_fixed = self.fg_module._constant_scale_like(z_scale)
+            z_fixed_static = z_fixed.view(batch_size, timestep_horizon, *z_fixed.shape[1:])[:, 0]
+            return z_fixed, z_fixed_static
+
+        mu_seq = mu_scale.view(batch_size, timestep_horizon, *mu_scale.shape[1:])
+        if mode == "first_frame":
+            scale_static = mu_seq[:, :1]
+        elif mode == "burnin_mean":
+            k = max(1, min(int(num_static_frames), timestep_horizon))
+            scale_static = mu_seq[:, :k].mean(dim=1, keepdim=True)
+        elif mode == "proposal_moment":
+            # The proposal-moment mode overwrites mu_scale with a static
+            # proposal-support estimate before this point. Keep the first
+            # frame copy to avoid numerical averaging drift.
+            scale_static = mu_seq[:, :1]
+        else:
+            raise RuntimeError(f"Unhandled scale_mode: {mode}")
+        z_scale_decode = scale_static.expand(-1, timestep_horizon, -1, -1).reshape_as(z_scale)
+        return z_scale_decode, scale_static.squeeze(1)
+
+    def _scale_norm_from_logits(self, scale_logits):
+        return self.fg_module._scale_logits_to_norm(scale_logits)
+
+    def _fixed_scale_logits(self, batch_size, device, dtype):
+        return self.fg_module.fixed_scale_logit.to(device=device, dtype=dtype).view(1, 1, 1).expand(
+            batch_size, self.n_kp_enc, 2
+        )
+
+    def _reshape_proposal_maps_for_scale(self, maps, batch_size, timestep_horizon, num_static_frames):
+        if maps is None:
+            return None
+        if maps.ndim == 5:
+            if maps.shape[0] == batch_size:
+                return maps[:, :num_static_frames]
+            raise ValueError(
+                f"Expected proposal maps [B,T,N,H,W] with B={batch_size}, got {tuple(maps.shape)}"
+            )
+        if maps.ndim != 4:
+            raise ValueError(
+                "Expected proposal maps with shape [B*T,N,H,W] or [B,T,N,H,W], "
+                f"got {tuple(maps.shape)}"
+            )
+        total = maps.shape[0]
+        if total == batch_size * timestep_horizon:
+            return maps.view(batch_size, timestep_horizon, *maps.shape[1:])[:, :num_static_frames]
+        if total == batch_size * num_static_frames:
+            return maps.view(batch_size, num_static_frames, *maps.shape[1:])
+        if total == batch_size:
+            return maps.view(batch_size, 1, *maps.shape[1:])
+        raise ValueError(
+            "Could not infer proposal-map time dimension for scale moments: "
+            f"maps.shape={tuple(maps.shape)}, batch_size={batch_size}, "
+            f"timestep_horizon={timestep_horizon}, num_static_frames={num_static_frames}"
+        )
+
+    def _select_proposal_maps_for_scale(self, maps, proposal_aux):
+        batch_size, num_static, num_candidates, height, width = maps.shape
+        weights = proposal_aux.get("selection_weights", None) if proposal_aux is not None else None
+        if weights is not None:
+            if weights.ndim != 3 or weights.shape[0] != batch_size:
+                raise ValueError(
+                    f"Expected selection_weights [B,K,N], got {tuple(weights.shape)}"
+                )
+            if weights.shape[-1] != num_candidates:
+                raise ValueError(
+                    "selection_weights candidate dimension does not match proposal maps: "
+                    f"{weights.shape[-1]} vs {num_candidates}"
+                )
+            return torch.einsum("bkn,btnhw->btkhw", weights.to(maps.dtype), maps)
+
+        indices = proposal_aux.get("selected_indices", None) if proposal_aux is not None else None
+        if indices is not None:
+            if indices.ndim != 2 or indices.shape[0] != batch_size:
+                raise ValueError(f"Expected selected_indices [B,K], got {tuple(indices.shape)}")
+            gather_idx = indices.to(device=maps.device, dtype=torch.long)
+            gather_idx = gather_idx.view(batch_size, 1, -1, 1, 1).expand(
+                -1, num_static, -1, height, width
+            )
+            return maps.gather(dim=2, index=gather_idx)
+
+        if num_candidates < self.n_kp_enc:
+            raise ValueError(
+                "proposal_moment scale requires at least n_kp_enc proposal maps; "
+                f"got {num_candidates} candidates for n_kp_enc={self.n_kp_enc}"
+            )
+        return maps[:, :, :self.n_kp_enc]
+
+    def _proposal_moment_static_scale(self, proposal_aux, batch_size, timestep_horizon, num_static_frames):
+        if not self.use_scale or self._resolve_scale_mode() != "proposal_moment":
+            return None
+        if proposal_aux is None or proposal_aux.get("maps", None) is None:
+            raise ValueError(
+                "scale_mode='proposal_moment' requires proposal_aux['maps']; "
+                "use proposal_type='mask_centroid' or 'full_image_heatmap'."
+            )
+
+        maps = self._reshape_proposal_maps_for_scale(
+            proposal_aux["maps"], batch_size, timestep_horizon, num_static_frames
+        )
+        maps = self._select_proposal_maps_for_scale(maps, proposal_aux).clamp_min(0.0)
+        if self.scale_moment_detach:
+            maps = maps.detach()
+
+        _, _, _, height, width = maps.shape
+        dtype = maps.dtype
+        device = maps.device
+        y_axis = torch.linspace(self.kp_range[0], self.kp_range[1], height, device=device, dtype=dtype)
+        x_axis = torch.linspace(self.kp_range[0], self.kp_range[1], width, device=device, dtype=dtype)
+        try:
+            yy, xx = torch.meshgrid(y_axis, x_axis, indexing="ij")
+        except TypeError:
+            yy, xx = torch.meshgrid(y_axis, x_axis)
+        yy = yy.view(1, 1, 1, height, width)
+        xx = xx.view(1, 1, 1, height, width)
+
+        eps = self.scale_moment_eps
+        mass = maps.sum(dim=(1, 3, 4))
+        denom = mass.clamp_min(eps)
+        mean_y = (maps * yy).sum(dim=(1, 3, 4)) / denom
+        mean_x = (maps * xx).sum(dim=(1, 3, 4)) / denom
+        var_y = (maps * (yy ** 2)).sum(dim=(1, 3, 4)) / denom - mean_y ** 2
+        var_x = (maps * (xx ** 2)).sum(dim=(1, 3, 4)) / denom - mean_x ** 2
+        radial_second_moment = (var_y + var_x).clamp_min(0.0)
+        scale_norm = self.scale_moment_factor * torch.sqrt(radial_second_moment + eps)
+
+        if self.scale_min is not None:
+            scale_norm = scale_norm.clamp(self.scale_min, self.scale_max)
+        else:
+            scale_norm = scale_norm.clamp(eps, 1.0 - eps)
+
+        fixed_logits = self._fixed_scale_logits(batch_size, device, dtype)
+        fixed_norm = self._scale_norm_from_logits(fixed_logits)[..., 0]
+        valid = mass > eps
+        scale_norm = torch.where(valid, scale_norm, fixed_norm)
+        scale_norm = scale_norm.unsqueeze(-1).expand(-1, -1, 2)
+        return norm_scale_to_logits(scale_norm, self.scale_min, self.scale_max)
+
+    def _apply_static_scale_posterior(self, mu_scale, logvar_scale, z_scale, scale_static, batch_size, timestep_horizon,
+                                      deterministic):
+        if scale_static is None:
+            return mu_scale, logvar_scale, z_scale
+        mu_scale = scale_static.view(batch_size, 1, self.n_kp_enc, 2).expand(
+            -1, timestep_horizon, -1, -1
+        ).reshape_as(mu_scale)
+        if deterministic:
+            z_scale = mu_scale
+        else:
+            z_scale = reparameterize(mu_scale, logvar_scale)
+        return mu_scale, logvar_scale, z_scale
+
+    def _proposal_selection_enabled(self):
+        if is_legacy_proposal_selection(self.proposal_selection_method):
+            return False
+        if self.proposal_selection_method in ("direct", "identity"):
+            return False
+        if self.proposal_type == "patch":
+            return True
+        return (
+            self.n_proposal_candidates > self.n_kp_enc
+        )
+
+    def _proposal_slot_feature_dim(self):
+        dim = 0
+        if self.proposal_slot_attention_use_position:
+            dim += 2
+        if self.proposal_slot_attention_use_score:
+            dim += 1
+        if self.proposal_slot_attention_use_variance:
+            dim += self.proposal_var_feature_dim
+        if dim <= 0:
+            raise ValueError(
+                "slot-attention proposal selection needs at least one proposal feature. "
+                "Enable one of proposal_slot_attention_use_position, "
+                "proposal_slot_attention_use_score, or proposal_slot_attention_use_variance."
+            )
+        return dim
+
+    def _build_proposal_slot_features(self, kp_dense, var_dense):
+        features = []
+        if self.proposal_slot_attention_use_position:
+            features.append(kp_dense)
+        if self.proposal_slot_attention_use_score:
+            scores = standardize_scores(proposal_scores_from_variance(var_dense))
+            features.append(scores.unsqueeze(-1))
+        if self.proposal_slot_attention_use_variance:
+            var_features = var_dense
+            if var_features.shape[-1] < self.proposal_var_feature_dim:
+                pad = self.proposal_var_feature_dim - var_features.shape[-1]
+                var_features = F.pad(var_features, (0, pad))
+            elif var_features.shape[-1] > self.proposal_var_feature_dim:
+                var_features = var_features[..., :self.proposal_var_feature_dim]
+            var_features = var_features - var_features.mean(dim=1, keepdim=True)
+            var_features = var_features / var_features.std(dim=1, keepdim=True, unbiased=False).clamp_min(1e-6)
+            features.append(var_features)
+        return torch.cat(features, dim=-1)
+
+    def _select_dense_proposals(self, kp_dense, var_dense, queries=None):
+        method = self.proposal_selection_method
+        if method in ("direct", "identity"):
+            k = min(self.n_kp_enc, kp_dense.shape[1])
+            indices = torch.arange(k, device=kp_dense.device, dtype=torch.long).view(1, -1)
+            indices = indices.expand(kp_dense.shape[0], -1)
+            return kp_dense[:, :k], indices, None
+        if method in ("variance", "topk_variance", "variance_topk"):
+            selected, indices = select_topk_variance(kp_dense, var_dense, self.n_kp_enc)
+            return selected, indices, None
+        if method in ("variance_nms", "nms", "proposal_nms"):
+            selected, indices = select_variance_nms(
+                kp_dense, var_dense, self.n_kp_enc, image_size=self.image_size,
+                box_size_px=self.proposal_nms_box_size_px, iou_thresh=self.proposal_nms_iou_thresh
+            )
+            return selected, indices, None
+        if method in ENTMAX_METHODS:
+            selected, indices, weights = select_soft_nms_entmax(
+                kp_dense, var_dense, self.n_kp_enc, image_size=self.image_size,
+                tau=self.proposal_entmax_tau, alpha=self.proposal_entmax_alpha,
+                gamma=self.proposal_soft_nms_gamma,
+                sigma_px=self.proposal_soft_nms_sigma_px,
+            )
+            return selected, indices, weights
+        if method in SLOT_ATTENTION_METHODS:
+            if self.proposal_slot_attention is None:
+                raise RuntimeError("proposal_slot_attention module was not initialized")
+            features = self._build_proposal_slot_features(kp_dense, var_dense)
+            selected, indices, weights = self.proposal_slot_attention(kp_dense, features)
+            return selected, indices, weights
+        if method in ("soft_assignment", "soft", "sinkhorn_soft_assignment"):
+            scores = proposal_scores_from_variance(var_dense)
+            if queries is None:
+                queries, _ = select_variance_nms(
+                    kp_dense, var_dense, self.n_kp_enc, image_size=self.image_size,
+                    box_size_px=self.proposal_nms_box_size_px, iou_thresh=self.proposal_nms_iou_thresh
+                )
+            assigned, weights = soft_assign_proposals(
+                kp_dense, scores, queries, tau=self.proposal_soft_tau,
+                sinkhorn_iters=self.proposal_soft_sinkhorn_iters
+            )
+            indices = weights.argmax(dim=-1)
+            return assigned, indices, weights
+        raise ValueError(f"unknown proposal_selection_method: {self.proposal_selection_method}")
+
+    def _select_dense_proposals_for_frames(self, x_frames, x_prior_frames, queries=None):
+        kp_dense, var_dense, proposal_aux = self.fg_module.encode_dense_prior(x_prior_frames, return_aux=True)
+        selected, indices, weights = self._select_dense_proposals(kp_dense, var_dense, queries=queries)
+        proposal_aux = {**proposal_aux, "selected_indices": indices}
+        if weights is not None:
+            proposal_aux = {**proposal_aux, "selection_weights": weights}
+        return selected, indices, weights, kp_dense, var_dense, proposal_aux
+
     def reset_prior(self):
-        self.fg_module.prior.reset_parameters()
+        if self.fg_module.proposal_module is None:
+            self.fg_module.prior.reset_parameters()
+        else:
+            self.fg_module.proposal_module.reset_parameters()
 
     def info(self):
         log_str = f'prior (patch) kp filtering: {self.n_kp_total} -> prior kp: {self.n_kp_prior}\n'
@@ -1525,7 +2548,34 @@ class ObjectDynamicsDLP(nn.Module):
         log_str += f'particle visual feature dim: {self.learned_feature_dim}\n'
         log_str += f'bg visual feature dim: {self.bg_learned_feature_dim}\n'
         log_str += f'posterior object patch size: {self.obj_patch_size}\n'
-        log_str += f'minimal latent flags: scale={self.use_scale}, depth={self.use_depth}, transparency={self.use_transparency}, recenter={self.use_recentering}\n'
+        log_str += f'minimal latent flags: scale={self.use_scale}, depth={self.use_depth}, transparency={self.use_transparency}, recenter={self.use_recentering}, recenter_update_position={self.recenter_update_position}, recenter_weight_mode={self.recenter_weight_mode}, scale_mode={self.scale_mode}, scale_decode_mode={self.scale_decode_mode}, scale_bounds=({self.scale_min}, {self.scale_max})\n'
+        if self.scale_mode == "proposal_moment":
+            log_str += (
+                f'proposal moment scale: factor={self.scale_moment_factor}, '
+                f'eps={self.scale_moment_eps}, detach={self.scale_moment_detach}\n'
+            )
+        log_str += f'proposal type: {self.proposal_type}\n'
+        log_str += f'proposal selection method: {self.proposal_selection_method}\n'
+        log_str += f'proposal candidates: {self.n_proposal_candidates}\n'
+        log_str += f'proposal entmax alpha: {self.proposal_entmax_alpha}\n'
+        log_str += f'proposal entmax tau: {self.proposal_entmax_tau}\n'
+        log_str += f'proposal soft nms gamma: {self.proposal_soft_nms_gamma}\n'
+        log_str += f'proposal soft nms sigma px: {self.proposal_soft_nms_sigma_px}\n'
+        log_str += f'proposal slot attention iters: {self.proposal_slot_attention_iters}\n'
+        log_str += f'proposal slot attention dim: {self.proposal_slot_attention_dim}\n'
+        log_str += f'proposal slot attention tau: {self.proposal_slot_attention_tau}\n'
+        if self.proposal_type != "patch":
+            log_str += f'proposal backbone: {self.proposal_backbone}\n'
+        if self.use_fixed_background:
+            if self.learn_fixed_RGB_background:
+                bg_mode = "learned_rgb_vector"
+            elif self.learn_fixed_background:
+                bg_mode = "learned_full_frame_tensor"
+            else:
+                bg_mode = "fixed_full_frame_tensor"
+        else:
+            bg_mode = "encoded_background"
+        log_str += f'background mode: {bg_mode}\n'
         # cnns output sizes
         # prior
         prior_cnn_size = self.fg_module.prior.enc.conv_output_size
@@ -1540,10 +2590,41 @@ class ObjectDynamicsDLP(nn.Module):
         # tracking
         log_str += f'correlation maps for tracking: {self.fg_module.use_correlation_heatmaps}\n'
         # dynamic module
-        log_str += f'pint relative positional bias: {self.dyn_module.particle_transformer.positional_bias}\n'
-        pint_size_dict = calc_model_size(self.dyn_module)
-        pint_n_params = pint_size_dict['n_params']
-        log_str += f'pint trainable parameters: {pint_n_params} ({pint_n_params / (10 ** 6):.4f}M)\n'
+        log_str += f'dynamics prior type: {self.dynamics_prior_type}\n'
+        log_str += f'attribute prior type: {self.attribute_prior_type}\n'
+        if self.uses_factorized_position_prior:
+            if hasattr(self.position_dyn_module, "temporal_relative_bias"):
+                log_str += (
+                    "dynamics temporal relative bias: "
+                    f"{self.position_dyn_module.temporal_relative_bias}\n"
+                )
+            if hasattr(self.position_dyn_module, "particle_index_bias"):
+                log_str += (
+                    "dynamics particle-index bias: "
+                    f"{self.position_dyn_module.particle_index_bias}\n"
+                )
+            if hasattr(
+                self.position_dyn_module, "acceleration_bound_enabled"
+            ):
+                log_str += (
+                    "dynamics acceleration bound: "
+                    f"{self.position_dyn_module.acceleration_bound_enabled}"
+                    f" (max_px={self.position_dyn_module.max_acceleration_px})\n"
+                )
+            dynamics_size_dict = calc_model_size(self.position_dyn_module)
+            dynamics_label = self.dynamics_prior_type
+        else:
+            log_str += (
+                "pint relative positional bias: "
+                f"{self.dyn_module.particle_transformer.positional_bias}\n"
+            )
+            dynamics_size_dict = calc_model_size(self.dyn_module)
+            dynamics_label = "pint"
+        dynamics_n_params = dynamics_size_dict['n_params']
+        log_str += (
+            f'{dynamics_label} trainable parameters: {dynamics_n_params} '
+            f'({dynamics_n_params / (10 ** 6):.4f}M)\n'
+        )
         # num parameters and model size
         size_dict = calc_model_size(self)
         size_mb = size_dict['size_mb']
@@ -1586,7 +2667,7 @@ class ObjectDynamicsDLP(nn.Module):
         kp_init = kp_p[:, 0]  # first timestep
         if self.filtering_heuristic == 'none':
             # n_kp_prior -> n_kp_enc
-            kp_init = self.particle_mixer(x[:, 0], kp_init)
+            kp_init = self.fg_module.particle_mixer(x[:, 0], kp_init)
         fg_dict = self.fg_module.encode_all(x[:, 0], deterministic=deterministic, warmup=warmup, noisy=noisy,
                                             kp_init=kp_init, refinement_iter=True)
         kp_p = kp_p.detach()  # freeze w.r.t to kl-divergence
@@ -1729,7 +2810,11 @@ class ObjectDynamicsDLP(nn.Module):
     def decode_all(self, z, z_features, z_bg, obj_on, z_depth=None, noisy=False, z_scale=None):
         # a wrapper function to convert latent particles to an RGB image
         # foreground
-        fg_dict = self.fg_module.decode_all(z, z_features, obj_on, z_depth=z_depth, noisy=noisy, z_scale=z_scale)
+        recenter_bg = self._recenter_background_reference(z.shape[0], z.device, z.dtype)
+        fg_dict = self.fg_module.decode_all(
+            z, z_features, obj_on, z_depth=z_depth, noisy=noisy, z_scale=z_scale,
+            recenter_bg=recenter_bg
+        )
         dec_objects = fg_dict['dec_objects']
         dec_objects_trans = fg_dict['dec_objects_trans']
         alpha_masks = fg_dict['alpha_masks']
@@ -1738,7 +2823,7 @@ class ObjectDynamicsDLP(nn.Module):
         else:
             bg_mask = torch.ones_like(fg_dict['bg_mask'])
         # background
-        bg = self.bg_module.decode_all(z_bg)
+        bg = self._decode_background(z_bg)
         rec = self._compose_bg_fg(bg, dec_objects_trans, bg_mask)
         decoder_out = {'rec': rec, 'dec_objects': dec_objects, 'dec_objects_trans': dec_objects_trans,
                        'bg': bg, 'alpha_masks': alpha_masks}
@@ -1757,8 +2842,12 @@ class ObjectDynamicsDLP(nn.Module):
         timestep_horizon = self.timestep_horizon if cond_steps is None else cond_steps
 
         # sequential
+        recenter_bg = self._recenter_background_reference(
+            batch_size * timestep_horizon, x.device, x.dtype
+        )
         fg_dict = self.fg_sequential_opt(x[:, :timestep_horizon], deterministic=deterministic,
-                                         x_prior=x[:, :timestep_horizon], reshape=True)
+                                         x_prior=x[:, :timestep_horizon], reshape=True,
+                                         recenter_bg=recenter_bg)
 
         x_in = x[:, :timestep_horizon].reshape(-1, *x.shape[2:])  # [bs * T, ...]
         # encoder
@@ -1782,11 +2871,15 @@ class ObjectDynamicsDLP(nn.Module):
                 bg_enc_mask = self.get_bg_mask_from_particle_glimpses(z, z_obj_on, mask_size=x_in.shape[-1])
         else:
             bg_enc_mask = None
-        bg_dict = self.bg_module(x_in, bg_enc_mask, deterministic)
-        z_bg = self._prepare_bg_latents_for_reconstruction(
-            bg_dict['z_bg'], batch_size, timestep_horizon, apply_bg_shuffle=False
+        bg_dict = self._encode_background(x_in, bg_enc_mask, deterministic)
+        z_bg, _ = self._build_decode_background(
+            bg_dict['z_bg'],
+            batch_size,
+            timestep_horizon,
+            timestep_horizon,
+            apply_bg_shuffle=False,
         )
-        bg = self.bg_module.decode_all(z_bg)
+        bg = self._decode_background(z_bg)
 
         # stitch
         rec = self._compose_bg_fg(bg, dec_objects_trans, bg_mask)
@@ -1800,9 +2893,104 @@ class ObjectDynamicsDLP(nn.Module):
         z_bg_features_v = z_bg.view(batch_size, timestep_horizon, *z_bg.shape[1:])
 
         # dynamics
-        dyn_out = self.dyn_module.sample(z_v, z_scale_v, z_obj_on_v, z_depth_v, z_features_v, z_bg_features_v,
-                                         steps=num_steps, deterministic=deterministic)
-        z_dyn, z_scale_dyn, z_obj_on_dyn, z_depth_dyn, z_features_dyn, z_bg_features_dyn = dyn_out
+        if self.uses_factorized_position_prior:
+            mu_q_v = (
+                fg_dict["z_base"] + fg_dict["mu_offset"]
+            ).view(batch_size, timestep_horizon, self.n_kp_enc, 2)
+            z_features_context, z_features_static = self._build_decode_features(
+                fg_dict["mu_features"],
+                fg_dict["z_features"],
+                batch_size,
+                timestep_horizon,
+                timestep_horizon,
+            )
+            if z_features_static is None:
+                z_features_static = z_features_context.view(
+                    batch_size, timestep_horizon, *z_features_context.shape[1:]
+                )[:, -1]
+            z_scale_static = z_scale_v.mean(dim=1)
+            environment_tokens = None
+            if hasattr(self.position_dyn_module, "encode_environment"):
+                environment_tokens = self.position_dyn_module.encode_environment(
+                    x[:, :timestep_horizon],
+                    bg_mask.view(
+                        batch_size,
+                        timestep_horizon,
+                        *bg_mask.shape[1:],
+                    ),
+                )
+            z_dyn = self.position_dyn_module.sample(
+                mu_q_v,
+                steps=num_steps,
+                scale=z_scale_static,
+                content=z_features_static,
+                environment_tokens=environment_tokens,
+                deterministic=deterministic,
+            )
+
+            z_features_dyn = torch.cat(
+                [
+                    z_features_context.view(
+                        batch_size, timestep_horizon, *z_features_context.shape[1:]
+                    ),
+                    z_features_static[:, None].expand(
+                        -1, num_steps, -1, -1
+                    ),
+                ],
+                dim=1,
+            )
+            z_scale_dyn = torch.cat(
+                [
+                    z_scale_v,
+                    z_scale_v[:, -1:].expand(-1, num_steps, -1, -1),
+                ],
+                dim=1,
+            )
+            z_obj_on_dyn = torch.cat(
+                [
+                    z_obj_on_v,
+                    z_obj_on_v[:, -1:].expand(-1, num_steps, -1),
+                ],
+                dim=1,
+            )
+            z_depth_dyn = torch.cat(
+                [
+                    z_depth_v,
+                    z_depth_v[:, -1:].expand(-1, num_steps, -1, -1),
+                ],
+                dim=1,
+            )
+            z_bg_features_dyn = torch.cat(
+                [
+                    z_bg_features_v,
+                    z_bg_features_v[:, -1:].expand(-1, num_steps, -1),
+                ],
+                dim=1,
+            )
+            if self.attribute_dyn_module is not None:
+                (
+                    z_scale_dyn,
+                    z_obj_on_dyn,
+                    z_depth_dyn,
+                    z_features_dyn,
+                    z_bg_features_dyn,
+                ) = self.attribute_dyn_module.sample_with_positions(
+                    z_dyn,
+                    z_scale_v,
+                    z_obj_on_v,
+                    z_depth_v,
+                    z_features_v,
+                    z_bg_features_v,
+                    steps=num_steps,
+                    deterministic=deterministic,
+                )
+        else:
+            dyn_out = self.dyn_module.sample(
+                z_v, z_scale_v, z_obj_on_v, z_depth_v,
+                z_features_v, z_bg_features_v,
+                steps=num_steps, deterministic=deterministic
+            )
+            z_dyn, z_scale_dyn, z_obj_on_dyn, z_depth_dyn, z_features_dyn, z_bg_features_dyn = dyn_out
         if return_z:
             z_ids = 1 + torch.arange(z_dyn.shape[2], device=z_dyn.device)  # num_particles, ids start from 1
             z_ids = z_ids[None, None, :].repeat(z_dyn.shape[0], z_dyn.shape[1], 1)  # [bs, T, n_particles]
@@ -1852,7 +3040,7 @@ class ObjectDynamicsDLP(nn.Module):
         kp_init = kp_p
         if self.filtering_heuristic == 'none':
             # n_kp_prior -> n_kp_enc
-            kp_init = self.particle_mixer(x_in, kp_init)
+            kp_init = self.fg_module.particle_mixer(x_in, kp_init)
         # refinement_iter = not (warmup or noisy)
         fg_dict = self.fg_module.encode_all(x_in, deterministic=deterministic, warmup=warmup, noisy=noisy,
                                             kp_init=kp_init, refinement_iter=True)
@@ -1897,13 +3085,13 @@ class ObjectDynamicsDLP(nn.Module):
                 # previous_features = torch.cat(
                 #     [prev_mu, mu_scales[-1], mu_depths[-1], z_obj_ons[-1].unsqueeze(-1), mu_featuress[-1]], dim=-1)
                 previous_features = torch.cat(
-                    [prev_mu, torch.sigmoid(mu_scales[-1])], dim=-1)
+                    [prev_mu, self._scale_norm_from_logits(mu_scales[-1])], dim=-1)
                 # [batch_size, n_kp_1, features_dim]
                 # candidate_features = torch.cat(
                 #     [candid_mu, mu_scale[:, i], mu_depth[:, i], z_obj_on[:, i].unsqueeze(-1), mu_features[:, i]],
                 #     dim=-1)
                 candidate_features = torch.cat(
-                    [candid_mu, torch.sigmoid(mu_scale[:, i])], dim=-1)
+                    [candid_mu, self._scale_norm_from_logits(mu_scale[:, i])], dim=-1)
                 # [batch_size, n_kp_2, features_dim]
                 # (n_kp_1 = n_kp_2, but for clarity)
                 # calculate cost
@@ -1970,8 +3158,11 @@ class ObjectDynamicsDLP(nn.Module):
         z_obj_ons_dec = z_obj_ons.view(-1, *z_obj_ons.shape[2:])
         z_depths_dec = z_depths.view(-1, *z_depths.shape[2:])
         z_scales_dec = z_scales.view(-1, *z_scales.shape[2:])
-        decoder_out = self.fg_module.decode_all(zs_dec, z_featuress_dec, z_obj_ons_dec, z_depths_dec, noisy=noisy,
-                                                z_scale=z_scales_dec)
+        recenter_bg = self._recenter_background_reference(zs_dec.shape[0], zs_dec.device, zs_dec.dtype)
+        decoder_out = self.fg_module.decode_all(
+            zs_dec, z_featuress_dec, z_obj_ons_dec, z_depths_dec, noisy=noisy,
+            z_scale=z_scales_dec, recenter_bg=recenter_bg
+        )
         dec_objectss = decoder_out['dec_objects']
         dec_objects_transs = decoder_out['dec_objects_trans']
         bg_masks = decoder_out['bg_mask']
@@ -2016,7 +3207,8 @@ class ObjectDynamicsDLP(nn.Module):
         return output_dict
 
     def fg_sequential_opt(self, x, deterministic=False, x_prior=None, warmup=False, noisy=False, reshape=True,
-                          train_prior=False, num_static_frames=4, continuation_state=None):
+                          train_prior=False, num_static_frames=4, continuation_state=None, recenter_bg=None,
+                          offset_scale=1.0):
         """
         sequential encoding (+ object decoding) per-timestep, for tracking purposes
         reshape: whether to reshape to [bs * timestep_horizon, ...]
@@ -2033,32 +3225,69 @@ class ObjectDynamicsDLP(nn.Module):
             kp_init = continuation_state['kp_init']
             cropped_objects_prev = continuation_state['cropped_objects_prev']
             scale_prev = continuation_state['scale_prev']
+            scale_static_override = (
+                scale_prev.detach()
+                if self.use_scale and self._resolve_scale_mode() == "proposal_moment"
+                else None
+            )
 
             fg_dict = self.fg_module.encode_all(
                 x[:, 0], deterministic=deterministic, 
                 warmup=warmup, noisy=noisy,
                 kp_init=kp_init, refinement_iter=True, 
                 cropped_objects_prev=cropped_objects_prev, 
-                scale_prev=scale_prev
+                scale_prev=scale_prev,
+                scale_override=scale_static_override,
+                offset_scale=offset_scale,
+                sample_position=not deterministic,
+                use_mean_for_features=self._use_mean_tracking(),
             )
 
         else:
             num_static_frames = min(num_static_frames, timestep_horizon)
+            scale_static_override = None
             
             # prior keypoints proposal generation from static frames
             filtering_heuristic = self.filtering_heuristic
-            kp_p = self.fg_module.encode_prior(x[:, :num_static_frames].reshape(-1, *x.shape[2:]),
-                                            x_prior=x_prior[:, :num_static_frames].reshape(-1, *x_prior.shape[2:]),
-                                            filtering_heuristic=filtering_heuristic)
+            kp_p, var_kp_p, proposal_aux = self.fg_module.encode_prior(
+                x[:, :num_static_frames].reshape(-1, *x.shape[2:]),
+                x_prior=x_prior[:, :num_static_frames].reshape(-1, *x_prior.shape[2:]),
+                filtering_heuristic=filtering_heuristic,
+                return_var=True,
+                return_aux=True,
+            )
             kp_p = kp_p.reshape(batch_size, num_static_frames, *kp_p.shape[1:])  # [bs, n_stat_frames, n_kp_p, 2]
+            var_kp_p = var_kp_p.reshape(batch_size, num_static_frames, *var_kp_p.shape[1:])
             kp_p = kp_p if train_prior else (0.0 * kp_p + kp_p.detach())  # 0.0 * kp_p for distributed training
+            var_kp_p = var_kp_p if train_prior else (0.0 * var_kp_p + var_kp_p.detach())
             
-            kp_init = kp_p[:, 0]  # first timestep
-            if self.filtering_heuristic == 'none':
-                # n_kp_prior -> n_kp_enc
-                kp_init = self.particle_mixer(x[:, 0], kp_init)
+            if self._proposal_selection_enabled():
+                if self.proposal_type == "patch":
+                    kp_init, indices, weights, _, _, proposal_aux = self._select_dense_proposals_for_frames(
+                        x[:, 0], x_prior[:, 0]
+                    )
+                else:
+                    kp_init, indices, weights = self._select_dense_proposals(kp_p[:, 0], var_kp_p[:, 0])
+                    proposal_aux = {**proposal_aux, "selected_indices": indices}
+                    if weights is not None:
+                        proposal_aux = {**proposal_aux, "selection_weights": weights}
+                kp_init = kp_init if train_prior else (0.0 * kp_init + kp_init.detach())
+            else:
+                kp_init = kp_p[:, 0]  # first timestep
+                if self.filtering_heuristic == 'none':
+                    # n_kp_prior -> n_kp_enc
+                    kp_init = self.fg_module.particle_mixer(x[:, 0], kp_init)
+            scale_static_override = self._proposal_moment_static_scale(
+                proposal_aux, batch_size, timestep_horizon, num_static_frames
+            )
             fg_dict = self.fg_module.encode_all(x[:, 0], deterministic=deterministic, warmup=warmup, noisy=noisy,
-                                                kp_init=kp_init, refinement_iter=True)
+                                                kp_init=kp_init, refinement_iter=True,
+                                                scale_override=scale_static_override,
+                                                offset_scale=offset_scale,
+                                                sample_position=self._sample_position_for_frame(
+                                                    0, deterministic, num_static_frames
+                                                ),
+                                                use_mean_for_features=self._use_mean_tracking())
             
             kp_p = kp_p.detach()  # freeze w.r.t to kl-divergence
         
@@ -2100,14 +3329,32 @@ class ObjectDynamicsDLP(nn.Module):
 
         for i in range(1, timestep_horizon):
             # tracking, search for mu_tot in the area of the previous mu
-            mu_prev = zs[-1].detach()
+            if self._use_mean_tracking():
+                mu_prev = (z_bases[-1] + mu_offsets[-1]).detach()
+            else:
+                mu_prev = zs[-1].detach()
             cropped_objects_prev = cropped_objectss[-1].detach()
             cropped_objects_prev = cropped_objects_prev.view(-1, *cropped_objects_prev.shape[2:])
-            mu_scale_prev = z_scales[-1].detach()
+            mu_scale_prev = (
+                scale_static_override.detach()
+                if scale_static_override is not None
+                else z_scales[-1].detach()
+            )
+            kp_init_i = mu_prev
+            if self.proposal_selection_method in ("soft_assignment", "soft", "sinkhorn_soft_assignment"):
+                kp_init_i, _, _, _, _, _ = self._select_dense_proposals_for_frames(
+                    x[:, i], x_prior[:, i], queries=mu_prev
+                )
+                kp_init_i = kp_init_i if train_prior else (0.0 * kp_init_i + kp_init_i.detach())
             fg_dict = self.fg_module.encode_all(x[:, i], deterministic=deterministic, warmup=warmup,
-                                                noisy=noisy, kp_init=mu_prev,
+                                                noisy=noisy, kp_init=kp_init_i,
                                                 cropped_objects_prev=cropped_objects_prev, scale_prev=mu_scale_prev,
-                                                refinement_iter=False)
+                                                scale_override=scale_static_override,
+                                                refinement_iter=False, offset_scale=offset_scale,
+                                                sample_position=self._sample_position_for_frame(
+                                                    i, deterministic, num_static_frames
+                                                ),
+                                                use_mean_for_features=self._use_mean_tracking())
             mu = fg_dict['mu']
             logvar = fg_dict['logvar']
             z_base = fg_dict['z_base']
@@ -2159,6 +3406,7 @@ class ObjectDynamicsDLP(nn.Module):
         else:
             # No prior proposals when using continuation state
             kp_ps = None
+            proposal_aux = None
         
         mus = torch.stack(mus, dim=1)
         logvars = torch.stack(logvars, dim=1)
@@ -2187,19 +3435,31 @@ class ObjectDynamicsDLP(nn.Module):
         z_obj_ons_dec = z_obj_ons.view(-1, *z_obj_ons.shape[2:])
         z_depths_dec = z_depths.view(-1, *z_depths.shape[2:])
         z_scales_dec = z_scales.view(-1, *z_scales.shape[2:])
-        decoder_out = self.fg_module.decode_all(zs_dec, z_featuress_dec, z_obj_ons_dec, z_depths_dec, noisy=noisy,
-                                                z_scale=z_scales_dec)
+        decoder_out = self.fg_module.decode_all(
+            zs_dec, z_featuress_dec, z_obj_ons_dec, z_depths_dec, noisy=noisy,
+            z_scale=z_scales_dec, recenter_bg=recenter_bg
+        )
         dec_objectss = decoder_out['dec_objects']
         dec_objects_transs = decoder_out['dec_objects_trans']
         bg_masks = decoder_out['bg_mask']
         alpha_maskss = decoder_out['alpha_masks']
 
         if reshape:
+            continuation_kp = (
+                z_bases[:, -1] + mu_offsets[:, -1]
+                if self._use_mean_tracking()
+                else zs[:, -1]
+            )
+            continuation_scale = (
+                mu_scales[:, -1]
+                if scale_static_override is not None
+                else z_scales[:, -1]
+            )
             
             continuation_state_out = {
-                'kp_init': zs[:, -1],  # Last frame's total positions [B, n_kp, 2]
+                'kp_init': continuation_kp,
                 'cropped_objects_prev': cropped_objectss[:, -1].reshape(-1, *cropped_objectss.shape[3:]),  # Last frame's cropped patches [B*n_kp, C, H, W] - FLATTENED
-                'scale_prev': z_scales[:, -1],  # Last frame's scale [B, n_kp, 2]
+                'scale_prev': continuation_scale,  # Last frame's scale [B, n_kp, 2]
                 'z_features_prev': z_featuress[:, -1]  # Last frame's features [B, n_kp, feature_dim]
             }
 
@@ -2232,11 +3492,16 @@ class ObjectDynamicsDLP(nn.Module):
             dec_objectss = dec_objectss.view(-1, timestep_horizon, *dec_objectss.shape[1:])
             dec_objects_transs = dec_objects_transs.view(-1, timestep_horizon, *dec_objects_transs.shape[1:])
             alpha_maskss = alpha_maskss.view(-1, timestep_horizon, *alpha_maskss.shape[1:])
+            continuation_scale = (
+                mu_scales[:, -1]
+                if scale_static_override is not None
+                else z_scales[:, -1]
+            )
 
             continuation_state_out = {
                 'kp_init': zs[:, -1],  # Last frame's total positions [B, n_kp, 2]
                 'cropped_objects_prev': cropped_objectss[:, -1].reshape(-1, *cropped_objectss.shape[3:]),  # Last frame's cropped patches [B*n_kp, C, H, W] - FLATTENED
-                'scale_prev': z_scales[:, -1],  # Last frame's scale [B, n_kp, 2]
+                'scale_prev': continuation_scale,  # Last frame's scale [B, n_kp, 2]
                 'z_features_prev': z_featuress[:, -1]  # Last frame's features [B, n_kp, feature_dim]
             }
 
@@ -2246,29 +3511,36 @@ class ObjectDynamicsDLP(nn.Module):
                        'cropped_objects_original': cropped_objectss, 'obj_on_a': obj_on_as, 'obj_on_b': obj_on_bs,
                        'obj_on': z_obj_ons, 'dec_objects_original': dec_objectss, 'dec_objects': dec_objects_transs,
                        'mu_depth': mu_depths, 'logvar_depth': logvar_depths, 'z_depth': z_depths, 'mu_scale': mu_scales,
-                       'logvar_scale': logvar_scales, 'z_scale': z_scales, 'alpha_masks': alpha_maskss, "continuation_state": continuation_state_out}
+                       'logvar_scale': logvar_scales, 'z_scale': z_scales, 'alpha_masks': alpha_maskss,
+                       "continuation_state": continuation_state_out, "proposal_aux": proposal_aux}
         return output_dict
 
     def forward(self, x, deterministic=False, bg_masks_from_fg=False, x_prior=None, warmup=False, noisy=False,
                 forward_dyn=True, train_enc_prior=True, num_static_frames=4, continuation_state=None,
-                apply_bg_shuffle=False):
+                apply_bg_shuffle=False, use_tracking_encoder=None, run_dynamics=None, offset_scale=1.0):
         # x: [bs, T + 1, ...]
         batch_size, timestep_horizon = x.size(0), x.size(1)
-        # timestep_horizon = timestep_horizon - 1
+        if use_tracking_encoder is None:
+            use_tracking_encoder = forward_dyn
+        if run_dynamics is None:
+            run_dynamics = forward_dyn
 
         x_in = x.view(-1, *x.shape[2:])  # [bs * T, ...]
-        if forward_dyn:
+        recenter_bg = self._recenter_background_reference(x_in.shape[0], x_in.device, x_in.dtype)
+        if use_tracking_encoder:
             # tracking
             fg_dict = self.fg_sequential_opt(x, deterministic=deterministic, x_prior=x_prior, warmup=warmup,
                                              noisy=noisy,
                                              reshape=True, train_prior=train_enc_prior,
                                              num_static_frames=num_static_frames, 
-                                             continuation_state=continuation_state)
+                                             continuation_state=continuation_state, recenter_bg=recenter_bg,
+                                             offset_scale=offset_scale)
         else:
-            # static
-            x_prior = x_in
-            fg_dict = self.fg_module(x_in, deterministic=deterministic, x_prior=x_prior, warmup=warmup, noisy=noisy,
-                                     train_prior=train_enc_prior, refinement_iter=True)
+            # framewise
+            x_prior_in = x_in if x_prior is None else x_prior.view(-1, *x_prior.shape[2:])
+            fg_dict = self.fg_module(x_in, deterministic=deterministic, x_prior=x_prior_in, warmup=warmup, noisy=noisy,
+                                     train_prior=train_enc_prior, refinement_iter=True,
+                                     recenter_bg=recenter_bg, offset_scale=offset_scale)
 
         # encoder
         kp_p = fg_dict['kp_p']
@@ -2291,15 +3563,60 @@ class ObjectDynamicsDLP(nn.Module):
         mu_scale = fg_dict['mu_scale']
         logvar_scale = fg_dict['logvar_scale']
         z_scale = fg_dict['z_scale']
+        scale_static_override = None
+        if (
+            self.use_scale
+            and self._resolve_scale_mode() == "proposal_moment"
+            and fg_dict.get('proposal_aux', None) is not None
+        ):
+            scale_static_override = self._proposal_moment_static_scale(
+                fg_dict.get('proposal_aux', None),
+                batch_size,
+                timestep_horizon,
+                num_static_frames,
+            )
+            mu_scale, logvar_scale, z_scale = self._apply_static_scale_posterior(
+                mu_scale,
+                logvar_scale,
+                z_scale,
+                scale_static_override,
+                batch_size,
+                timestep_horizon,
+                deterministic,
+            )
 
         # decoder
-        if self.use_fg_derived_bg_mask:
-            bg_mask = fg_dict['bg_mask']
+        z_features_decode, z_features_static = self._build_decode_features(
+            mu_features, z_features, batch_size, timestep_horizon, num_static_frames
+        )
+        z_scale_decode, z_scale_static = self._build_decode_scales(
+            mu_scale, z_scale, batch_size, timestep_horizon, num_static_frames
+        )
+        content_mode = self._resolve_content_mode()
+        scale_mode = self._resolve_scale_mode()
+        use_predecoded_fg = (
+            content_mode == "framewise_debug" and scale_mode == "framewise_debug"
+        )
+        if use_predecoded_fg:
+            if self.use_fg_derived_bg_mask:
+                bg_mask = fg_dict['bg_mask']
+            else:
+                bg_mask = torch.ones_like(fg_dict['bg_mask'])
+            dec_objects = fg_dict['dec_objects_original']
+            dec_objects_trans = fg_dict['dec_objects']
+            alpha_masks = fg_dict['alpha_masks']
         else:
-            bg_mask = torch.ones_like(fg_dict['bg_mask'])
-        dec_objects = fg_dict['dec_objects_original']
-        dec_objects_trans = fg_dict['dec_objects']
-        alpha_masks = fg_dict['alpha_masks']
+            fg_dec_dict = self.fg_module.decode_all(
+                z, z_features_decode, z_obj_on, z_depth=z_depth, noisy=noisy, z_scale=z_scale_decode,
+                recenter_bg=recenter_bg
+            )
+            dec_objects = fg_dec_dict['dec_objects']
+            dec_objects_trans = fg_dec_dict['dec_objects_trans']
+            alpha_masks = fg_dec_dict['alpha_masks']
+            if self.use_fg_derived_bg_mask:
+                bg_mask = fg_dec_dict['bg_mask']
+            else:
+                bg_mask = torch.ones_like(fg_dec_dict['bg_mask'])
 
         if self.use_fg_derived_bg_mask:
             if bg_masks_from_fg:
@@ -2308,49 +3625,153 @@ class ObjectDynamicsDLP(nn.Module):
                 bg_enc_mask = self.get_bg_mask_from_particle_glimpses(z, z_obj_on, mask_size=x_in.shape[-1])
         else:
             bg_enc_mask = None
-        bg_dict = self.bg_module(x_in, bg_enc_mask, deterministic)
+        bg_dict = self._encode_background(x_in, bg_enc_mask, deterministic)
         mu_bg = bg_dict['mu_bg']
         logvar_bg = bg_dict['logvar_bg']
         z_bg = bg_dict['z_bg']
         z_kp_bg = bg_dict['z_kp']
-        z_bg = self._prepare_bg_latents_for_reconstruction(
-            z_bg, batch_size, timestep_horizon, apply_bg_shuffle=apply_bg_shuffle
+        z_bg, z_bg_static = self._build_decode_background(
+            z_bg,
+            batch_size,
+            timestep_horizon,
+            num_static_frames,
+            apply_bg_shuffle=apply_bg_shuffle,
         )
-        bg = self.bg_module.decode_all(z_bg)
+        bg = self._decode_background(z_bg)
 
         # stitch
         rec = self._compose_bg_fg(bg, dec_objects_trans, bg_mask)
 
         # dynamics - all but the last timestep
-        if forward_dyn:
-            # forward PINT
-            z_v = z.view(batch_size, timestep_horizon, *z.shape[1:])[:, :-1]
-            z_scale_v = z_scale.view(batch_size, timestep_horizon, *z_scale.shape[1:])[:, :-1]
-            z_obj_on_v = z_obj_on.view(batch_size, timestep_horizon, *z_obj_on.shape[1:])[:, :-1]
-            z_depth_v = z_depth.view(batch_size, timestep_horizon, *z_depth.shape[1:])[:, :-1]
-            z_features_v = z_features.view(batch_size, timestep_horizon, *z_features.shape[1:])[:, :-1]
-            # [bs, T-1, n_kp, attribute/feature_dim]
-            z_bg_features_v = z_bg.view(batch_size, timestep_horizon, *z_bg.shape[1:])[:, :-1]
-            # [bs, T-1, bg_learned_feature_dim]
+        if run_dynamics:
+            if self.uses_factorized_position_prior:
+                q_v = (z_base + mu_offset).view(
+                    batch_size, timestep_horizon, self.n_kp_enc, 2
+                )[:, :-1]
+                scale_for_prior = z_scale_static
+                if scale_for_prior is None:
+                    scale_for_prior = z_scale_decode.view(
+                        batch_size,
+                        timestep_horizon,
+                        *z_scale_decode.shape[1:],
+                    )[:, :num_static_frames].mean(dim=1)
+                content_for_prior = z_features_static
+                if content_for_prior is None:
+                    content_for_prior = z_features_decode.view(
+                        batch_size,
+                        timestep_horizon,
+                        *z_features_decode.shape[1:],
+                    )[:, :num_static_frames].mean(dim=1)
+                environment_tokens = None
+                if hasattr(self.position_dyn_module, "encode_environment"):
+                    environment_tokens = (
+                        self.position_dyn_module.encode_environment(
+                            x[:, :num_static_frames],
+                            bg_mask.view(
+                                batch_size,
+                                timestep_horizon,
+                                *bg_mask.shape[1:],
+                            )[:, :num_static_frames],
+                        )
+                    )
+                dyn_out = self.position_dyn_module(
+                    q_v,
+                    scale=scale_for_prior,
+                    content=content_for_prior,
+                    environment_tokens=environment_tokens,
+                )
+                mu_dyn = dyn_out["mu"]
+                logvar_dyn = dyn_out["logvar"]
+                dynamics_diagnostics = dyn_out.get("diagnostics", {})
+                if self.attribute_dyn_module is None:
+                    mu_features_dyn = None
+                    logvar_features_dyn = None
+                    obj_on_a_dyn = None
+                    obj_on_b_dyn = None
+                    mu_depth_dyn = None
+                    logvar_depth_dyn = None
+                    mu_scale_dyn = None
+                    logvar_scale_dyn = None
+                    mu_bg_features_dyn = None
+                    logvar_bg_features_dyn = None
+                else:
+                    q_attr = (z_base + mu_offset).view(
+                        batch_size,
+                        timestep_horizon,
+                        self.n_kp_enc,
+                        2,
+                    )[:, :-1]
+                    scale_attr = z_scale_decode.view(
+                        batch_size,
+                        timestep_horizon,
+                        *z_scale_decode.shape[1:],
+                    )[:, :-1]
+                    obj_attr = z_obj_on.view(
+                        batch_size,
+                        timestep_horizon,
+                        *z_obj_on.shape[1:],
+                    )[:, :-1]
+                    depth_attr = z_depth.view(
+                        batch_size,
+                        timestep_horizon,
+                        *z_depth.shape[1:],
+                    )[:, :-1]
+                    feature_attr = z_features.view(
+                        batch_size,
+                        timestep_horizon,
+                        *z_features.shape[1:],
+                    )[:, :-1]
+                    bg_attr = z_bg.view(
+                        batch_size,
+                        timestep_horizon,
+                        *z_bg.shape[1:],
+                    )[:, :-1]
+                    attr_out = self.attribute_dyn_module(
+                        q_attr,
+                        scale_attr,
+                        obj_attr,
+                        depth_attr,
+                        feature_attr,
+                        bg_attr,
+                    )
+                    mu_features_dyn = attr_out["mu_features"]
+                    logvar_features_dyn = attr_out["logvar_features"]
+                    obj_on_a_dyn = attr_out["obj_on_a"]
+                    obj_on_b_dyn = attr_out["obj_on_b"]
+                    mu_depth_dyn = attr_out["mu_depth"]
+                    logvar_depth_dyn = attr_out["logvar_depth"]
+                    mu_scale_dyn = attr_out["mu_scale"]
+                    logvar_scale_dyn = attr_out["logvar_scale"]
+                    mu_bg_features_dyn = attr_out["mu_bg_features"]
+                    logvar_bg_features_dyn = attr_out[
+                        "logvar_bg_features"
+                    ]
+            else:
+                # Legacy all-attribute PINT.
+                z_v = z.view(batch_size, timestep_horizon, *z.shape[1:])[:, :-1]
+                z_scale_v = z_scale_decode.view(batch_size, timestep_horizon, *z_scale_decode.shape[1:])[:, :-1]
+                z_obj_on_v = z_obj_on.view(batch_size, timestep_horizon, *z_obj_on.shape[1:])[:, :-1]
+                z_depth_v = z_depth.view(batch_size, timestep_horizon, *z_depth.shape[1:])[:, :-1]
+                z_features_v = z_features.view(batch_size, timestep_horizon, *z_features.shape[1:])[:, :-1]
+                z_bg_features_v = z_bg.view(batch_size, timestep_horizon, *z_bg.shape[1:])[:, :-1]
 
-            dyn_out = self.dyn_module(z_v, z_scale_v, z_obj_on_v, z_depth_v, z_features_v, z_bg_features_v)
-            mu_dyn = dyn_out['mu']
-            logvar_dyn = dyn_out['logvar']
-
-            mu_features_dyn = dyn_out['mu_features']
-            logvar_features_dyn = dyn_out['logvar_features']
-
-            obj_on_a_dyn = dyn_out['obj_on_a']
-            obj_on_b_dyn = dyn_out['obj_on_b']
-
-            mu_depth_dyn = dyn_out['mu_depth']
-            logvar_depth_dyn = dyn_out['logvar_depth']
-
-            mu_scale_dyn = dyn_out['mu_scale']
-            logvar_scale_dyn = dyn_out['logvar_scale']
-
-            mu_bg_features_dyn = dyn_out['mu_bg_features']
-            logvar_bg_features_dyn = dyn_out['logvar_bg_features']
+                dyn_out = self.dyn_module(
+                    z_v, z_scale_v, z_obj_on_v, z_depth_v,
+                    z_features_v, z_bg_features_v
+                )
+                mu_dyn = dyn_out['mu']
+                logvar_dyn = dyn_out['logvar']
+                mu_features_dyn = dyn_out['mu_features']
+                logvar_features_dyn = dyn_out['logvar_features']
+                obj_on_a_dyn = dyn_out['obj_on_a']
+                obj_on_b_dyn = dyn_out['obj_on_b']
+                mu_depth_dyn = dyn_out['mu_depth']
+                logvar_depth_dyn = dyn_out['logvar_depth']
+                mu_scale_dyn = dyn_out['mu_scale']
+                logvar_scale_dyn = dyn_out['logvar_scale']
+                mu_bg_features_dyn = dyn_out['mu_bg_features']
+                logvar_bg_features_dyn = dyn_out['logvar_bg_features']
+                dynamics_diagnostics = {}
         else:
             mu_dyn = None
             logvar_dyn = None
@@ -2369,14 +3790,17 @@ class ObjectDynamicsDLP(nn.Module):
 
             mu_bg_features_dyn = None
             logvar_bg_features_dyn = None
+            dynamics_diagnostics = {}
 
         output_dict = {}
         output_dict['kp_p'] = kp_p
+        output_dict['proposal_aux'] = fg_dict.get('proposal_aux', None)
         output_dict['rec'] = rec
         output_dict['mu'] = mu
         output_dict['logvar'] = logvar
         output_dict['z_base'] = z_base
         output_dict['z'] = z
+        output_dict['mu_q'] = z_base + mu_offset
         output_dict['z_kp_bg'] = z_kp_bg
         output_dict['mu_offset'] = mu_offset
         output_dict['logvar_offset'] = logvar_offset
@@ -2387,6 +3811,7 @@ class ObjectDynamicsDLP(nn.Module):
         output_dict['mu_bg'] = mu_bg
         output_dict['logvar_bg'] = logvar_bg
         output_dict['z_bg'] = z_bg
+        output_dict['z_bg_static'] = z_bg_static
         # object stuff
         output_dict['cropped_objects_original'] = cropped_objects  # original
         output_dict['obj_on_a'] = obj_on_a
@@ -2400,6 +3825,21 @@ class ObjectDynamicsDLP(nn.Module):
         output_dict['mu_scale'] = mu_scale
         output_dict['logvar_scale'] = logvar_scale
         output_dict['z_scale'] = z_scale
+        output_dict['z_scale_decode'] = z_scale_decode
+        output_dict['z_scale_static'] = z_scale_static
+        if self.use_scale:
+            mu_scale_seq = mu_scale.view(batch_size, timestep_horizon, *mu_scale.shape[1:])
+            z_scale_decode_seq = z_scale_decode.view(batch_size, timestep_horizon, *z_scale_decode.shape[1:])
+            output_dict['scale_temporal_var_raw'] = (
+                self._scale_norm_from_logits(mu_scale_seq)
+                .var(dim=1, unbiased=False)
+                .mean()
+            )
+            output_dict['scale_temporal_var_decode'] = (
+                self._scale_norm_from_logits(z_scale_decode_seq)
+                .var(dim=1, unbiased=False)
+                .mean()
+            )
         output_dict['alpha_masks'] = alpha_masks
         # dynamics stuff
         output_dict['mu_dyn'] = mu_dyn
@@ -2414,15 +3854,309 @@ class ObjectDynamicsDLP(nn.Module):
         output_dict['logvar_scale_dyn'] = logvar_scale_dyn
         output_dict['mu_bg_dyn'] = mu_bg_features_dyn
         output_dict['logvar_bg_dyn'] = logvar_bg_features_dyn
+        output_dict['dynamics_diagnostics'] = dynamics_diagnostics
 
         # add-on: continuation state if exists
-        output_dict['continuation_state'] = fg_dict['continuation_state']
+        output_dict['continuation_state'] = fg_dict.get('continuation_state', None)
 
         return output_dict
+
+    def _calc_proposal_aux_loss(self, proposal_aux, device):
+        zero = torch.zeros((), device=device)
+        if proposal_aux is None:
+            return zero
+
+        loss = zero
+        if self.proposal_entropy_loss_weight != 0.0 and proposal_aux.get("entropy", None) is not None:
+            loss = loss + self.proposal_entropy_loss_weight * proposal_aux["entropy"].mean()
+
+        if self.proposal_min_mass_loss_weight != 0.0 and proposal_aux.get("area", None) is not None:
+            loss_min_mass = F.relu(self.proposal_min_mass - proposal_aux["area"]).mean()
+            loss = loss + self.proposal_min_mass_loss_weight * loss_min_mass
+
+        if self.proposal_area_loss_weight != 0.0 and proposal_aux.get("area", None) is not None:
+            loss = loss + self.proposal_area_loss_weight * proposal_aux["area"].mean()
+
+        maps = proposal_aux.get("maps", None)
+        if self.proposal_overlap_loss_weight != 0.0 and maps is not None and maps.shape[1] > 1:
+            maps_flat = maps.flatten(-2)
+            maps_flat = maps_flat / maps_flat.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+            overlap = torch.matmul(maps_flat, maps_flat.transpose(1, 2))
+            pair_mask = ~torch.eye(maps.shape[1], device=maps.device, dtype=torch.bool)
+            loss_overlap = overlap[:, pair_mask].mean()
+            loss = loss + self.proposal_overlap_loss_weight * loss_overlap
+
+        kp = proposal_aux.get("kp", None)
+        if self.proposal_diversity_loss_weight != 0.0 and kp is not None and kp.shape[1] > 1:
+            dist2 = ((kp.unsqueeze(2) - kp.unsqueeze(1)) ** 2).sum(dim=-1)
+            pair_mask = ~torch.eye(kp.shape[1], device=kp.device, dtype=torch.bool)
+            loss_diversity = torch.exp(-dist2[:, pair_mask] / 0.04).mean()
+            loss = loss + self.proposal_diversity_loss_weight * loss_diversity
+
+        return loss
+
+    def calc_elbo_v2_position(
+        self,
+        x,
+        model_output,
+        *,
+        beta_dyn,
+        beta_rec,
+        beta_kl,
+        kl_balance,
+        warmup,
+        noisy,
+        num_static,
+        dynamic_discount=None,
+        recon_loss_type="mse",
+        recon_loss_func=None,
+    ):
+        if recon_loss_type == "vgg":
+            if recon_loss_func is None:
+                recon_loss_func = VGGDistance(device=x.device)
+        else:
+            recon_loss_func = calc_reconstruction_loss
+
+        batch_size, sequence_length = x.shape[:2]
+        if not (1 <= int(num_static) < sequence_length):
+            raise ValueError(
+                f"num_static must be in [1, {sequence_length - 1}], got {num_static}"
+            )
+        x_flat = x.reshape(-1, *x.shape[2:]).contiguous()
+        rec_x = model_output["rec"].contiguous()
+        if recon_loss_type == "vgg":
+            rec_per_frame = recon_loss_func(
+                x_flat, rec_x, reduction="none"
+            )
+        else:
+            rec_per_frame = calc_reconstruction_loss(
+                x_flat, rec_x, loss_type="mse", reduction="none"
+            )
+        loss_rec = rec_per_frame.view(
+            batch_size, sequence_length, -1
+        ).sum(dim=-1).mean()
+
+        mu_q = model_output["mu_q"].view(
+            batch_size, sequence_length, self.n_kp_enc, 2
+        )
+        logvar_q = model_output["logvar_offset"].view_as(mu_q)
+        mu_p = model_output["mu_dyn"]
+        logvar_p = model_output["logvar_dyn"]
+        if mu_p is None or logvar_p is None:
+            raise RuntimeError(
+                "Factorized position ELBO requires position-prior outputs"
+            )
+
+        mu_q_future = mu_q[:, num_static:]
+        logvar_q_future = logvar_q[:, num_static:]
+        mu_p_future = mu_p[:, num_static - 1:]
+        logvar_p_future = logvar_p[:, num_static - 1:]
+        if mu_q_future.shape != mu_p_future.shape:
+            raise RuntimeError(
+                "Posterior/prior dynamics alignment mismatch: "
+                f"{tuple(mu_q_future.shape)} versus {tuple(mu_p_future.shape)}"
+            )
+
+        kl_per_slot = calc_kl_diag_gaussians(
+            mu_q_future, logvar_q_future, mu_p_future, logvar_p_future
+        )
+        kl_per_frame = kl_per_slot.sum(dim=-1)
+        future_steps = kl_per_frame.shape[1]
+        if dynamic_discount is None:
+            discount = torch.ones(
+                future_steps, device=x.device, dtype=kl_per_frame.dtype
+            )
+        else:
+            discount = dynamic_discount[:future_steps].to(
+                device=x.device, dtype=kl_per_frame.dtype
+            )
+            if discount.numel() != future_steps:
+                raise ValueError(
+                    f"Expected {future_steps} dynamics discounts, got {discount.numel()}"
+                )
+        loss_kl_dyn = (
+            kl_per_frame * discount.unsqueeze(0)
+        ).sum(dim=1).div(discount.sum().clamp_min(1e-8)).mean()
+
+        def discounted_gaussian_attribute(
+            posterior_mu,
+            posterior_logvar,
+            prior_mu,
+            prior_logvar,
+            *,
+            has_slots,
+        ):
+            if prior_mu is None or prior_logvar is None:
+                return torch.zeros(
+                    (), device=x.device, dtype=loss_kl_dyn.dtype
+                )
+            posterior_mu = posterior_mu.view(
+                batch_size,
+                sequence_length,
+                *posterior_mu.shape[1:],
+            )[:, num_static:]
+            posterior_logvar = posterior_logvar.view(
+                batch_size,
+                sequence_length,
+                *posterior_logvar.shape[1:],
+            )[:, num_static:]
+            prior_mu = prior_mu[:, num_static - 1 :]
+            prior_logvar = prior_logvar[:, num_static - 1 :]
+            kl = calc_kl_diag_gaussians(
+                posterior_mu,
+                posterior_logvar,
+                prior_mu,
+                prior_logvar,
+            )
+            if has_slots:
+                kl = kl.sum(dim=-1)
+            return (
+                kl * discount.unsqueeze(0)
+            ).sum(dim=1).div(discount.sum().clamp_min(1e-8)).mean()
+
+        loss_kl_dyn_attributes = torch.zeros(
+            (), device=x.device, dtype=loss_kl_dyn.dtype
+        )
+        if self.attribute_dyn_module is not None:
+            loss_kl_dyn_attributes = (
+                discounted_gaussian_attribute(
+                    model_output["mu_features"],
+                    model_output["logvar_features"],
+                    model_output["mu_features_dyn"],
+                    model_output["logvar_features_dyn"],
+                    has_slots=True,
+                )
+                + discounted_gaussian_attribute(
+                    model_output["mu_bg"],
+                    model_output["logvar_bg"],
+                    model_output["mu_bg_dyn"],
+                    model_output["logvar_bg_dyn"],
+                    has_slots=False,
+                )
+            )
+            if self.attribute_prior_type == "all_native":
+                loss_kl_dyn_attributes = (
+                    loss_kl_dyn_attributes
+                    + discounted_gaussian_attribute(
+                        model_output["mu_scale"],
+                        model_output["logvar_scale"],
+                        model_output["mu_scale_dyn"],
+                        model_output["logvar_scale_dyn"],
+                        has_slots=True,
+                    )
+                    + discounted_gaussian_attribute(
+                        model_output["mu_depth"],
+                        model_output["logvar_depth"],
+                        model_output["mu_depth_dyn"],
+                        model_output["logvar_depth_dyn"],
+                        has_slots=True,
+                    )
+                )
+                post_a = model_output["obj_on_a"].view(
+                    batch_size,
+                    sequence_length,
+                    self.n_kp_enc,
+                )[:, num_static:]
+                post_b = model_output["obj_on_b"].view(
+                    batch_size,
+                    sequence_length,
+                    self.n_kp_enc,
+                )[:, num_static:]
+                prior_a = model_output["obj_on_a_dyn"][
+                    :, num_static - 1 :
+                ]
+                prior_b = model_output["obj_on_b_dyn"][
+                    :, num_static - 1 :
+                ]
+                presence_kl = calc_kl_beta_dist(
+                    post_a,
+                    post_b,
+                    prior_a,
+                    prior_b,
+                ).sum(dim=-1)
+                presence_kl = (
+                    presence_kl * discount.unsqueeze(0)
+                ).sum(dim=1).div(
+                    discount.sum().clamp_min(1e-8)
+                ).mean()
+                loss_kl_dyn_attributes = (
+                    loss_kl_dyn_attributes + presence_kl
+                )
+        loss_kl_dyn_position = loss_kl_dyn
+        loss_kl_dyn = loss_kl_dyn_position + loss_kl_dyn_attributes
+
+        loss_proposal = self._calc_proposal_aux_loss(
+            model_output.get("proposal_aux", None), x.device
+        )
+        static_losses = self.calc_elbo_static(
+            x.contiguous(),
+            model_output,
+            warmup=warmup,
+            beta_kl=beta_kl,
+            beta_rec=0.0,
+            kl_balance=kl_balance,
+            recon_loss_type=recon_loss_type,
+            recon_loss_func=recon_loss_func,
+            noisy=noisy,
+        )
+        loss_kl_static = static_losses["kl"]
+        diagnostics = model_output.get("dynamics_diagnostics", {})
+        bound_violation = diagnostics.get(
+            "position_bound_violation", None
+        )
+        if bound_violation is None:
+            loss_position_bound = torch.zeros(
+                (), device=x.device, dtype=loss_kl_dyn.dtype
+            )
+        else:
+            loss_position_bound = bound_violation.square().mean()
+        loss = (
+            float(beta_rec) * loss_rec
+            + float(beta_kl) * loss_kl_static
+            + float(beta_dyn) * loss_kl_dyn
+            + self.position_bound_loss_weight * loss_position_bound
+            + loss_proposal
+        )
+        with torch.no_grad():
+            psnr = -10 * torch.log10(F.mse_loss(rec_x, x_flat))
+
+        zero = torch.zeros((), device=x.device, dtype=loss.dtype)
+        return {
+            "loss": loss,
+            "psnr": psnr.detach(),
+            "kl": loss_kl_static,
+            "kl_dyn": loss_kl_dyn,
+            "kl_dyn_position": loss_kl_dyn_position,
+            "kl_dyn_attributes": loss_kl_dyn_attributes,
+            "loss_rec": loss_rec,
+            "obj_on_l1": model_output["obj_on"].abs().sum(-1).mean(),
+            "loss_kl_kp": static_losses["loss_kl_kp"],
+            "loss_kl_feat": static_losses["loss_kl_feat"],
+            "loss_kl_obj_on": static_losses["loss_kl_obj_on"],
+            "loss_kl_scale": static_losses["loss_kl_scale"],
+            "loss_kl_depth": static_losses["loss_kl_depth"],
+            "loss_proposal": loss_proposal,
+            "loss_position_bound": loss_position_bound,
+        }
 
     def calc_elbo(self, x, model_output, warmup=False, beta_kl=0.05, beta_dyn=1.0, beta_rec=1.0,
                   kl_balance=0.001, dynamic_discount=None, recon_loss_type="mse", recon_loss_func=None, balance=0.5,
                   beta_dyn_rec=0.1, num_static=4, noisy=False):
+        if self.uses_factorized_position_prior:
+            return self.calc_elbo_v2_position(
+                x,
+                model_output,
+                beta_dyn=beta_dyn,
+                beta_rec=beta_rec,
+                beta_kl=beta_kl,
+                kl_balance=kl_balance,
+                warmup=warmup,
+                noisy=noisy,
+                num_static=num_static,
+                dynamic_discount=dynamic_discount,
+                recon_loss_type=recon_loss_type,
+                recon_loss_func=recon_loss_func,
+            )
         # x: [batch_size, timestep_horizon, ch, h, w]
         # num_static: "burn-in frames" number of timesteps to consider as posterior for the kl with constant priors
         # define losses
@@ -2745,8 +4479,10 @@ class ObjectDynamicsDLP(nn.Module):
         # loss_kl = kl_balance * loss_kl_kp + loss_kl_depth + loss_kl_scale + loss_kl_obj_on + kl_balance * loss_kl_feat
         # loss_kl = kl_balance * (loss_kl_kp + loss_kl_depth + loss_kl_scale + loss_kl_obj_on + loss_kl_feat)
         # loss = (1 / (timestep_horizon + 1)) * (beta_rec * loss_rec + beta_kl * loss_kl + beta_dyn * loss_kl_dyn)
+        loss_proposal = self._calc_proposal_aux_loss(model_output.get('proposal_aux', None), x.device)
         loss = (1 / (timestep_horizon + 1)) * (
                 beta_rec * loss_rec + beta_kl * static_scale * loss_kl + beta_dyn * dyn_scale * loss_kl_dyn)
+        loss = loss + loss_proposal
         # loss = beta_rec * loss_rec + beta_kl * static_scale * loss_kl + beta_dyn * dyn_scale * loss_kl_dyn
         if recon_loss_type == "vgg":
             loss = 1e-3 * loss
@@ -2755,7 +4491,8 @@ class ObjectDynamicsDLP(nn.Module):
             # loss = 1e-7 * loss
         loss_dict = {'loss': loss, 'psnr': psnr.detach(), 'kl': loss_kl, 'kl_dyn': loss_kl_dyn, 'loss_rec': loss_rec,
                      'obj_on_l1': obj_on_l1, 'loss_kl_kp': loss_kl_kp, 'loss_kl_feat': loss_kl_feat,
-                     'loss_kl_obj_on': loss_kl_obj_on, 'loss_kl_scale': loss_kl_scale, 'loss_kl_depth': loss_kl_depth}
+                     'loss_kl_obj_on': loss_kl_obj_on, 'loss_kl_scale': loss_kl_scale,
+                     'loss_kl_depth': loss_kl_depth, 'loss_proposal': loss_proposal}
         return loss_dict
 
     def calc_elbo_static(self, x, model_output, warmup=False, beta_kl=0.05, beta_dyn=1.0, beta_rec=1.0,
@@ -2911,13 +4648,15 @@ class ObjectDynamicsDLP(nn.Module):
         # total losses
         # loss_kl = loss_kl_kp + loss_kl_depth + loss_kl_scale + loss_kl_obj_on + kl_balance * loss_kl_feat
         loss_kl = loss_kl_kp + loss_kl_scale + loss_kl_obj_on + kl_balance * (loss_kl_feat + loss_kl_depth)
-        loss = beta_rec * loss_rec + beta_kl * loss_kl
+        loss_proposal = self._calc_proposal_aux_loss(model_output.get('proposal_aux', None), x.device)
+        loss = beta_rec * loss_rec + beta_kl * loss_kl + loss_proposal
         if recon_loss_type == "vgg":
             loss = 1e-3 * loss
         loss_kl_dyn = torch.tensor(0.0, device=x.device)
         loss_dict = {'loss': loss, 'psnr': psnr.detach(), 'kl': loss_kl, 'kl_dyn': loss_kl_dyn, 'loss_rec': loss_rec,
                      'obj_on_l1': obj_on_l1, 'loss_kl_kp': loss_kl_kp, 'loss_kl_feat': loss_kl_feat,
-                     'loss_kl_obj_on': loss_kl_obj_on, 'loss_kl_scale': loss_kl_scale, 'loss_kl_depth': loss_kl_depth}
+                     'loss_kl_obj_on': loss_kl_obj_on, 'loss_kl_scale': loss_kl_scale,
+                     'loss_kl_depth': loss_kl_depth, 'loss_proposal': loss_proposal}
         return loss_dict
 
     def lerp(self, other, betta):

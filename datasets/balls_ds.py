@@ -10,7 +10,15 @@ import torch
 
 
 class Balls(Dataset):
-    def __init__(self, root, mode, ep_len=100, sample_length=20):
+    def __init__(
+        self,
+        root,
+        mode,
+        ep_len=None,
+        sample_length=20,
+        train_window_mode="sliding",
+        train_max_frames=None,
+    ):
         """
         Args:
             root: dataset root
@@ -27,10 +35,42 @@ class Balls(Dataset):
         self.file = file
 
         self.mode = mode
-        self.sample_length = sample_length
-
-        self.ep_len = ep_len
-        self.seq_per_episode = self.ep_len - self.sample_length + 1
+        self.sample_length = int(sample_length)
+        self.train_window_mode = str(train_window_mode).strip().lower()
+        if self.train_window_mode not in {
+            "sliding",
+            "random",
+            "non_overlapping",
+        }:
+            raise ValueError(
+                f"Unknown train_window_mode: {train_window_mode}"
+            )
+        with h5py.File(self.file, "r") as f:
+            detected_ep_len = int(f["imgs"].shape[1])
+        self.ep_len = detected_ep_len if ep_len is None else int(ep_len)
+        if self.ep_len != detected_ep_len:
+            raise ValueError(
+                f"Configured ep_len={self.ep_len} does not match "
+                f"HDF5 length={detected_ep_len}"
+            )
+        self.train_frames = (
+            self.ep_len
+            if train_max_frames is None
+            else min(self.ep_len, int(train_max_frames))
+        )
+        if self.sample_length > self.train_frames and self.mode == "train":
+            raise ValueError(
+                f"sample_length={self.sample_length} exceeds available "
+                f"training frames={self.train_frames}"
+            )
+        if self.train_window_mode == "non_overlapping":
+            self.seq_per_episode = max(
+                1, self.train_frames // self.sample_length
+            )
+        else:
+            self.seq_per_episode = (
+                self.train_frames - self.sample_length + 1
+            )
 
     def __getitem__(self, index):
 
@@ -44,7 +84,18 @@ class Balls(Dataset):
             if self.mode == 'train':
                 # Implement continuous indexing
                 ep = index // self.seq_per_episode
-                offset = index % self.seq_per_episode
+                window_index = index % self.seq_per_episode
+                if self.train_window_mode == "random":
+                    offset = int(
+                        np.random.randint(
+                            0,
+                            self.train_frames - self.sample_length + 1,
+                        )
+                    )
+                elif self.train_window_mode == "non_overlapping":
+                    offset = window_index * self.sample_length
+                else:
+                    offset = window_index
                 end = offset + self.sample_length
                 img = self.imgs[ep][offset:end]
                 pos = self.positions[ep][offset:end]
@@ -57,7 +108,11 @@ class Balls(Dataset):
                 size = self.sizes[index]
                 id = self.ids[index]
                 in_camera = self.in_camera[index]
-                assert img.shape[0] == self.ep_len
+                img = img[: self.sample_length]
+                pos = pos[: self.sample_length]
+                size = size[: self.sample_length]
+                id = id[: self.sample_length]
+                in_camera = in_camera[: self.sample_length]
 
         img = torch.from_numpy(img).permute(0, 3, 1, 2)
         img = img.float() / 255.0

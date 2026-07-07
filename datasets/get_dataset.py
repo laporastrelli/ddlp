@@ -15,14 +15,24 @@ except ImportError:
     LANGTABLE_AVAILABLE = False
 
 
-def get_video_dataset(ds, root, seq_len=1, mode='train', image_size=128):
+def get_video_dataset(
+    ds,
+    root,
+    seq_len=1,
+    mode='train',
+    image_size=128,
+    dataset_kwargs=None,
+):
+    dataset_kwargs = {} if dataset_kwargs is None else dict(dataset_kwargs)
     # load data
     if ds == "traffic":
         dataset = TrafficDataset(path_to_npy=root, image_size=image_size, mode=mode, sample_length=seq_len)
     elif ds == 'clevrer':
         dataset = CLEVREREpDataset(root=root, mode=mode, sample_length=seq_len)
     elif ds == 'balls':
-        dataset = Balls(root=root, mode=mode, sample_length=seq_len)
+        dataset = Balls(
+            root=root, mode=mode, sample_length=seq_len, **dataset_kwargs
+        )
     elif ds == 'obj3d':
         dataset = Obj3D(root=root, mode=mode, sample_length=seq_len)
     elif ds == 'obj3d128':
@@ -31,7 +41,9 @@ def get_video_dataset(ds, root, seq_len=1, mode='train', image_size=128):
     elif ds == 'phyre':
         dataset = PhyreDataset(root=root, mode=mode, sample_length=seq_len, image_size=image_size)
     elif ds in ('twobody', 'threebody'):
-        dataset = TwoBodyDataset(root=root, mode=mode, sample_length=seq_len)
+        dataset = TwoBodyDataset(
+            root=root, mode=mode, sample_length=seq_len, **dataset_kwargs
+        )
     elif ds == 'langtable':
         if not LANGTABLE_AVAILABLE:
             raise ImportError("Language Table dataset is not available. Please install or remove from config.")

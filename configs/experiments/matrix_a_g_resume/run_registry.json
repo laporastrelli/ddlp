@@ -1,0 +1,26 @@
+{
+  "description": "Resume configs for existing matrix_a_g Stage-1 runs.",
+  "repository": "/data2/users/lr4617/ddlp_minimal_equivariant",
+  "runs": [
+    {
+      "dataset": "balls",
+      "cell": "A",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g_resume/balls/A/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/A/seed_0/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/A/seed_0/stage1/saves/stage1_native_last.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/A/seed_0/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/A/seed_0/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "B",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g_resume/balls/B/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/B/seed_0/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/B/seed_0/stage1/saves/stage1_native_last.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/B/seed_0/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/B/seed_0/stage2/saves/stage2_rollout_best.pth"
+    }
+  ]
+}

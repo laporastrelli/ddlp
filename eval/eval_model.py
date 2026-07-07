@@ -17,6 +17,31 @@ from utils.util_func import plot_keypoints_on_image_batch, animate_trajectories,
     plot_bb_on_image_batch_from_z_scale_nms, plot_bb_on_image_batch_from_masks_nms
 
 
+def _object_debug_rows(cropped_objects_original, dec_objects_original, bg, max_imgs):
+    dec_objects_alpha, dec_objects_rgb = torch.split(dec_objects_original, [1, 3], dim=2)
+    dec_objects_alpha = dec_objects_alpha.reshape(-1, *dec_objects_alpha.shape[2:])
+    dec_objects_rgb = dec_objects_rgb.reshape(-1, *dec_objects_rgb.shape[2:])
+    cropped_objects_original = cropped_objects_original.clone().reshape(
+        -1, 3, cropped_objects_original.shape[-1], cropped_objects_original.shape[-1]
+    )
+    if cropped_objects_original.shape[-1] != dec_objects_rgb.shape[-1]:
+        cropped_objects_original = F.interpolate(
+            cropped_objects_original, size=dec_objects_rgb.shape[-1],
+            align_corners=False, mode='bilinear'
+        )
+    dec_alpha_vis = dec_objects_alpha.repeat(1, 3, 1, 1)
+    bg_rgb = bg.mean(dim=(-2, -1), keepdim=True)
+    bg_rgb = bg_rgb.unsqueeze(1).expand(-1, dec_objects_original.shape[1], -1, -1, -1)
+    bg_rgb = bg_rgb.reshape(-1, bg_rgb.shape[-3], 1, 1)
+    fg_residual = (dec_objects_alpha * (dec_objects_rgb - bg_rgb).abs()).clamp(0, 1)
+    return torch.cat([
+        cropped_objects_original[:max_imgs * 2, -3:],
+        dec_objects_rgb[:max_imgs * 2, -3:],
+        dec_alpha_vis[:max_imgs * 2, -3:],
+        fg_residual[:max_imgs * 2, -3:]
+    ], dim=0)
+
+
 def evaluate_validation_elbo(model, config, epoch, batch_size=100, recon_loss_type="vgg", device=torch.device('cpu'),
                              save_image=False, fig_dir='./', topk=5, recon_loss_func=None, beta_rec=1.0, beta_kl=1.0,
                              kl_balance=0.001, accelerator=None, iou_thresh=0.2):
@@ -61,6 +86,7 @@ def evaluate_validation_elbo(model, config, epoch, batch_size=100, recon_loss_ty
         logvar_offset = model_output['logvar_offset']
         rec_x = model_output['rec']
         mu_scale = model_output['mu_scale']
+        scale_decode = model_output.get('z_scale_decode', mu_scale)
         # object stuff
         dec_objects_original = model_output['dec_objects_original']
         cropped_objects_original = model_output['cropped_objects_original']
@@ -94,13 +120,14 @@ def evaluate_validation_elbo(model, config, epoch, batch_size=100, recon_loss_ty
             bb_scores = -1 * logvar_sum
             hard_threshold = None
             kp_batch = mu_plot
-            scale_batch = mu_scale
+            scale_batch = model.fg_module._scale_logits_to_norm(scale_decode)
             img_with_masks_nms, nms_ind = plot_bb_on_image_batch_from_z_scale_nms(kp_batch, scale_batch, x,
                                                                                   scores=bb_scores,
                                                                                   iou_thresh=iou_thresh,
                                                                                   thickness=1,
                                                                                   max_imgs=max_imgs,
-                                                                                  hard_thresh=hard_threshold)
+                                                                                  hard_thresh=hard_threshold,
+                                                                                  scale_normalized=True)
             alpha_masks = torch.where(alpha_masks < 0.05, 0.0, 1.0)
             img_with_masks_alpha_nms, _ = plot_bb_on_image_batch_from_masks_nms(alpha_masks, x,
                                                                                 scores=bb_scores,
@@ -126,21 +153,10 @@ def evaluate_validation_elbo(model, config, epoch, batch_size=100, recon_loss_ty
                                             dim=0).data.cpu(), '{}/image_valid_{}.jpg'.format(fig_dir, epoch),
                                   nrow=8, pad_value=1)
             with torch.no_grad():
-                _, dec_objects_rgb = torch.split(dec_objects_original, [1, 3], dim=2)
-                dec_objects_rgb = dec_objects_rgb.reshape(-1, *dec_objects_rgb.shape[2:])
-                cropped_objects_original = cropped_objects_original.clone().reshape(-1, 3,
-                                                                                    cropped_objects_original.shape[
-                                                                                        -1],
-                                                                                    cropped_objects_original.shape[
-                                                                                        -1])
-                if cropped_objects_original.shape[-1] != dec_objects_rgb.shape[-1]:
-                    cropped_objects_original = F.interpolate(cropped_objects_original,
-                                                             size=dec_objects_rgb.shape[-1],
-                                                             align_corners=False, mode='bilinear')
+                obj_debug_rows = _object_debug_rows(cropped_objects_original, dec_objects_original, bg, max_imgs)
             if accelerator.is_main_process:
                 vutils.save_image(
-                    torch.cat([cropped_objects_original[:max_imgs * 2, -3:], dec_objects_rgb[:max_imgs * 2, -3:]],
-                              dim=0).data.cpu(), '{}/image_obj_valid_{}.jpg'.format(fig_dir, epoch),
+                    obj_debug_rows.data.cpu(), '{}/image_obj_valid_{}.jpg'.format(fig_dir, epoch),
                     nrow=8, pad_value=1)
         else:
             vutils.save_image(torch.cat([x[:max_imgs, -3:], img_with_kp[:max_imgs, -3:].to(device),
@@ -154,20 +170,9 @@ def evaluate_validation_elbo(model, config, epoch, batch_size=100, recon_loss_ty
                                         dim=0).data.cpu(), '{}/image_valid_{}.jpg'.format(fig_dir, epoch),
                               nrow=8, pad_value=1)
             with torch.no_grad():
-                _, dec_objects_rgb = torch.split(dec_objects_original, [1, 3], dim=2)
-                dec_objects_rgb = dec_objects_rgb.reshape(-1, *dec_objects_rgb.shape[2:])
-                cropped_objects_original = cropped_objects_original.clone().reshape(-1, 3,
-                                                                                    cropped_objects_original.shape[
-                                                                                        -1],
-                                                                                    cropped_objects_original.shape[
-                                                                                        -1])
-                if cropped_objects_original.shape[-1] != dec_objects_rgb.shape[-1]:
-                    cropped_objects_original = F.interpolate(cropped_objects_original,
-                                                             size=dec_objects_rgb.shape[-1],
-                                                             align_corners=False, mode='bilinear')
+                obj_debug_rows = _object_debug_rows(cropped_objects_original, dec_objects_original, bg, max_imgs)
             vutils.save_image(
-                torch.cat([cropped_objects_original[:max_imgs * 2, -3:], dec_objects_rgb[:max_imgs * 2, -3:]],
-                          dim=0).data.cpu(), '{}/image_obj_valid_{}.jpg'.format(fig_dir, epoch),
+                obj_debug_rows.data.cpu(), '{}/image_obj_valid_{}.jpg'.format(fig_dir, epoch),
                 nrow=8, pad_value=1)
     return np.mean(elbos)
 
@@ -189,18 +194,57 @@ def evaluate_validation_elbo_dyn(model, config, epoch, batch_size=100, recon_los
     dataset = get_video_dataset(ds, root, seq_len=timestep_horizon + 1, mode='valid', image_size=image_size)
 
     dataloader = DataLoader(dataset, shuffle=True, batch_size=batch_size, num_workers=4, drop_last=False)
+    start_epoch = int(config.get('start_dyn_epoch', 0))
+    num_static_frames = int(config.get('num_static_frames', 4))
+    sequence_encoder_mode = str(config.get('sequence_encoder_mode', 'legacy')).strip().lower()
+    dynamics_mode = str(config.get('dynamics_mode', 'scheduled')).strip().lower()
+    deterministic_model = bool(config.get('deterministic_model', False))
+    posterior_stochastic_start_epoch = config.get(
+        'posterior_stochastic_start_epoch', None
+    )
+    if posterior_stochastic_start_epoch is not None:
+        deterministic_model = epoch < int(posterior_stochastic_start_epoch)
 
     elbos = []
     for batch in dataloader:
         x = batch[0][:, :timestep_horizon + 1].to(device)
         x_prior = x
+        if sequence_encoder_mode == 'tracking':
+            use_tracking_encoder = True
+        elif sequence_encoder_mode == 'framewise':
+            use_tracking_encoder = False
+        else:
+            use_tracking_encoder = (epoch >= start_epoch)
+        if dynamics_mode == 'none':
+            run_dynamics = False
+        elif dynamics_mode in ('always', 'on', 'true'):
+            run_dynamics = True
+        else:
+            run_dynamics = (epoch >= start_epoch)
         with torch.no_grad():
-            model_output = model(x, x_prior=x_prior)
+            model_output = model(
+                x,
+                x_prior=x_prior,
+                deterministic=deterministic_model,
+                forward_dyn=run_dynamics,
+                num_static_frames=num_static_frames,
+                use_tracking_encoder=use_tracking_encoder,
+                run_dynamics=run_dynamics,
+            )
             # calc elbo
-            losses = model.calc_elbo(x, model_output, beta_kl=beta_kl,
-                                     beta_dyn=beta_dyn, beta_rec=beta_rec, kl_balance=kl_balance,
-                                     recon_loss_type=recon_loss_type, recon_loss_func=recon_loss_func,
-                                     beta_dyn_rec=beta_dyn_rec)
+            if run_dynamics:
+                losses = model.calc_elbo(
+                    x, model_output, beta_kl=beta_kl,
+                    beta_dyn=beta_dyn, beta_rec=beta_rec, kl_balance=kl_balance,
+                    recon_loss_type=recon_loss_type, recon_loss_func=recon_loss_func,
+                    beta_dyn_rec=beta_dyn_rec, num_static=num_static_frames
+                )
+            else:
+                losses = model.calc_elbo_static(
+                    x, model_output, beta_kl=beta_kl,
+                    beta_dyn=beta_dyn, beta_rec=beta_rec, kl_balance=kl_balance,
+                    recon_loss_type=recon_loss_type, recon_loss_func=recon_loss_func
+                )
         loss = losses['loss']
 
         mu_p = model_output['kp_p']
@@ -210,6 +254,7 @@ def evaluate_validation_elbo_dyn(model, config, epoch, batch_size=100, recon_los
         logvar_offset = model_output['logvar_offset']
         rec_x = model_output['rec']
         mu_scale = model_output['mu_scale']
+        scale_decode = model_output.get('z_scale_decode', mu_scale)
         # object stuff
         dec_objects_original = model_output['dec_objects_original']
         cropped_objects_original = model_output['cropped_objects_original']
@@ -241,13 +286,14 @@ def evaluate_validation_elbo_dyn(model, config, epoch, batch_size=100, recon_los
             bb_scores = -1 * logvar_sum
             hard_threshold = None
             kp_batch = mu_plot
-            scale_batch = mu_scale
+            scale_batch = model.fg_module._scale_logits_to_norm(scale_decode)
             img_with_masks_nms, nms_ind = plot_bb_on_image_batch_from_z_scale_nms(kp_batch, scale_batch, x,
                                                                                   scores=bb_scores,
                                                                                   iou_thresh=iou_thresh,
                                                                                   thickness=1,
                                                                                   max_imgs=max_imgs,
-                                                                                  hard_thresh=hard_threshold)
+                                                                                  hard_thresh=hard_threshold,
+                                                                                  scale_normalized=True)
             alpha_masks = torch.where(alpha_masks < 0.05, 0.0, 1.0)
             img_with_masks_alpha_nms, _ = plot_bb_on_image_batch_from_masks_nms(alpha_masks, x,
                                                                                 scores=bb_scores,
@@ -273,21 +319,10 @@ def evaluate_validation_elbo_dyn(model, config, epoch, batch_size=100, recon_los
                                             dim=0).data.cpu(), '{}/image_valid_{}.jpg'.format(fig_dir, epoch),
                                   nrow=8, pad_value=1)
             with torch.no_grad():
-                _, dec_objects_rgb = torch.split(dec_objects_original, [1, 3], dim=2)
-                dec_objects_rgb = dec_objects_rgb.reshape(-1, *dec_objects_rgb.shape[2:])
-                cropped_objects_original = cropped_objects_original.clone().reshape(-1, 3,
-                                                                                    cropped_objects_original.shape[
-                                                                                        -1],
-                                                                                    cropped_objects_original.shape[
-                                                                                        -1])
-                if cropped_objects_original.shape[-1] != dec_objects_rgb.shape[-1]:
-                    cropped_objects_original = F.interpolate(cropped_objects_original,
-                                                             size=dec_objects_rgb.shape[-1],
-                                                             align_corners=False, mode='bilinear')
+                obj_debug_rows = _object_debug_rows(cropped_objects_original, dec_objects_original, bg, max_imgs)
             if accelerator.is_main_process:
                 vutils.save_image(
-                    torch.cat([cropped_objects_original[:max_imgs * 2, -3:], dec_objects_rgb[:max_imgs * 2, -3:]],
-                              dim=0).data.cpu(), '{}/image_obj_valid_{}.jpg'.format(fig_dir, epoch),
+                    obj_debug_rows.data.cpu(), '{}/image_obj_valid_{}.jpg'.format(fig_dir, epoch),
                     nrow=8, pad_value=1)
         else:
             vutils.save_image(torch.cat([x[:max_imgs, -3:], img_with_kp[:max_imgs, -3:].to(device),
@@ -301,20 +336,9 @@ def evaluate_validation_elbo_dyn(model, config, epoch, batch_size=100, recon_los
                                         dim=0).data.cpu(), '{}/image_valid_{}.jpg'.format(fig_dir, epoch),
                               nrow=8, pad_value=1)
             with torch.no_grad():
-                _, dec_objects_rgb = torch.split(dec_objects_original, [1, 3], dim=2)
-                dec_objects_rgb = dec_objects_rgb.reshape(-1, *dec_objects_rgb.shape[2:])
-                cropped_objects_original = cropped_objects_original.clone().reshape(-1, 3,
-                                                                                    cropped_objects_original.shape[
-                                                                                        -1],
-                                                                                    cropped_objects_original.shape[
-                                                                                        -1])
-                if cropped_objects_original.shape[-1] != dec_objects_rgb.shape[-1]:
-                    cropped_objects_original = F.interpolate(cropped_objects_original,
-                                                             size=dec_objects_rgb.shape[-1],
-                                                             align_corners=False, mode='bilinear')
+                obj_debug_rows = _object_debug_rows(cropped_objects_original, dec_objects_original, bg, max_imgs)
             vutils.save_image(
-                torch.cat([cropped_objects_original[:max_imgs * 2, -3:], dec_objects_rgb[:max_imgs * 2, -3:]],
-                          dim=0).data.cpu(), '{}/image_obj_valid_{}.jpg'.format(fig_dir, epoch),
+                obj_debug_rows.data.cpu(), '{}/image_obj_valid_{}.jpg'.format(fig_dir, epoch),
                 nrow=8, pad_value=1)
         animate_trajectory_ddlp(model, config, epoch, device=device, fig_dir=fig_dir, prefix='valid_',
                                 timestep_horizon=animation_horizon, num_trajetories=1,

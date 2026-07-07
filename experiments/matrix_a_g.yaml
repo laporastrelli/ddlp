@@ -1,0 +1,41 @@
+repository: /data2/users/lr4617/ddlp_minimal_equivariant
+output_root: /data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g
+config_root: /data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g
+
+datasets:
+  twobody:
+    base_config: /data2/users/lr4617/ddlp_minimal_equivariant/configs/twobody_standard_legacy_deterministic_control.json
+    overcomplete_slots: 4
+    matched_slots: 2
+    relative_prior: generic_long_range_acceleration
+    stage2_rollout_horizons: [7, 15, 30, 50]
+    dataset_kwargs:
+      train_max_frames: 60
+      train_window_mode: random
+
+  balls:
+    base_config: /data2/users/lr4617/ddlp_minimal_equivariant/configs/balls.json
+    overcomplete_slots: 6
+    matched_slots: 3
+    relative_prior: free_collision
+    stage2_rollout_horizons: [7, 15, 30, 60, 90]
+    dataset_kwargs:
+      train_window_mode: random
+
+cells: [A, B, C, D, E, F, G]
+seeds: [0, 1, 2]
+
+defaults:
+  dynamics_mode: scheduled
+  deterministic_model: false
+  start_dyn_epoch: 15
+  load_model: false
+  pretrained_path: null
+  checkpoint_load_mode: resume
+  dynamics_acceleration_bound_enabled: false
+  dynamics_max_acceleration_px: 1.0
+  dynamics_dt: 1.0
+  position_bound_loss_weight: 0.01
+  stage2_num_epochs: 50
+  stage2_clip_grad_norm: 1.0
+  image_metric_batch_size: 32

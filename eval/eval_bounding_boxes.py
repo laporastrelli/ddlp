@@ -46,9 +46,11 @@ from utils.util_func import (
     plot_bb_on_image_batch_from_z_scale_nms,
     plot_bb_on_image_batch_from_masks_nms,
 )
+from utils.scale_utils import normalize_scale_for_spatial_transform
 
 # models
 from models import ObjectDynamicsDLP
+from utils.model_config import stage6_position_model_kwargs
 
 import sys
 
@@ -1899,11 +1901,14 @@ def _recenter_positions_patch_alpha(
     mu_tot,
     mu_scale,
     dec_objects_original,
-    eps=1e-6
+    eps=1e-6,
+    scale_min=None,
+    scale_max=None,
+    scale_normalized=False,
 ):
     """
     Recenter via local decoded patch alpha:
-      p_can = p + sigmoid(scale) * mu_local_alpha
+      p_can = p + normalized_scale * mu_local_alpha
     Inputs:
       mu_tot: [B, T, N, 2]
       mu_scale: [B, T, N, 2]
@@ -1923,7 +1928,12 @@ def _recenter_positions_patch_alpha(
 
     alpha_patch = dec_objects_original[:, :, :, 0, :, :]
     mu_local_yx, valid_mask = _alpha_centroid_yx(alpha_patch, eps=eps)
-    scale_norm = torch.sigmoid(mu_scale)
+    scale_norm = normalize_scale_for_spatial_transform(
+        mu_scale,
+        scale_min=scale_min,
+        scale_max=scale_max,
+        scale_normalized=scale_normalized,
+    )
     delta = scale_norm * mu_local_yx
     delta = torch.where(valid_mask.unsqueeze(-1), delta, torch.zeros_like(delta))
     p_can = mu_tot + delta
@@ -2914,6 +2924,7 @@ def video_to_trajectory(
                 thickness=1,
                 max_imgs=block_max_imgs,
                 hard_thresh=None,
+                scale_normalized=True,
             )
             alpha_masks_binary = torch.where(alpha_masks_sel < 0.05, 0.0, 1.0)
             img_with_masks_alpha_nms, _ = plot_bb_on_image_batch_from_masks_nms(
@@ -3002,6 +3013,8 @@ def video_to_trajectory(
             z_depth = model_output['z_depth']  # [bs, T, n_kp, 1]
             mu_scale = model_output['mu_scale']  # [bs, T, n_kp, 2]
             z_scale = model_output['z_scale']  # [bs, T, n_kp, 2]
+            scale_decode = model_output.get('z_scale_decode', mu_scale)
+            scale_decode_norm = model.fg_module._scale_logits_to_norm(scale_decode)
             kp_p = model_output['kp_p']  # [bs, T, n_kp, 2]
             obj_on = model_output['obj_on']  # [bs, T, n_kp]
             z_bg = model_output['z_bg']  # [bs, T, bg_dim]
@@ -3029,9 +3042,10 @@ def video_to_trajectory(
                 if latent_recenter_source == 'patch_alpha':
                     mu_tot_recentered, recenter_valid_mask = _recenter_positions_patch_alpha(
                         mu_tot=mu_tot_nominal,
-                        mu_scale=mu_scale,
+                        mu_scale=scale_decode_norm,
                         dec_objects_original=dec_objects_original,
                         eps=latent_recenter_eps,
+                        scale_normalized=True,
                     )
                 else:
                     mu_tot_recentered, recenter_valid_mask = _recenter_positions_global_alpha(
@@ -3059,7 +3073,7 @@ def video_to_trajectory(
                 kp_batch = mu_plot_recentered
             else:
                 kp_batch = mu_plot_nominal
-            scale_batch = mu_scale
+            scale_batch = scale_decode_norm
 
             # reconstruction MSE per frame. We only append entries for kept trajectories.
             frame_mse_batch = None
@@ -3103,7 +3117,8 @@ def video_to_trajectory(
                             x[video_idx:video_idx+1, t],
                             scores=bb_scores[video_idx:video_idx+1, t],
                             iou_thresh=iou_thresh,
-                            hard_thresh=hard_threshold
+                            hard_thresh=hard_threshold,
+                            scale_normalized=True,
                         )
                         if len(nms_indices_t) == 0:
                             idx_list = []
@@ -3155,7 +3170,7 @@ def video_to_trajectory(
                             z_bg_batch=z_bg[video_idx],
                             obj_on_batch=obj_on[video_idx],
                             z_depth_batch=z_depth[video_idx],
-                            z_scale_batch=z_scale[video_idx],
+                            z_scale_batch=scale_batch[video_idx],
                         )
                         _save_latent_training_style_block(
                             output_dir=latent_failure_dir,
@@ -3171,7 +3186,7 @@ def video_to_trajectory(
                             mu_tot_batch=mu_tot[video_idx],
                             logvar_tot_batch=logvar_tot[video_idx],
                             obj_on_batch=obj_on[video_idx],
-                            mu_scale_batch=mu_scale[video_idx],
+                            mu_scale_batch=scale_batch[video_idx],
                             alpha_masks_batch=alpha_masks[video_idx],
                             dec_objects_batch=dec_objects_batch[video_idx],
                             bg_batch=bg_batch[video_idx],
@@ -3203,7 +3218,7 @@ def video_to_trajectory(
                             z_bg_batch=z_bg[video_idx],
                             obj_on_batch=obj_on[video_idx],
                             z_depth_batch=z_depth[video_idx],
-                            z_scale_batch=z_scale[video_idx],
+                            z_scale_batch=scale_batch[video_idx],
                         )
                         num_success_videos_plotted += 1
 
@@ -3454,7 +3469,8 @@ def video_to_trajectory(
                             scores=bb_scores[video_idx, t:t+1],
                             iou_thresh=iou_thresh,
                             thickness=1,max_imgs=1,
-                            hard_thresh=hard_threshold
+                            hard_thresh=hard_threshold,
+                            scale_normalized=True,
                         )
                         frame_img = img_with_masks_nms[0].permute(1, 2, 0).cpu().numpy()  # (H, W, 3)
                         frame_img = (frame_img * 255).astype(np.uint8)
@@ -5390,10 +5406,52 @@ def main():
         use_transparency=config.get('use_transparency', True),
         use_scale=config.get('use_scale', True),
         fixed_scale_value=config.get('fixed_scale_value', config['anchor_s']),
+        scale_mode=config.get('scale_mode', 'framewise_debug'),
+        scale_decode_mode=config.get('scale_decode_mode', 'spatial_transform_only'),
+        scale_moment_factor=config.get('scale_moment_factor', None),
+        scale_moment_eps=config.get('scale_moment_eps', 1e-6),
+        scale_moment_detach=config.get('scale_moment_detach', True),
+        scale_min=config.get('scale_min', None),
+        scale_max=config.get('scale_max', None),
         use_recentering=config.get('use_recentering', False),
+        recenter_update_position=config.get('recenter_update_position', True),
+        recenter_weight_mode=config.get('recenter_weight_mode', 'alpha'),
         use_fg_derived_bg_mask=config.get('use_fg_derived_bg_mask', True),
         use_sequence_shared_bg=config.get('use_sequence_shared_bg', False),
         use_additive_composition=config.get('use_additive_composition', False),
+        composition_mode=config.get('composition_mode', 'legacy_depth'),
+        content_mode=config.get('content_mode', 'framewise_debug'),
+        use_fixed_background=config.get('use_fixed_background', False),
+        fixed_bg_value=config.get('fixed_bg_value', 1.0),
+        learn_fixed_background=config.get('learn_fixed_background', True),
+        learn_fixed_RGB_background=config.get('learn_fixed_RGB_background', False),
+        proposal_type=config.get('proposal_type', 'patch'),
+        proposal_selection_method=config.get('proposal_selection_method', None),
+        n_proposal_candidates=config.get('n_proposal_candidates', None),
+        proposal_nms_iou_thresh=config.get('proposal_nms_iou_thresh', 0.1),
+        proposal_nms_box_size_px=config.get('proposal_nms_box_size_px', None),
+        proposal_soft_tau=config.get('proposal_soft_tau', 0.1),
+        proposal_soft_sinkhorn_iters=config.get('proposal_soft_sinkhorn_iters', 5),
+        proposal_entmax_alpha=config.get('proposal_entmax_alpha', 1.5),
+        proposal_entmax_tau=config.get('proposal_entmax_tau', 0.1),
+        proposal_soft_nms_gamma=config.get('proposal_soft_nms_gamma', 4.0),
+        proposal_soft_nms_sigma_px=config.get('proposal_soft_nms_sigma_px', 12.0),
+        proposal_slot_attention_iters=config.get('proposal_slot_attention_iters', 3),
+        proposal_slot_attention_dim=config.get('proposal_slot_attention_dim', 64),
+        proposal_slot_attention_tau=config.get('proposal_slot_attention_tau', 1.0),
+        proposal_slot_attention_use_position=config.get('proposal_slot_attention_use_position', True),
+        proposal_slot_attention_use_variance=config.get('proposal_slot_attention_use_variance', True),
+        proposal_slot_attention_use_score=config.get('proposal_slot_attention_use_score', True),
+        proposal_heatmap_temperature=config.get('proposal_heatmap_temperature', 1.0),
+        proposal_backbone=config.get('proposal_backbone', 'dilated_fcn'),
+        proposal_entropy_loss_weight=config.get('proposal_entropy_loss_weight', 0.0),
+        proposal_diversity_loss_weight=config.get('proposal_diversity_loss_weight', 0.0),
+        proposal_mask_activation=config.get('proposal_mask_activation', 'softplus'),
+        proposal_min_mass=config.get('proposal_min_mass', 1e-3),
+        proposal_min_mass_loss_weight=config.get('proposal_min_mass_loss_weight', 0.0),
+        proposal_area_loss_weight=config.get('proposal_area_loss_weight', 0.0),
+        proposal_overlap_loss_weight=config.get('proposal_overlap_loss_weight', 0.0),
+        **stage6_position_model_kwargs(config),
     ).to(device)
     
     # Load checkpoint

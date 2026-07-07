@@ -54,6 +54,7 @@ if REPO_ROOT not in sys.path:
 
 from datasets.get_dataset import get_video_dataset
 from models import ObjectDynamicsDLP
+from utils.scale_utils import normalize_scale_for_spatial_transform
 
 DEL_PARENT = "/data2/users/lr4617/discrete_lagrangian"
 if os.path.isdir(DEL_PARENT) and DEL_PARENT not in sys.path:
@@ -154,6 +155,55 @@ def build_model_from_config(config: Dict, device: torch.device) -> ObjectDynamic
         use_correlation_heatmaps=config.get('use_correlation_heatmaps', False),
         enable_enc_attn=config.get('enable_enc_attn', False),
         filtering_heuristic=config.get('filtering_heuristic', 'variance'),
+        use_depth=config.get('use_depth', True),
+        use_transparency=config.get('use_transparency', True),
+        use_scale=config.get('use_scale', True),
+        fixed_scale_value=config.get('fixed_scale_value', config['anchor_s']),
+        scale_mode=config.get('scale_mode', 'framewise_debug'),
+        scale_decode_mode=config.get('scale_decode_mode', 'spatial_transform_only'),
+        scale_moment_factor=config.get('scale_moment_factor', None),
+        scale_moment_eps=config.get('scale_moment_eps', 1e-6),
+        scale_moment_detach=config.get('scale_moment_detach', True),
+        scale_min=config.get('scale_min', None),
+        scale_max=config.get('scale_max', None),
+        use_recentering=config.get('use_recentering', False),
+        recenter_update_position=config.get('recenter_update_position', True),
+        recenter_weight_mode=config.get('recenter_weight_mode', 'alpha'),
+        use_fg_derived_bg_mask=config.get('use_fg_derived_bg_mask', True),
+        use_sequence_shared_bg=config.get('use_sequence_shared_bg', False),
+        use_additive_composition=config.get('use_additive_composition', False),
+        composition_mode=config.get('composition_mode', 'legacy_depth'),
+        content_mode=config.get('content_mode', 'framewise_debug'),
+        use_fixed_background=config.get('use_fixed_background', False),
+        fixed_bg_value=config.get('fixed_bg_value', 1.0),
+        learn_fixed_background=config.get('learn_fixed_background', True),
+        learn_fixed_RGB_background=config.get('learn_fixed_RGB_background', False),
+        proposal_type=config.get('proposal_type', 'patch'),
+        proposal_selection_method=config.get('proposal_selection_method', None),
+        n_proposal_candidates=config.get('n_proposal_candidates', None),
+        proposal_nms_iou_thresh=config.get('proposal_nms_iou_thresh', 0.1),
+        proposal_nms_box_size_px=config.get('proposal_nms_box_size_px', None),
+        proposal_soft_tau=config.get('proposal_soft_tau', 0.1),
+        proposal_soft_sinkhorn_iters=config.get('proposal_soft_sinkhorn_iters', 5),
+        proposal_entmax_alpha=config.get('proposal_entmax_alpha', 1.5),
+        proposal_entmax_tau=config.get('proposal_entmax_tau', 0.1),
+        proposal_soft_nms_gamma=config.get('proposal_soft_nms_gamma', 4.0),
+        proposal_soft_nms_sigma_px=config.get('proposal_soft_nms_sigma_px', 12.0),
+        proposal_slot_attention_iters=config.get('proposal_slot_attention_iters', 3),
+        proposal_slot_attention_dim=config.get('proposal_slot_attention_dim', 64),
+        proposal_slot_attention_tau=config.get('proposal_slot_attention_tau', 1.0),
+        proposal_slot_attention_use_position=config.get('proposal_slot_attention_use_position', True),
+        proposal_slot_attention_use_variance=config.get('proposal_slot_attention_use_variance', True),
+        proposal_slot_attention_use_score=config.get('proposal_slot_attention_use_score', True),
+        proposal_heatmap_temperature=config.get('proposal_heatmap_temperature', 1.0),
+        proposal_backbone=config.get('proposal_backbone', 'dilated_fcn'),
+        proposal_entropy_loss_weight=config.get('proposal_entropy_loss_weight', 0.0),
+        proposal_diversity_loss_weight=config.get('proposal_diversity_loss_weight', 0.0),
+        proposal_mask_activation=config.get('proposal_mask_activation', 'softplus'),
+        proposal_min_mass=config.get('proposal_min_mass', 1e-3),
+        proposal_min_mass_loss_weight=config.get('proposal_min_mass_loss_weight', 0.0),
+        proposal_area_loss_weight=config.get('proposal_area_loss_weight', 0.0),
+        proposal_overlap_loss_weight=config.get('proposal_overlap_loss_weight', 0.0),
     ).to(device)
     return model
 
@@ -941,12 +991,22 @@ def _alpha_centroid_yx(alpha_maps: torch.Tensor, eps: float = 1e-6):
     return centroid_yx, valid_mask
 
 
-def recenter_patch_alpha(mu_tot: torch.Tensor, mu_scale: torch.Tensor, dec_objects_original: torch.Tensor, eps: float = 1e-6):
+def recenter_patch_alpha(
+    mu_tot: torch.Tensor,
+    mu_scale: torch.Tensor,
+    dec_objects_original: torch.Tensor,
+    eps: float = 1e-6,
+    scale_min=None,
+    scale_max=None,
+    scale_normalized: bool = False,
+):
     if dec_objects_original.ndim != 6:
         raise ValueError(f"Expected dec_objects_original [B,T,N,4,H,W], got shape={tuple(dec_objects_original.shape)}")
     alpha_patch = dec_objects_original[:, :, :, 0, :, :]
     mu_local_yx, valid_mask = _alpha_centroid_yx(alpha_patch, eps=eps)
-    scale_norm = torch.sigmoid(mu_scale)
+    scale_norm = normalize_scale_for_spatial_transform(
+        mu_scale, scale_min=scale_min, scale_max=scale_max, scale_normalized=scale_normalized
+    )
     delta = scale_norm * mu_local_yx
     delta = torch.where(valid_mask.unsqueeze(-1), delta, torch.zeros_like(delta))
     return mu_tot + delta, valid_mask
@@ -1600,11 +1660,14 @@ def build_route_mean(
         mu_nom_frozen = frozen_out['z_base'] + frozen_out['mu_offset']
 
         if recenter_source == 'patch_alpha':
+            frozen_scale = frozen_out.get('z_scale_decode', frozen_out['mu_scale'])
+            frozen_scale = frozen_model.fg_module._scale_logits_to_norm(frozen_scale)
             c0, _ = recenter_patch_alpha(
                 mu_nom_frozen,
-                frozen_out['mu_scale'],
+                frozen_scale,
                 frozen_out['dec_objects_original'],
                 eps=recenter_eps,
+                scale_normalized=True,
             )
         elif recenter_source == 'global_alpha':
             c0, _ = recenter_global_alpha(
@@ -1682,11 +1745,14 @@ def precompute_frozen_anchor_cache(
             mu_nom_frozen = frozen_out['z_base'] + frozen_out['mu_offset']
 
             if args.recenter_source == 'patch_alpha':
+                frozen_scale = frozen_out.get('z_scale_decode', frozen_out['mu_scale'])
+                frozen_scale = frozen_model.fg_module._scale_logits_to_norm(frozen_scale)
                 c0, _ = recenter_patch_alpha(
                     mu_nom_frozen,
-                    frozen_out['mu_scale'],
+                    frozen_scale,
                     frozen_out['dec_objects_original'],
                     eps=args.recenter_eps,
+                    scale_normalized=True,
                 )
             elif args.recenter_source == 'global_alpha':
                 c0, _ = recenter_global_alpha(
