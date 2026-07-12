@@ -401,7 +401,6 @@ def train_ddlp(
                               use_sequence_shared_bg=use_sequence_shared_bg,
                               use_additive_composition=use_additive_composition,
                               composition_mode=composition_mode, content_mode=content_mode,
-                              background_mode=background_mode,
                               use_fixed_background=use_fixed_background, fixed_bg_value=fixed_bg_value,
                               learn_fixed_background=learn_fixed_background,
                               learn_fixed_RGB_background=learn_fixed_RGB_background,

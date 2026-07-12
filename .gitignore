@@ -121,3 +121,10 @@ dmypy.json
 !requirements.txt
 !environment.yml
 !environment_simplified.yml
+
+# slurm
+slurm/*
+
+# slurm-related runner scripts
+scripts/slurm_train_matrix_A_accelerate.sh
+scripts/slurm_train_matrix_B_accelerate.sh

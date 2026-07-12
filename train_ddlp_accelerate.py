@@ -1,19 +1,21 @@
 """
 Main DDLP training function for multi-GPU machines.
 We use HuggingFace Accelerate: https://huggingface.co/docs/accelerate/index
-1. Set visible GPUs under: `os.environ["CUDA_VISIBLE_DEVICES"] = "0, 1, 2, 3"`
-2. Set "num_processes": NUM_GPUS in `accel_conf.json/yaml`
+
+Accelerate respects CUDA_VISIBLE_DEVICES supplied by Slurm or by the caller.
+Use `accelerate launch --num_processes NUM_GPUS train_ddlp_accelerate.py ...`.
 """
 # imports
+import argparse
+import math
 import os
+import random
+from pathlib import Path
 
-os.environ["CUDA_VISIBLE_DEVICES"] = "0, 1, 2, 3"  # "0, 1, 2, 3"
 import numpy as np
-import os
 import matplotlib.pyplot as plt
 from tqdm import tqdm
 import matplotlib
-import argparse
 # torch
 import torch
 import torch.nn.functional as F
@@ -106,12 +108,17 @@ def _filter_checkpoint_state_dict_for_weights_only(
     return state_dict, skipped_shape_mismatch, skipped_missing_target
 
 
-def train_ddlp(config_path='./configs/balls.json'):
+def train_ddlp(config_path='./configs/balls.json', *, num_epochs_override=None):
     # load config
     try:
         config = get_config(config_path)
     except FileNotFoundError:
         raise SystemExit("config file not found")
+    if num_epochs_override is not None:
+        num_epochs_override = int(num_epochs_override)
+        if num_epochs_override <= 0:
+            raise ValueError("num_epochs_override must be positive")
+        config['num_epochs'] = num_epochs_override
     dynamics_mode_cfg = str(config.get('dynamics_mode', 'scheduled')).strip().lower()
     find_unused_parameters = (
         config['start_dyn_epoch'] > 0
@@ -122,13 +129,43 @@ def train_ddlp(config_path='./configs/balls.json'):
     accelerator = Accelerator(kwargs_handlers=[ddp_kwargs])
     # in conf: "num_processes": num_visible_gpus
     hparams = config  # to save a copy of the hyper-parameters
+    seed = int(config.get('seed', 0))
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
     # data and general
     ds = config['ds']
     ch = config['ch']  # image channels
     image_size = config['image_size']
     root = config['root']  # dataset root
     animation_horizon = config['animation_horizon']
-    batch_size = config['batch_size']
+    requested_batch_size = int(config['batch_size'])
+    preserve_global_batch_size = bool(
+        config.get('accelerate_preserve_global_batch_size', True)
+    )
+    if preserve_global_batch_size and accelerator.num_processes > 1:
+        if requested_batch_size % accelerator.num_processes != 0:
+            batch_size = math.ceil(
+                requested_batch_size / accelerator.num_processes
+            )
+            accelerator.print(
+                "requested batch_size is not divisible by the number of "
+                "Accelerate processes; using nearest larger effective global "
+                "batch size: "
+                f"requested={requested_batch_size}, "
+                f"num_processes={accelerator.num_processes}, "
+                f"per_process={batch_size}, "
+                f"effective_global={batch_size * accelerator.num_processes}"
+            )
+        else:
+            batch_size = requested_batch_size // accelerator.num_processes
+    else:
+        batch_size = requested_batch_size
+    hparams['requested_global_batch_size'] = requested_batch_size
+    hparams['effective_per_process_batch_size'] = batch_size
+    hparams['effective_global_batch_size'] = batch_size * accelerator.num_processes
     lr = config['lr']
     num_epochs = config['num_epochs']
     topk = min(config['topk'], config['n_kp_enc'])  # top-k particles to plot
@@ -181,6 +218,7 @@ def train_ddlp(config_path='./configs/balls.json'):
     use_additive_composition = config.get('use_additive_composition', False)
     composition_mode = config.get('composition_mode', 'legacy_depth')
     content_mode = config.get('content_mode', 'framewise_debug')
+    background_mode = config.get('background_mode', None)
     use_fixed_background = config.get('use_fixed_background', False)
     fixed_bg_value = float(config.get('fixed_bg_value', 1.0))
     learn_fixed_background = bool(config.get('learn_fixed_background', True))
@@ -369,11 +407,20 @@ def train_ddlp(config_path='./configs/balls.json'):
             print(f"background shuffle enabled: prob={bg_shuffle_prob}, start_epoch={bg_shuffle_start_epoch}")
     # prepare saving location
     run_name = f'{ds}_ddlp' + run_prefix
-    log_dir = prepare_logdir(runname=run_name, src_dir='./', accelerator=accelerator)
+    configured_output_dir = config.get('output_dir')
+    if configured_output_dir:
+        log_dir = str(Path(configured_output_dir).expanduser().resolve())
+        if accelerator.is_main_process:
+            os.makedirs(log_dir, exist_ok=True)
+    else:
+        log_dir = prepare_logdir(runname=run_name, src_dir='./', accelerator=accelerator)
     fig_dir = os.path.join(log_dir, 'figures')
     save_dir = os.path.join(log_dir, 'saves')
     if accelerator.is_main_process:
+        os.makedirs(fig_dir, exist_ok=True)
+        os.makedirs(save_dir, exist_ok=True)
         save_config(log_dir, hparams)
+    accelerator.wait_for_everyone()
 
     # prepare loss functions
     if recon_loss_type == "vgg":
@@ -710,6 +757,8 @@ def train_ddlp(config_path='./configs/balls.json'):
             psnrs.append(np.mean(batch_psnrs))
         # scheduler
         scheduler.step()
+        accelerator.wait_for_everyone()
+        unwrapped_model = accelerator.unwrap_model(model)
 
         # epoch summary
         log_str = f'epoch {epoch} summary\n'
@@ -732,12 +781,12 @@ def train_ddlp(config_path='./configs/balls.json'):
                    f' best: {best_valid_loss:.3f} @ epoch: {best_valid_epoch}\n'
         if obj_on is not None:
             log_str += f'obj_on max: {obj_on.max()}, obj_on min: {obj_on.min()}\n'
-            scale_norm = model.fg_module._scale_logits_to_norm(mu_scale)
-            scale_decode_norm = model.fg_module._scale_logits_to_norm(z_scale_decode)
+            scale_norm = unwrapped_model.fg_module._scale_logits_to_norm(mu_scale)
+            scale_decode_norm = unwrapped_model.fg_module._scale_logits_to_norm(z_scale_decode)
             log_str += f'scale max: {scale_norm.max()}, scale min: {scale_norm.min()}\n'
             log_str += f'decode scale max: {scale_decode_norm.max()}, decode scale min: {scale_decode_norm.min()}\n'
             if z_scale_static is not None:
-                scale_static_norm = model.fg_module._scale_logits_to_norm(z_scale_static)
+                scale_static_norm = unwrapped_model.fg_module._scale_logits_to_norm(z_scale_static)
                 log_str += f'static scale max: {scale_static_norm.max()}, static scale min: {scale_static_norm.min()}\n'
             if 'scale_temporal_var_raw' in model_output:
                 log_str += (
@@ -755,10 +804,6 @@ def train_ddlp(config_path='./configs/balls.json'):
         accelerator.print(log_str)
         if accelerator.is_main_process:
             log_line(log_dir, log_str)
-        # wait an unwrap model
-        accelerator.wait_for_everyone()
-        unwrapped_model = accelerator.unwrap_model(model)
-
         if epoch % eval_epoch_freq == 0 or epoch == num_epochs - 1:
             if accelerator.is_main_process:
                 mu_plot = mu_tot.clamp(min=kp_range[0], max=kp_range[1])
@@ -778,7 +823,7 @@ def train_ddlp(config_path='./configs/balls.json'):
                     bb_scores = -1 * logvar_sum
                     hard_threshold = None
                 kp_batch = mu_plot
-                scale_batch = model.fg_module._scale_logits_to_norm(z_scale_decode)
+                scale_batch = unwrapped_model.fg_module._scale_logits_to_norm(z_scale_decode)
                 img_with_masks_nms, nms_ind = plot_bb_on_image_batch_from_z_scale_nms(kp_batch, scale_batch, x,
                                                                                       scores=bb_scores,
                                                                                       iou_thresh=iou_thresh,
@@ -845,10 +890,12 @@ def train_ddlp(config_path='./configs/balls.json'):
                     'optimizer_state_dict': optimizer.state_dict(),
                     'scheduler_state_dict': scheduler.state_dict(),
                     'epoch': epoch,
-                    'iteration': iteration
+                    'iteration': iteration,
+                    'training_stage': 'native_ddlp',
                 }
                 accelerator.save(checkpoint, os.path.join(save_dir, f'{ds}_ddlp{run_prefix}.pth'))
-            animate_trajectory_ddlp(model.module, config, epoch, device=accelerator.device, fig_dir=fig_dir,
+                accelerator.save(checkpoint, os.path.join(save_dir, 'stage1_native_last.pth'))
+            animate_trajectory_ddlp(unwrapped_model, config, epoch, device=accelerator.device, fig_dir=fig_dir,
                                     timestep_horizon=animation_horizon, num_trajetories=1,
                                     accelerator=accelerator, train=True, cond_steps=cond_steps)
             eval_model = unwrapped_model
@@ -876,10 +923,13 @@ def train_ddlp(config_path='./configs/balls.json'):
                     'optimizer_state_dict': optimizer.state_dict(),
                     'scheduler_state_dict': scheduler.state_dict(),
                     'epoch': epoch,
-                    'iteration': iteration
+                    'iteration': iteration,
+                    'training_stage': 'native_ddlp',
                 }
                 accelerator.save(checkpoint,
                                  os.path.join(save_dir, f'{ds}_ddlp{run_prefix}_best.pth'))
+                accelerator.save(checkpoint,
+                                 os.path.join(save_dir, 'stage1_native_best.pth'))
             torch.cuda.empty_cache()
             if eval_im_metrics and epoch > 0:
                 if accelerator.is_main_process:
@@ -903,10 +953,13 @@ def train_ddlp(config_path='./configs/balls.json'):
                             'optimizer_state_dict': optimizer.state_dict(),
                             'scheduler_state_dict': scheduler.state_dict(),
                             'epoch': epoch,
-                            'iteration': iteration
+                            'iteration': iteration,
+                            'training_stage': 'native_ddlp',
                         }
                         accelerator.save(checkpoint,
                                          os.path.join(save_dir, f'{ds}_ddlp{run_prefix}_best_lpips.pth'))
+                        accelerator.save(checkpoint,
+                                         os.path.join(save_dir, 'stage1_native_best_lpips.pth'))
                     torch.cuda.empty_cache()
         valid_losses.append(valid_loss)
         if eval_im_metrics:
@@ -940,13 +993,33 @@ def train_ddlp(config_path='./configs/balls.json'):
 
     accelerator.wait_for_everyone()
     unwrapped_model = accelerator.unwrap_model(model)
+    final_checkpoint = {
+        'model_state_dict': unwrapped_model.state_dict(),
+        'optimizer_state_dict': optimizer.state_dict(),
+        'scheduler_state_dict': scheduler.state_dict(),
+        'epoch': num_epochs - 1,
+        'iteration': iteration,
+        'training_stage': 'native_ddlp',
+    }
+    if accelerator.is_main_process:
+        accelerator.save(
+            final_checkpoint,
+            os.path.join(save_dir, 'stage1_native_last.pth'),
+        )
+    accelerator.wait_for_everyone()
     return unwrapped_model
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="DDLP Single-GPU Training")
+    parser = argparse.ArgumentParser(description="DDLP Accelerate Training")
     parser.add_argument("-d", "--dataset", type=str, default='balls',
-                        help="dataset of to train the model on: ['balls', 'traffic', 'clevrer', 'obj3d', 'phyre]")
+                        help="dataset name or path to a JSON config")
+    parser.add_argument(
+        "--num-epochs",
+        type=int,
+        default=None,
+        help="Override num_epochs from the JSON configuration.",
+    )
     args = parser.parse_args()
 
     ds = args.dataset
@@ -955,4 +1028,4 @@ if __name__ == "__main__":
     else:
         conf_path = os.path.join('./configs', f'{ds}.json')
 
-    train_ddlp(conf_path)
+    train_ddlp(conf_path, num_epochs_override=args.num_epochs)

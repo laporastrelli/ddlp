@@ -11,6 +11,100 @@ import threading
 from pathlib import Path
 
 
+_REPO_MARKER = "/ddlp_minimal_equivariant/"
+
+
+def _relocate_repo_path(value, repository):
+    """Map stale absolute paths from another clone onto this repository."""
+    if not isinstance(value, str) or not value:
+        return value
+    path = Path(value)
+    if path.exists():
+        return str(path)
+    if _REPO_MARKER in value:
+        relative = value.split(_REPO_MARKER, 1)[1]
+        return str(repository / relative)
+    return value
+
+
+def _relocate_dataset_root(value, repository):
+    """Best-effort relocation for dataset roots after cloning to /vol."""
+    if not isinstance(value, str) or not value:
+        return value
+    path = Path(value)
+    if path.exists():
+        return str(path)
+    dataset_name = path.name
+    candidates = []
+    if "/ddlp/" in value:
+        candidates.append(repository.parent / "ddlp" / value.split("/ddlp/", 1)[1])
+    candidates.extend(
+        [
+            repository / "data" / dataset_name,
+            repository.parent / "data" / dataset_name,
+            repository.parent / "ddlp" / "data" / dataset_name,
+        ]
+    )
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+    return value
+
+
+def _prepare_run_for_repository(
+    run,
+    repository,
+    *,
+    dataset_root=None,
+    stage1_from_scratch=False,
+):
+    """Return a run dict with config/checkpoint paths valid for this clone.
+
+    Generated registries may contain absolute paths from the workstation that
+    created them.  For Slurm clones, materialize a small local JSON config with
+    repo-local output/checkpoint paths and an optional dataset-root override.
+    """
+    prepared = dict(run)
+    for key in (
+        "config",
+        "stage1_dir",
+        "stage1_checkpoint",
+        "stage2_dir",
+        "stage2_checkpoint",
+    ):
+        if key in prepared:
+            prepared[key] = _relocate_repo_path(prepared[key], repository)
+
+    config_path = Path(prepared["config"])
+    if not config_path.exists():
+        return prepared
+
+    config = json.loads(config_path.read_text())
+    for key in ("output_dir", "pretrained_path"):
+        if key in config and config[key]:
+            config[key] = _relocate_repo_path(config[key], repository)
+    if dataset_root is not None:
+        config["root"] = str(Path(dataset_root).expanduser())
+    elif config.get("root"):
+        config["root"] = _relocate_dataset_root(config["root"], repository)
+    if stage1_from_scratch:
+        config["load_model"] = False
+        config["pretrained_path"] = None
+        config["checkpoint_load_mode"] = "resume"
+
+    local_config = (
+        repository
+        / "outputs"
+        / "matrix_runner_configs"
+        / prepared["dataset"]
+        / prepared["cell"]
+        / f"seed_{prepared['seed']}.json"
+    )
+    local_config.parent.mkdir(parents=True, exist_ok=True)
+    local_config.write_text(json.dumps(config, indent=2) + "\n")
+    prepared["config"] = str(local_config)
+    return prepared
+
 def _build_commands(
     run,
     stage,
@@ -18,15 +112,39 @@ def _build_commands(
     repository,
     *,
     num_epochs=None,
+    trainer="single",
+    accelerate_bin="accelerate",
+    accelerate_config=None,
+    num_processes=None,
 ):
     commands = []
     if stage in {"stage1", "all"}:
-        command = [
-            python,
-            str(repository / "train_ddlp.py"),
-            "-d",
-            run["config"],
-        ]
+        if trainer == "single":
+            command = [
+                python,
+                str(repository / "train_ddlp.py"),
+                "-d",
+                run["config"],
+            ]
+        elif trainer == "accelerate":
+            resolved_num_processes = int(num_processes or 1)
+            command = [accelerate_bin, "launch"]
+            if resolved_num_processes > 1:
+                command.append("--multi_gpu")
+            command.extend(
+                ["--num_processes", str(resolved_num_processes)]
+            )
+            if accelerate_config is not None:
+                command.extend(["--config_file", str(accelerate_config)])
+            command.extend(
+                [
+                    str(repository / "train_ddlp_accelerate.py"),
+                    "-d",
+                    run["config"],
+                ]
+            )
+        else:
+            raise ValueError(f"unknown trainer: {trainer}")
         if num_epochs is not None:
             command.extend(["--num-epochs", str(num_epochs)])
         commands.append(command)
@@ -171,6 +289,29 @@ def main():
     )
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument(
+        "--trainer",
+        choices=["single", "accelerate"],
+        default="single",
+        help="Stage-1 trainer backend. Stage 2/evaluation still use --python.",
+    )
+    parser.add_argument(
+        "--accelerate-bin",
+        default="accelerate",
+        help="Path to the accelerate executable used with --trainer accelerate.",
+    )
+    parser.add_argument(
+        "--accelerate-config",
+        type=Path,
+        default=None,
+        help="Optional accelerate config file passed to accelerate launch.",
+    )
+    parser.add_argument(
+        "--num-processes",
+        type=int,
+        default=None,
+        help="Number of Accelerate processes/GPU workers for Stage 1.",
+    )
+    parser.add_argument(
         "--jobs",
         type=int,
         default=1,
@@ -189,6 +330,23 @@ def main():
         action="store_true",
         help="Allow --jobs to exceed the number of supplied GPUs.",
     )
+    parser.add_argument(
+        "--dataset-root",
+        help=(
+            "Optional dataset root override written into the materialized "
+            "run config, useful when moving generated matrix configs between "
+            "servers."
+        ),
+    )
+    parser.add_argument(
+        "--stage1-from-scratch",
+        action="store_true",
+        help=(
+            "Materialize the Stage-1 config with load_model=false and "
+            "pretrained_path=null. Useful when a resume registry is reused "
+            "on a fresh server."
+        ),
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     if args.jobs <= 0:
@@ -202,6 +360,19 @@ def main():
         parser.error(
             "--num-epochs only applies when --stage is stage1 or all"
         )
+    if args.trainer == "accelerate":
+        if args.jobs != 1:
+            parser.error(
+                "--trainer accelerate launches one distributed Stage-1 "
+                "pipeline; use --jobs 1 and request multiple GPUs from Slurm."
+            )
+        if args.gpus:
+            parser.error(
+                "--trainer accelerate should use CUDA_VISIBLE_DEVICES from "
+                "Slurm/accelerate; omit --gpus."
+            )
+        if args.num_processes is not None and args.num_processes <= 0:
+            parser.error("--num-processes must be positive")
     if (
         args.gpus
         and args.jobs > len(args.gpus)
@@ -235,7 +406,14 @@ def main():
             continue
         if requested_seeds and run["seed"] not in requested_seeds:
             continue
-        selected.append(run)
+        selected.append(
+            _prepare_run_for_repository(
+                run,
+                repository,
+                dataset_root=args.dataset_root,
+                stage1_from_scratch=args.stage1_from_scratch,
+            )
+        )
     if not selected:
         raise SystemExit("No matrix runs matched the selection")
 
@@ -255,6 +433,10 @@ def main():
                 args.python,
                 repository,
                 num_epochs=args.num_epochs,
+                trainer=args.trainer,
+                accelerate_bin=args.accelerate_bin,
+                accelerate_config=args.accelerate_config,
+                num_processes=args.num_processes,
             ),
             (
                 assignment_gpus[index % len(assignment_gpus)]
