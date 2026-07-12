@@ -388,7 +388,12 @@ def plot_bb_on_image_from_masks_nms(
             print("[DEBUG] WARNING: Less than 2 bbs after nms, cannot compute pairwise distances.")
 
     # [n_masks_nms, 4]
-    for coor, color in zip(coors_nms, cm):
+    # NMS returns boxes in confidence order, which can differ from the
+    # original slot order.  Keep colors tied to original slot indices so
+    # visualized boxes encode persistent slot identity rather than NMS rank.
+    for coor, slot_idx in zip(coors_nms, nms_indices):
+        slot_idx = int(slot_idx.detach().cpu().item())
+        color = cm[slot_idx]
         c = color.item(0), color.item(1), color.item(2)
         ws = (coor[0] - thickness).clamp(0, width)
         hs = (coor[1] - thickness).clamp(0, height)
@@ -485,7 +490,12 @@ def plot_bb_on_image_from_z_scale_nms(kp, z_scale, image_tensor, scores, iou_thr
     coors_nms, nms_indices, scores_nms = nms_single(coors, scores, iou_thresh, return_scores=True,
                                                     remove_ind=remove_ind)
     # [n_masks_nms, 4]
-    for coor, color in zip(coors_nms, cm):
+    # NMS returns boxes in confidence order, which can differ from the
+    # original slot order.  Keep colors tied to original slot indices so
+    # visualized boxes encode persistent slot identity rather than NMS rank.
+    for coor, slot_idx in zip(coors_nms, nms_indices):
+        slot_idx = int(slot_idx.detach().cpu().item())
+        color = cm[slot_idx]
         c = color.item(0), color.item(1), color.item(2)
         ws = (coor[0] - thickness).clamp(0, width)
         hs = (coor[1] - thickness).clamp(0, height)

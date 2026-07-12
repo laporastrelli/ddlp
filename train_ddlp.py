@@ -52,6 +52,62 @@ def dynamics_beta_for_epoch(epoch, beta_max, start_epoch=0, ramp_epochs=0):
     return float(beta_max) * min(max(progress, 0.0), 1.0)
 
 
+def parse_optional_epoch(value, *, key):
+    if value is None:
+        return None
+    value = int(value)
+    if value < 0:
+        raise ValueError(f"{key} must be non-negative or null")
+    return value
+
+
+def _filter_checkpoint_state_dict_for_weights_only(
+    state_dict,
+    model,
+    *,
+    ignore_shape_mismatch=False,
+):
+    """Prepare a checkpoint state dict for architecture-changing warm starts.
+
+    ``checkpoint_load_mode='weights_only'`` is used both for ordinary
+    optimizer-reset resumes and for more surgical warm starts, for example
+    deterministic AE -> full VAE with a newly constructed dynamics module.
+    This helper keeps the historical behavior by default, while optionally
+    dropping tensors whose shapes no longer match the target model.
+    """
+    skipped_shape_mismatch = []
+    skipped_missing_target = []
+    if getattr(model, "uses_factorized_position_prior", False):
+        state_dict = {
+            key: value for key, value in state_dict.items()
+            if not key.startswith('dyn_module.')
+        }
+    if ignore_shape_mismatch:
+        target_state = model.state_dict()
+        filtered = {}
+        for key, value in state_dict.items():
+            if key not in target_state:
+                skipped_missing_target.append(
+                    {
+                        "key": key,
+                        "checkpoint_shape": tuple(value.shape),
+                    }
+                )
+                continue
+            if tuple(value.shape) == tuple(target_state[key].shape):
+                filtered[key] = value
+            else:
+                skipped_shape_mismatch.append(
+                    {
+                        "key": key,
+                        "checkpoint_shape": tuple(value.shape),
+                        "model_shape": tuple(target_state[key].shape),
+                    }
+                )
+        state_dict = filtered
+    return state_dict, skipped_shape_mismatch, skipped_missing_target
+
+
 def train_ddlp(
     config_path='./configs/balls.json',
     *,
@@ -81,6 +137,10 @@ def train_ddlp(
     image_size = config['image_size']
     root = config['root']  # dataset root
     animation_horizon = config['animation_horizon']
+    train_animation_horizon = int(
+        config.get('train_animation_horizon', animation_horizon)
+    )
+    validation_horizon = int(config.get('validation_horizon', animation_horizon))
     batch_size = config['batch_size']
     lr = config['lr']
     num_epochs = config['num_epochs']
@@ -96,6 +156,7 @@ def train_ddlp(
     scheduler_gamma = config['scheduler_gamma']
     eval_im_metrics = config['eval_im_metrics']
     cond_steps = config['cond_steps']  # conditional frames for the dynamics module during inference
+    validation_cond_steps = int(config.get('validation_cond_steps', cond_steps))
     device = os.environ.get('DDLP_DEVICE', config['device'])
     if 'cuda' in device:
         device = torch.device(f'{device}' if torch.cuda.is_available() else 'cpu')
@@ -215,6 +276,9 @@ def train_ddlp(
     reset_posterior_logvar_on_load = bool(
         config.get('reset_posterior_logvar_on_load', False)
     )
+    ignore_incompatible_checkpoint_shapes = bool(
+        config.get('ignore_incompatible_checkpoint_shapes', False)
+    )
     proposal_type = config.get('proposal_type', 'patch')
     proposal_selection_method = config.get('proposal_selection_method', None)
     n_proposal_candidates = config.get('n_proposal_candidates', None)
@@ -234,6 +298,7 @@ def train_ddlp(
     proposal_slot_attention_use_score = config.get('proposal_slot_attention_use_score', True)
     proposal_heatmap_temperature = config.get('proposal_heatmap_temperature', 1.0)
     proposal_backbone = config.get('proposal_backbone', 'dilated_fcn')
+    proposal_scale_head_init = config.get('proposal_scale_head_init', None)
     proposal_entropy_loss_weight = config.get('proposal_entropy_loss_weight', 0.0)
     proposal_diversity_loss_weight = config.get('proposal_diversity_loss_weight', 0.0)
     proposal_mask_activation = config.get('proposal_mask_activation', 'softplus')
@@ -241,6 +306,23 @@ def train_ddlp(
     proposal_min_mass_loss_weight = config.get('proposal_min_mass_loss_weight', 0.0)
     proposal_area_loss_weight = config.get('proposal_area_loss_weight', 0.0)
     proposal_overlap_loss_weight = config.get('proposal_overlap_loss_weight', 0.0)
+    proposal_freeze_epoch = parse_optional_epoch(
+        config.get('proposal_freeze_epoch', None),
+        key='proposal_freeze_epoch',
+    )
+    proposal_freeze_target = str(
+        config.get('proposal_freeze_target', 'full')
+    ).strip().lower()
+    if proposal_freeze_epoch is not None and proposal_freeze_target not in {
+        'full', 'full_proposal', 'proposal', 'all',
+        'heatmap', 'keypoint', 'keypoints', 'position', 'positions',
+        'center', 'centers',
+        'scale', 'scale_head',
+    }:
+        raise ValueError(
+            "proposal_freeze_target must be 'heatmap', 'full', or 'scale' "
+            f"when proposal_freeze_epoch is set, got {proposal_freeze_target!r}"
+        )
     use_bg_shuffle = config.get('use_bg_shuffle', False)
     bg_shuffle_prob = float(config.get('bg_shuffle_prob', 1.0))
     bg_shuffle_start_epoch = int(config.get('bg_shuffle_start_epoch', 0))
@@ -249,8 +331,12 @@ def train_ddlp(
     offset_warmup_epochs = int(config.get('offset_warmup_epochs', 0))
     offset_warmup_ramp_epochs = int(config.get('offset_warmup_ramp_epochs', 0))
     offset_warmup_force_framewise = bool(config.get('offset_warmup_force_framewise', True))
+    offset_warmup_force_framewise_during_ramp = bool(
+        config.get('offset_warmup_force_framewise_during_ramp', True)
+    )
     if offset_warmup_epochs < 0 or offset_warmup_ramp_epochs < 0:
         raise ValueError("offset_warmup_epochs and offset_warmup_ramp_epochs must be non-negative")
+    noisy_warmup_enabled = bool(config.get('noisy_warmup_enabled', True))
 
     # optimization
     warmup_epoch = config['warmup_epoch']
@@ -338,6 +424,7 @@ def train_ddlp(
                               proposal_slot_attention_use_score=proposal_slot_attention_use_score,
                               proposal_heatmap_temperature=proposal_heatmap_temperature,
                               proposal_backbone=proposal_backbone,
+                              proposal_scale_head_init=proposal_scale_head_init,
                               proposal_entropy_loss_weight=proposal_entropy_loss_weight,
                               proposal_diversity_loss_weight=proposal_diversity_loss_weight,
                               proposal_mask_activation=proposal_mask_activation,
@@ -409,11 +496,17 @@ def train_ddlp(
                     if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint
                     else checkpoint
                 )
-                if model.uses_factorized_position_prior:
-                    state_dict = {
-                        key: value for key, value in state_dict.items()
-                        if not key.startswith('dyn_module.')
-                    }
+                (
+                    state_dict,
+                    skipped_shape_mismatch,
+                    skipped_missing_target,
+                ) = (
+                    _filter_checkpoint_state_dict_for_weights_only(
+                        state_dict,
+                        model,
+                        ignore_shape_mismatch=ignore_incompatible_checkpoint_shapes,
+                    )
+                )
                 incompatible = model.load_state_dict(state_dict, strict=False)
                 allowed_missing_prefixes = (
                     'position_dyn_module.',
@@ -436,6 +529,16 @@ def train_ddlp(
                 resume_iteration = None
                 print("Loaded checkpoint weights only; optimizer, scheduler, and epoch were reset.")
                 print(f"  - initialized new keys: {incompatible.missing_keys}")
+                if skipped_shape_mismatch:
+                    print(
+                        "  - skipped shape-mismatched checkpoint tensors: "
+                        f"{skipped_shape_mismatch}"
+                    )
+                if skipped_missing_target:
+                    print(
+                        "  - skipped source-only checkpoint tensors: "
+                        f"{skipped_missing_target}"
+                    )
             # Support both old format (state_dict only) and new format (full checkpoint)
             elif isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
                 # NEW FORMAT: Full checkpoint with optimizer and scheduler states
@@ -540,8 +643,31 @@ def train_ddlp(
     if train_start_epoch > 0:
         print(f"Resuming loop from epoch {train_start_epoch} with iteration={iteration}")
 
+    proposal_freeze_last_active = None
     for epoch in range(train_start_epoch, num_epochs):
         model.train()
+        proposal_freeze_active = (
+            proposal_freeze_epoch is not None
+            and epoch >= proposal_freeze_epoch
+        )
+        if proposal_freeze_epoch is not None:
+            freeze_status = model.set_proposal_freeze(
+                freeze=proposal_freeze_active,
+                target=proposal_freeze_target,
+            )
+            if proposal_freeze_active != proposal_freeze_last_active:
+                msg = (
+                    "proposal freeze "
+                    f"active={proposal_freeze_active}, "
+                    f"target={freeze_status['target']}, "
+                    f"applied={freeze_status['applied']}, "
+                    f"params={freeze_status['num_parameters']}"
+                )
+                if freeze_status.get("reason"):
+                    msg += f", reason={freeze_status['reason']}"
+                print(msg)
+                log_line(log_dir, msg + "\n")
+            proposal_freeze_last_active = proposal_freeze_active
         batch_losses = []
         batch_losses_rec = []
         batch_losses_kl = []
@@ -566,6 +692,8 @@ def train_ddlp(
                     epoch < posterior_stochastic_start_epoch
                 )
             noisy = (
+                noisy_warmup_enabled
+                and
                 (not deterministic_this_epoch)
                 and (epoch < (warmup_epoch + 1))
             )
@@ -580,8 +708,14 @@ def train_ddlp(
                 epoch, disabled_epochs=offset_warmup_epochs,
                 ramp_epochs=offset_warmup_ramp_epochs
             )
-            if offset_warmup_force_framewise and offset_scale < 1.0:
-                use_tracking_encoder = False
+            if offset_warmup_force_framewise:
+                if epoch < offset_warmup_epochs:
+                    use_tracking_encoder = False
+                elif (
+                    offset_warmup_force_framewise_during_ramp
+                    and offset_scale < 1.0
+                ):
+                    use_tracking_encoder = False
 
             if dynamics_mode == 'none':
                 run_dynamics = False
@@ -724,6 +858,12 @@ def train_ddlp(
         log_str += f'kl_scale: {losses_kl_scale[-1]:.3f}, kl_depth: {losses_kl_depth[-1]:.3f}, kl_obj_on: {losses_kl_obj_on[-1]:.3f}\n'
         log_str += f'kl_dyn: {losses_kl_dyn[-1]:.3f}\n'
         log_str += f'beta_dyn_effective: {dynamics_beta_for_epoch(epoch, beta_dyn, start_epoch, beta_dyn_ramp_epochs):.6f}\n'
+        if proposal_freeze_epoch is not None:
+            log_str += (
+                f'proposal_freeze: active={proposal_freeze_active}, '
+                f'target={proposal_freeze_target}, '
+                f'epoch={proposal_freeze_epoch}\n'
+            )
         log_str += f'mu max: {mu_tot.max()}, mu min: {mu_tot.min()}\n'
         log_str += f'mu offset max: {mu_offset.max()}, mu offset min: {mu_offset.min()}\n'
         log_str += f'offset scale: {offset_scale:.3f}\n'
@@ -865,7 +1005,7 @@ def train_ddlp(
                 os.path.join(save_dir, 'stage1_native_last.pth'),
             )
             animate_trajectory_ddlp(model, config, epoch, device=device, fig_dir=fig_dir,
-                                    timestep_horizon=animation_horizon,
+                                    timestep_horizon=train_animation_horizon,
                                     num_trajetories=1, train=True, cond_steps=cond_steps)
             print("validation step...")
             # Validation ELBO uses timestep_horizon (model's max capacity)
@@ -878,7 +1018,7 @@ def train_ddlp(
                                                           epoch, beta_dyn, start_epoch, beta_dyn_ramp_epochs
                                                       ), iou_thresh=iou_thresh,
                                                       timestep_horizon=timestep_horizon,
-                                                      animation_horizon=animation_horizon,
+                                                      animation_horizon=validation_horizon,
                                                       beta_kl=beta_kl, kl_balance=kl_balance, beta_dyn_rec=beta_dyn_rec)
             log_str = f'validation loss: {valid_loss:.3f}\n'
             print(log_str)
@@ -906,11 +1046,11 @@ def train_ddlp(
                 )
             torch.cuda.empty_cache()
             if eval_im_metrics and epoch > 0:
-                # Use animation_horizon for image metrics evaluation
+                # Use validation_horizon for image metrics evaluation.
                 valid_imm_results = eval_ddlp_im_metric(model, device, config,
-                                                        timestep_horizon=animation_horizon, val_mode='val',
+                                                        timestep_horizon=validation_horizon, val_mode='val',
                                                         eval_dir=log_dir,
-                                                        cond_steps=cond_steps, batch_size=batch_size)
+                                                        cond_steps=validation_cond_steps, batch_size=batch_size)
                 log_str = f'validation: lpips: {valid_imm_results["lpips"]:.3f}, '
                 log_str += f'psnr: {valid_imm_results["psnr"]:.3f}, ssim: {valid_imm_results["ssim"]:.3f}\n'
                 val_lpips = valid_imm_results['lpips']

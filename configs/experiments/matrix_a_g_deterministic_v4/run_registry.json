@@ -1,0 +1,39 @@
+{
+  "description": "Deterministic K=3 balls AE ablation matrix v4.  Four runs testing heatmap-only versus full-proposal freezing at the start of either a 10-epoch or 20-epoch offset warmup.",
+  "base_config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/balls.json",
+  "output_root": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_deterministic_v4",
+  "runs": [
+    {
+      "dataset": "balls",
+      "variant": "ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup10",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup10/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup10/seed_0",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup10/seed_0/saves/stage1_native_best_lpips.pth"
+    },
+    {
+      "dataset": "balls",
+      "variant": "ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_full_proposal_warmup10",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_full_proposal_warmup10/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_full_proposal_warmup10/seed_0",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_full_proposal_warmup10/seed_0/saves/stage1_native_best_lpips.pth"
+    },
+    {
+      "dataset": "balls",
+      "variant": "ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20/seed_0",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20/seed_0/saves/stage1_native_best_lpips.pth"
+    },
+    {
+      "dataset": "balls",
+      "variant": "ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_full_proposal_warmup20",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_full_proposal_warmup20/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_full_proposal_warmup20/seed_0",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_full_proposal_warmup20/seed_0/saves/stage1_native_best_lpips.pth"
+    }
+  ]
+}

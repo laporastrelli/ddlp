@@ -190,8 +190,15 @@ def evaluate_validation_elbo_dyn(model, config, epoch, batch_size=100, recon_los
     ch = config['ch']  # image channels
     image_size = config['image_size']
     root = config['root']  # dataset root
-    cond_steps = config['cond_steps']  # dataset root
-    dataset = get_video_dataset(ds, root, seq_len=timestep_horizon + 1, mode='valid', image_size=image_size)
+    cond_steps = int(config.get('validation_cond_steps', config['cond_steps']))
+    dataset = get_video_dataset(
+        ds,
+        root,
+        seq_len=timestep_horizon + 1,
+        mode='valid',
+        image_size=image_size,
+        dataset_kwargs=config.get('dataset_kwargs'),
+    )
 
     dataloader = DataLoader(dataset, shuffle=True, batch_size=batch_size, num_workers=4, drop_last=False)
     start_epoch = int(config.get('start_dyn_epoch', 0))
@@ -357,7 +364,14 @@ def animate_trajectory_ddlp(model, config, epoch, device=torch.device('cpu'), fi
     duration = config['animation_fps']
 
     mode = 'train' if train else "valid"
-    dataset = get_video_dataset(ds, root, seq_len=timestep_horizon, mode=mode, image_size=image_size)
+    dataset = get_video_dataset(
+        ds,
+        root,
+        seq_len=timestep_horizon,
+        mode=mode,
+        image_size=image_size,
+        dataset_kwargs=config.get('dataset_kwargs'),
+    )
 
     batch_size = max(2, num_trajetories)
     dataloader = DataLoader(dataset, shuffle=True, batch_size=batch_size, num_workers=4, drop_last=False)

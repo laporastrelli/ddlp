@@ -71,13 +71,37 @@ def _canonical_scale_mode(mode):
         "moment_static",
     ):
         return "proposal_moment"
+    if mode_l in (
+        "proposal_global_head",
+        "proposal_head_global",
+        "global_proposal_head",
+        "global_scale_head",
+    ):
+        return "proposal_global_head"
+    if mode_l in (
+        "proposal_local_head",
+        "proposal_head_local",
+        "local_proposal_head",
+        "local_scale_head",
+        "proposal_scale_head",
+    ):
+        return "proposal_local_head"
     if mode_l in ("fixed", "fixed_scale"):
         return "fixed"
     raise ValueError(
         f"unknown scale_mode: {mode}. "
         "Expected 'framewise_debug', 'first_frame', 'burnin_mean', "
-        "'proposal_moment', or 'fixed'."
+        "'proposal_moment', 'proposal_global_head', "
+        "'proposal_local_head', or 'fixed'."
     )
+
+
+def _scale_mode_uses_proposal_static_scale(mode):
+    return _canonical_scale_mode(mode) in {
+        "proposal_moment",
+        "proposal_global_head",
+        "proposal_local_head",
+    }
 
 
 def _canonical_scale_decode_mode(mode):
@@ -175,6 +199,7 @@ class FgDLP(nn.Module):
                  n_proposal_candidates=None,
                  proposal_heatmap_temperature=1.0, proposal_backbone="dilated_fcn",
                  proposal_mask_activation="softplus", proposal_min_mass=1e-3,
+                 proposal_scale_head=False, proposal_scale_init_logit=0.0,
                  scale_min=None, scale_max=None,
                  posterior_logvar_parameterization="unbounded",
                  posterior_std_min_px=0.1, posterior_std_init_px=0.5,
@@ -236,6 +261,8 @@ class FgDLP(nn.Module):
         self.proposal_backbone = str(proposal_backbone).strip().lower()
         self.proposal_mask_activation = str(proposal_mask_activation).strip().lower()
         self.proposal_min_mass = float(proposal_min_mass)
+        self.proposal_scale_head = bool(proposal_scale_head)
+        self.proposal_scale_init_logit = float(proposal_scale_init_logit)
         self.scale_min, self.scale_max = validate_scale_bounds(scale_min, scale_max)
         self.fixed_scale_value = anchor_s if fixed_scale_value is None else fixed_scale_value
         self.obj_patch_size = np.round(anchor_s * (image_size - 1)).astype(int)
@@ -268,7 +295,9 @@ class FgDLP(nn.Module):
             self.proposal_module = FullImageHeatmapProposal(
                 cdim=cdim, image_size=image_size, n_kp=self.n_proposal_candidates, kp_range=kp_range,
                 pad_mode=pad_mode, temperature=self.proposal_heatmap_temperature,
-                backbone=self.proposal_backbone
+                backbone=self.proposal_backbone,
+                scale_head=self.proposal_scale_head,
+                scale_init_logit=self.proposal_scale_init_logit,
             )
         elif self.proposal_type == "mask_centroid":
             self.proposal_module = MaskCentroidProposal(
@@ -369,6 +398,8 @@ class FgDLP(nn.Module):
             elif isinstance(m, nn.Linear):
                 # use pytorch's default
                 pass
+        if self.proposal_module is not None and hasattr(self.proposal_module, "_init_scale_head_bias"):
+            self.proposal_module._init_scale_head_bias()
 
     def reset_position_logvar_outputs(self):
         self.particle_attribute_enc.reset_position_logvar_outputs()
@@ -1727,6 +1758,7 @@ class ObjectDynamicsDLP(nn.Module):
                  recenter_weight_mode="alpha", proposal_type="patch",
                  n_proposal_candidates=None,
                  proposal_heatmap_temperature=1.0, proposal_backbone="dilated_fcn",
+                 proposal_scale_head_init=None,
                  proposal_entropy_loss_weight=0.0, proposal_diversity_loss_weight=0.0,
                  proposal_mask_activation="softplus", proposal_min_mass=1e-3,
                  proposal_min_mass_loss_weight=0.0, proposal_area_loss_weight=0.0,
@@ -1842,6 +1874,23 @@ class ObjectDynamicsDLP(nn.Module):
         self.learn_fixed_background = bool(learn_fixed_background)
         self.learn_fixed_RGB_background = bool(learn_fixed_RGB_background)
         self.proposal_type = normalize_proposal_type(proposal_type)
+        self.proposal_scale_head_enabled = self.scale_mode in {
+            "proposal_global_head",
+            "proposal_local_head",
+        }
+        if self.proposal_scale_head_enabled and self.proposal_type != "full_image_heatmap":
+            raise ValueError(
+                "scale_mode='proposal_global_head'/'proposal_local_head' "
+                "currently requires proposal_type='full_image_heatmap'."
+            )
+        proposal_scale_head_init = (
+            self.anchor_s if proposal_scale_head_init is None
+            else float(proposal_scale_head_init)
+        )
+        self.proposal_scale_head_init = float(proposal_scale_head_init)
+        self.proposal_scale_init_logit = norm_scale_to_logits(
+            self.proposal_scale_head_init, self.scale_min, self.scale_max
+        )
         self.proposal_selection_method = normalize_proposal_selection_method(proposal_selection_method)
         self.n_proposal_candidates = (
             n_kp_enc if n_proposal_candidates is None else int(n_proposal_candidates)
@@ -1991,6 +2040,8 @@ class ObjectDynamicsDLP(nn.Module):
                                proposal_backbone=self.proposal_backbone,
                                proposal_mask_activation=self.proposal_mask_activation,
                                proposal_min_mass=self.proposal_min_mass,
+                               proposal_scale_head=self.proposal_scale_head_enabled,
+                               proposal_scale_init_logit=self.proposal_scale_init_logit,
                                scale_min=self.scale_min,
                                scale_max=self.scale_max,
                                posterior_logvar_parameterization=self.posterior_logvar_parameterization,
@@ -2092,6 +2143,93 @@ class ObjectDynamicsDLP(nn.Module):
                 fixed_scale_value=fixed_scale_value,
             )
         self.init_weights()
+
+    def set_proposal_freeze(self, *, freeze=True, target="full"):
+        """Freeze or unfreeze proposal-branch parameters.
+
+        ``target="heatmap"`` freezes only the keypoint/center proposal
+        branch.  For ``FullImageHeatmapProposal`` this is ``proposal_module.net``
+        and leaves ``proposal_module.scale_net`` trainable, which is useful for
+        testing whether proposal centers should be stabilized while the
+        proposal-local scale head keeps adapting.
+
+        ``target="full"`` freezes the entire proposal module, including the
+        proposal-local/global scale head when present.
+        """
+        target = str(target).strip().lower()
+        aliases = {
+            "all": "full",
+            "proposal": "full",
+            "full_proposal": "full",
+            "keypoint": "heatmap",
+            "keypoints": "heatmap",
+            "position": "heatmap",
+            "positions": "heatmap",
+            "center": "heatmap",
+            "centers": "heatmap",
+            "scale_head": "scale",
+        }
+        target = aliases.get(target, target)
+        if target not in {"full", "heatmap", "scale"}:
+            raise ValueError(
+                "proposal freeze target must be one of "
+                "{'full', 'heatmap', 'scale'}, got "
+                f"{target!r}"
+            )
+
+        proposal_module = getattr(self.fg_module, "proposal_module", None)
+        if proposal_module is None:
+            return {
+                "applied": False,
+                "reason": "no_proposal_module",
+                "target": target,
+                "frozen": bool(freeze),
+                "num_parameters": 0,
+                "num_tensors": 0,
+            }
+
+        if target == "full":
+            modules = [proposal_module]
+        elif target == "heatmap":
+            if not hasattr(proposal_module, "net"):
+                raise ValueError(
+                    "proposal_freeze_target='heatmap' requires a proposal "
+                    "module with a .net keypoint branch"
+                )
+            modules = [proposal_module.net]
+        else:
+            scale_net = getattr(proposal_module, "scale_net", None)
+            if scale_net is None:
+                return {
+                    "applied": False,
+                    "reason": "no_scale_net",
+                    "target": target,
+                    "frozen": bool(freeze),
+                    "num_parameters": 0,
+                    "num_tensors": 0,
+                }
+            modules = [scale_net]
+
+        seen = set()
+        num_parameters = 0
+        num_tensors = 0
+        for module in modules:
+            for param in module.parameters():
+                if id(param) in seen:
+                    continue
+                seen.add(id(param))
+                param.requires_grad = not bool(freeze)
+                num_parameters += int(param.numel())
+                num_tensors += 1
+
+        return {
+            "applied": True,
+            "reason": None,
+            "target": target,
+            "frozen": bool(freeze),
+            "num_parameters": num_parameters,
+            "num_tensors": num_tensors,
+        }
 
     def get_parameters(self, prior=True, encoder=True, decoder=True, dynamics=True):
         parameters = []
@@ -2295,10 +2433,10 @@ class ObjectDynamicsDLP(nn.Module):
         elif mode == "burnin_mean":
             k = max(1, min(int(num_static_frames), timestep_horizon))
             scale_static = mu_seq[:, :k].mean(dim=1, keepdim=True)
-        elif mode == "proposal_moment":
-            # The proposal-moment mode overwrites mu_scale with a static
-            # proposal-support estimate before this point. Keep the first
-            # frame copy to avoid numerical averaging drift.
+        elif _scale_mode_uses_proposal_static_scale(mode):
+            # Proposal-derived scale modes overwrite mu_scale with a static
+            # burn-in estimate before this point. Keep the first-frame copy to
+            # avoid numerical averaging drift.
             scale_static = mu_seq[:, :1]
         else:
             raise RuntimeError(f"Unhandled scale_mode: {mode}")
@@ -2372,6 +2510,91 @@ class ObjectDynamicsDLP(nn.Module):
             )
         return maps[:, :, :self.n_kp_enc]
 
+    def _reshape_proposal_scale_logits_for_scale(self, scale_logits, batch_size, timestep_horizon, num_static_frames,
+                                                 field_name):
+        if scale_logits is None:
+            return None
+        if scale_logits.ndim == 4:
+            if scale_logits.shape[0] == batch_size:
+                return scale_logits[:, :num_static_frames]
+            raise ValueError(
+                f"Expected {field_name} [B,T,N,2] with B={batch_size}, "
+                f"got {tuple(scale_logits.shape)}"
+            )
+        if scale_logits.ndim != 3:
+            raise ValueError(
+                f"Expected {field_name} with shape [B*T,N,2] or [B,T,N,2], "
+                f"got {tuple(scale_logits.shape)}"
+            )
+        total = scale_logits.shape[0]
+        if total == batch_size * timestep_horizon:
+            return scale_logits.view(batch_size, timestep_horizon, *scale_logits.shape[1:])[:, :num_static_frames]
+        if total == batch_size * num_static_frames:
+            return scale_logits.view(batch_size, num_static_frames, *scale_logits.shape[1:])
+        if total == batch_size:
+            return scale_logits.view(batch_size, 1, *scale_logits.shape[1:])
+        raise ValueError(
+            f"Could not infer proposal-scale time dimension for {field_name}: "
+            f"shape={tuple(scale_logits.shape)}, batch_size={batch_size}, "
+            f"timestep_horizon={timestep_horizon}, num_static_frames={num_static_frames}"
+        )
+
+    def _select_proposal_scale_logits_for_scale(self, scale_logits, proposal_aux, field_name):
+        batch_size, num_static, num_candidates, dims = scale_logits.shape
+        if dims != 2:
+            raise ValueError(f"Expected {field_name} last dim 2, got {dims}")
+        weights = proposal_aux.get("selection_weights", None) if proposal_aux is not None else None
+        if weights is not None:
+            if weights.ndim != 3 or weights.shape[0] != batch_size:
+                raise ValueError(
+                    f"Expected selection_weights [B,K,N], got {tuple(weights.shape)}"
+                )
+            if weights.shape[-1] != num_candidates:
+                raise ValueError(
+                    "selection_weights candidate dimension does not match "
+                    f"{field_name}: {weights.shape[-1]} vs {num_candidates}"
+                )
+            return torch.einsum("bkn,btnd->btkd", weights.to(scale_logits.dtype), scale_logits)
+
+        indices = proposal_aux.get("selected_indices", None) if proposal_aux is not None else None
+        if indices is not None:
+            if indices.ndim != 2 or indices.shape[0] != batch_size:
+                raise ValueError(f"Expected selected_indices [B,K], got {tuple(indices.shape)}")
+            gather_idx = indices.to(device=scale_logits.device, dtype=torch.long)
+            gather_idx = gather_idx.view(batch_size, 1, -1, 1).expand(
+                -1, num_static, -1, dims
+            )
+            return scale_logits.gather(dim=2, index=gather_idx)
+
+        if num_candidates < self.n_kp_enc:
+            raise ValueError(
+                f"{self.scale_mode} requires at least n_kp_enc proposal scale logits; "
+                f"got {num_candidates} candidates for n_kp_enc={self.n_kp_enc}"
+            )
+        return scale_logits[:, :, :self.n_kp_enc]
+
+    def _proposal_head_static_scale(self, proposal_aux, batch_size, timestep_horizon, num_static_frames,
+                                    field_name):
+        if proposal_aux is None or proposal_aux.get(field_name, None) is None:
+            raise ValueError(
+                f"scale_mode='{self.scale_mode}' requires proposal_aux['{field_name}']; "
+                "use proposal_type='full_image_heatmap' with the proposal scale head enabled."
+            )
+        scale_logits = self._reshape_proposal_scale_logits_for_scale(
+            proposal_aux[field_name],
+            batch_size,
+            timestep_horizon,
+            num_static_frames,
+            field_name,
+        )
+        scale_logits = self._select_proposal_scale_logits_for_scale(
+            scale_logits, proposal_aux, field_name
+        )
+        scale_logits = scale_logits.mean(dim=1)
+        scale_norm = self._scale_norm_from_logits(scale_logits)
+        scale_norm = scale_norm.clamp(self.scale_moment_eps, 1.0 - self.scale_moment_eps)
+        return norm_scale_to_logits(scale_norm, self.scale_min, self.scale_max)
+
     def _proposal_moment_static_scale(self, proposal_aux, batch_size, timestep_horizon, num_static_frames):
         if not self.use_scale or self._resolve_scale_mode() != "proposal_moment":
             return None
@@ -2421,6 +2644,26 @@ class ObjectDynamicsDLP(nn.Module):
         scale_norm = torch.where(valid, scale_norm, fixed_norm)
         scale_norm = scale_norm.unsqueeze(-1).expand(-1, -1, 2)
         return norm_scale_to_logits(scale_norm, self.scale_min, self.scale_max)
+
+    def _proposal_static_scale(self, proposal_aux, batch_size, timestep_horizon, num_static_frames):
+        if not self.use_scale:
+            return None
+        mode = self._resolve_scale_mode()
+        if mode == "proposal_moment":
+            return self._proposal_moment_static_scale(
+                proposal_aux, batch_size, timestep_horizon, num_static_frames
+            )
+        if mode == "proposal_global_head":
+            return self._proposal_head_static_scale(
+                proposal_aux, batch_size, timestep_horizon, num_static_frames,
+                "scale_logits_global",
+            )
+        if mode == "proposal_local_head":
+            return self._proposal_head_static_scale(
+                proposal_aux, batch_size, timestep_horizon, num_static_frames,
+                "scale_logits_local",
+            )
+        return None
 
     def _apply_static_scale_posterior(self, mu_scale, logvar_scale, z_scale, scale_static, batch_size, timestep_horizon,
                                       deterministic):
@@ -2553,6 +2796,12 @@ class ObjectDynamicsDLP(nn.Module):
             log_str += (
                 f'proposal moment scale: factor={self.scale_moment_factor}, '
                 f'eps={self.scale_moment_eps}, detach={self.scale_moment_detach}\n'
+            )
+        if self.scale_mode in {"proposal_global_head", "proposal_local_head"}:
+            log_str += (
+                f'proposal scale head: mode={self.scale_mode}, '
+                f'init={self.proposal_scale_head_init}, '
+                f'init_logit={self.proposal_scale_init_logit:.4f}\n'
             )
         log_str += f'proposal type: {self.proposal_type}\n'
         log_str += f'proposal selection method: {self.proposal_selection_method}\n'
@@ -2830,7 +3079,17 @@ class ObjectDynamicsDLP(nn.Module):
 
         return decoder_out
 
-    def sample(self, x, num_steps=10, deterministic=True, bg_masks_from_fg=False, cond_steps=None, return_z=False):
+    def sample(
+        self,
+        x,
+        num_steps=10,
+        deterministic=True,
+        bg_masks_from_fg=False,
+        cond_steps=None,
+        return_z=False,
+        detach_z=True,
+        decode=True,
+    ):
         """
         (Conditioanl) Sampling from DDLP: x is the conditional frames, encoded to latent particles
          which are unrolled to the future with PINT, and the predicted particles are then decoded to a sequence
@@ -2994,9 +3253,18 @@ class ObjectDynamicsDLP(nn.Module):
         if return_z:
             z_ids = 1 + torch.arange(z_dyn.shape[2], device=z_dyn.device)  # num_particles, ids start from 1
             z_ids = z_ids[None, None, :].repeat(z_dyn.shape[0], z_dyn.shape[1], 1)  # [bs, T, n_particles]
-            z_out = {'z_pos': z_dyn.detach(), 'z_scale': z_scale_dyn.detach(), 'z_obj_on': z_obj_on_dyn.detach(),
-                     'z_depth': z_depth_dyn.detach(), 'z_features': z_features_dyn.detach(),
-                     'z_bg_features': z_bg_features_dyn.detach(), 'z_ids': z_ids}
+            if detach_z:
+                z_out = {'z_pos': z_dyn.detach(), 'z_scale': z_scale_dyn.detach(), 'z_obj_on': z_obj_on_dyn.detach(),
+                         'z_depth': z_depth_dyn.detach(), 'z_features': z_features_dyn.detach(),
+                         'z_bg_features': z_bg_features_dyn.detach(), 'z_ids': z_ids}
+            else:
+                z_out = {'z_pos': z_dyn, 'z_scale': z_scale_dyn, 'z_obj_on': z_obj_on_dyn,
+                         'z_depth': z_depth_dyn, 'z_features': z_features_dyn,
+                         'z_bg_features': z_bg_features_dyn, 'z_ids': z_ids}
+        if not decode:
+            if return_z:
+                return None, z_out
+            return rec
         # decode
         z_dyn = z_dyn[:, -num_steps:].reshape(-1, *z_dyn.shape[2:])
         z_features_dyn = z_features_dyn[:, -num_steps:].reshape(-1, *z_features_dyn.shape[2:])
@@ -3227,7 +3495,7 @@ class ObjectDynamicsDLP(nn.Module):
             scale_prev = continuation_state['scale_prev']
             scale_static_override = (
                 scale_prev.detach()
-                if self.use_scale and self._resolve_scale_mode() == "proposal_moment"
+                if self.use_scale and _scale_mode_uses_proposal_static_scale(self._resolve_scale_mode())
                 else None
             )
 
@@ -3277,7 +3545,7 @@ class ObjectDynamicsDLP(nn.Module):
                 if self.filtering_heuristic == 'none':
                     # n_kp_prior -> n_kp_enc
                     kp_init = self.fg_module.particle_mixer(x[:, 0], kp_init)
-            scale_static_override = self._proposal_moment_static_scale(
+            scale_static_override = self._proposal_static_scale(
                 proposal_aux, batch_size, timestep_horizon, num_static_frames
             )
             fg_dict = self.fg_module.encode_all(x[:, 0], deterministic=deterministic, warmup=warmup, noisy=noisy,
@@ -3566,10 +3834,10 @@ class ObjectDynamicsDLP(nn.Module):
         scale_static_override = None
         if (
             self.use_scale
-            and self._resolve_scale_mode() == "proposal_moment"
+            and _scale_mode_uses_proposal_static_scale(self._resolve_scale_mode())
             and fg_dict.get('proposal_aux', None) is not None
         ):
-            scale_static_override = self._proposal_moment_static_scale(
+            scale_static_override = self._proposal_static_scale(
                 fg_dict.get('proposal_aux', None),
                 batch_size,
                 timestep_horizon,

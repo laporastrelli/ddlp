@@ -8,6 +8,7 @@ PYTHON_BIN="${PYTHON_BIN:-/vol/bitbucket/lr4617/anaconda3/envs/ddlp/bin/python}"
 DATASET="balls"
 JOBS=1
 NUM_EPOCHS=""
+DATASET_KWARGS=""
 DRY_RUN=0
 ALLOW_GPU_SHARING=0
 VARIANTS=()
@@ -23,6 +24,7 @@ Options:
   --variants NAME ...   Variants to run; defaults to all registry variants.
   --seeds 0 1 ...       Seeds to run; defaults to all registry seeds.
   --num-epochs N        Override Stage-1 num_epochs.
+  --dataset-kwargs JSON Merge JSON into each selected config's dataset_kwargs.
   --jobs N              Concurrent jobs (default: 1).
   --gpus ID ID ...      Physical GPUs assigned round-robin.
   --allow-gpu-sharing   Permit more than one concurrent job per supplied GPU.
@@ -43,6 +45,10 @@ while (($#)); do
       ;;
     --num-epochs)
       NUM_EPOCHS="$2"
+      shift 2
+      ;;
+    --dataset-kwargs)
+      DATASET_KWARGS="$2"
       shift 2
       ;;
     --variants)
@@ -96,6 +102,9 @@ COMMAND=(
 
 if [[ -n "${NUM_EPOCHS}" ]]; then
   COMMAND+=(--num-epochs "${NUM_EPOCHS}")
+fi
+if [[ -n "${DATASET_KWARGS}" ]]; then
+  COMMAND+=(--dataset-kwargs "${DATASET_KWARGS}")
 fi
 if ((${#VARIANTS[@]})); then
   COMMAND+=(--variants "${VARIANTS[@]}")

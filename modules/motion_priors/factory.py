@@ -9,6 +9,7 @@ DATASET_MOTION_PROFILES = {
     "twobody": "generic_long_range_acceleration",
     "threebody": "generic_long_range_acceleration",
     "balls": "free_collision",
+    "stage2_balls": "free_collision",
 }
 
 

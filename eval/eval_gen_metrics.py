@@ -82,7 +82,14 @@ def eval_ddlp_im_metric(model, device, config, timestep_horizon=50, val_mode='va
     ch = config['ch']  # image channels
     image_size = config['image_size']
     root = config['root']  # dataset root
-    dataset = get_video_dataset(ds, root, seq_len=timestep_horizon, mode=val_mode, image_size=image_size)
+    dataset = get_video_dataset(
+        ds,
+        root,
+        seq_len=timestep_horizon,
+        mode=val_mode,
+        image_size=image_size,
+        dataset_kwargs=config.get('dataset_kwargs'),
+    )
 
     dataloader = DataLoader(dataset, shuffle=False, batch_size=batch_size, num_workers=0, drop_last=False)
     model_timestep_horizon = model.timestep_horizon

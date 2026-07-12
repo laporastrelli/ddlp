@@ -29,7 +29,7 @@ def get_video_dataset(
         dataset = TrafficDataset(path_to_npy=root, image_size=image_size, mode=mode, sample_length=seq_len)
     elif ds == 'clevrer':
         dataset = CLEVREREpDataset(root=root, mode=mode, sample_length=seq_len)
-    elif ds == 'balls':
+    elif ds in {'balls', 'stage2_balls'}:
         dataset = Balls(
             root=root, mode=mode, sample_length=seq_len, **dataset_kwargs
         )
@@ -60,7 +60,7 @@ def get_image_dataset(ds, root, mode='train', image_size=128, seq_len=1):
         dataset = TrafficDatasetImage(path_to_npy=root, image_size=image_size, mode=mode, sample_length=seq_len)
     elif ds == 'clevrer':
         dataset = CLEVREREpDatasetImage(root=root, mode=mode, sample_length=seq_len)
-    elif ds == 'balls':
+    elif ds in {'balls', 'stage2_balls'}:
         dataset = BallsImage(root=root, mode=mode, sample_length=seq_len)
     elif ds == 'obj3d':
         dataset = Obj3DImage(root=root, mode=mode, sample_length=seq_len)

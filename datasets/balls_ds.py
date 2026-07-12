@@ -129,7 +129,7 @@ class Balls(Dataset):
 
 
 class BallsImage(Dataset):
-    def __init__(self, root, mode, ep_len=100, sample_length=20):
+    def __init__(self, root, mode, ep_len=None, sample_length=20):
         """
         Args:
             root: dataset root
@@ -148,7 +148,14 @@ class BallsImage(Dataset):
         self.mode = mode
         self.sample_length = sample_length
 
-        self.ep_len = ep_len
+        with h5py.File(self.file, "r") as f:
+            detected_ep_len = int(f["imgs"].shape[1])
+        self.ep_len = detected_ep_len if ep_len is None else int(ep_len)
+        if self.ep_len != detected_ep_len:
+            raise ValueError(
+                f"Configured ep_len={self.ep_len} does not match "
+                f"HDF5 length={detected_ep_len}"
+            )
         self.seq_per_episode = self.ep_len - self.sample_length + 1
 
     def __getitem__(self, index):

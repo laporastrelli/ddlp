@@ -11,6 +11,53 @@ import threading
 from pathlib import Path
 
 
+def _parse_json_dict(value, *, argument_name):
+    if value is None:
+        return None
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise argparse.ArgumentTypeError(
+            f"{argument_name} must be valid JSON: {exc}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise argparse.ArgumentTypeError(
+            f"{argument_name} must decode to a JSON object"
+        )
+    return parsed
+
+
+def _materialize_config(run, repository, *, dataset_kwargs=None):
+    if not dataset_kwargs:
+        return run
+    config_path = Path(run["config"])
+    config = json.loads(config_path.read_text())
+    existing_dataset_kwargs = config.get("dataset_kwargs") or {}
+    if not isinstance(existing_dataset_kwargs, dict):
+        raise ValueError(
+            f"Existing dataset_kwargs in {config_path} must be a dict or null"
+        )
+    config["dataset_kwargs"] = {
+        **existing_dataset_kwargs,
+        **dataset_kwargs,
+    }
+
+    materialized_path = (
+        repository
+        / "outputs"
+        / "deterministic_ae_runner_configs"
+        / run["dataset"]
+        / run["variant"]
+        / f"seed_{run['seed']}.json"
+    )
+    materialized_path.parent.mkdir(parents=True, exist_ok=True)
+    materialized_path.write_text(json.dumps(config, indent=2) + "\n")
+
+    materialized_run = dict(run)
+    materialized_run["config"] = str(materialized_path)
+    return materialized_run
+
+
 def _build_command(run, python, repository, *, num_epochs=None):
     command = [
         python,
@@ -72,6 +119,16 @@ def main():
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--gpus", nargs="+")
     parser.add_argument("--allow-gpu-sharing", action="store_true")
+    parser.add_argument(
+        "--dataset-kwargs",
+        type=lambda value: _parse_json_dict(
+            value, argument_name="--dataset-kwargs"
+        ),
+        help=(
+            "JSON object merged into each selected config's dataset_kwargs, "
+            "for example '{\"train_window_mode\":\"random\"}'."
+        ),
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -113,7 +170,13 @@ def main():
             continue
         if requested_seeds and run["seed"] not in requested_seeds:
             continue
-        selected.append(run)
+        selected.append(
+            _materialize_config(
+                run,
+                repository,
+                dataset_kwargs=args.dataset_kwargs,
+            )
+        )
     if not selected:
         raise SystemExit("No deterministic AE runs matched the selection")
 

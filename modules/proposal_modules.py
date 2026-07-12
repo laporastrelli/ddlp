@@ -80,6 +80,14 @@ class _DilatedProposalNet(nn.Module):
         return self.net(x)
 
 
+def _set_final_conv_bias(module, value):
+    for submodule in reversed(list(module.modules())):
+        if isinstance(submodule, nn.Conv2d):
+            if submodule.bias is not None:
+                nn.init.constant_(submodule.bias, float(value))
+            return
+
+
 def _coordinate_grid(height, width, device, dtype, kp_range=(-1, 1)):
     y_axis = torch.linspace(kp_range[0], kp_range[1], height, device=device, dtype=dtype)
     x_axis = torch.linspace(kp_range[0], kp_range[1], width, device=device, dtype=dtype)
@@ -114,17 +122,32 @@ def _moments_from_nonnegative_maps(weights, kp_range=(-1, 1), eps=1e-8):
 
 class FullImageHeatmapProposal(nn.Module):
     def __init__(self, cdim=3, image_size=64, n_kp=2, kp_range=(-1, 1),
-                 pad_mode="replicate", temperature=1.0, backbone="dilated_fcn"):
+                 pad_mode="replicate", temperature=1.0, backbone="dilated_fcn",
+                 scale_head=False, scale_init_logit=0.0):
         super().__init__()
         self.image_size = image_size
         self.n_kp = n_kp
         self.kp_range = kp_range
         self.temperature = float(temperature)
         self.backbone = backbone
+        self.scale_head = bool(scale_head)
+        self.scale_init_logit = float(scale_init_logit)
         self.net = _DilatedProposalNet(cdim, n_kp, pad_mode=pad_mode, backbone=backbone)
+        self.scale_net = (
+            _DilatedProposalNet(cdim, 2 * n_kp, pad_mode=pad_mode, backbone=backbone)
+            if self.scale_head else None
+        )
+        self._init_scale_head_bias()
 
     def reset_parameters(self):
         self.net.reset_parameters()
+        if self.scale_net is not None:
+            self.scale_net.reset_parameters()
+            self._init_scale_head_bias()
+
+    def _init_scale_head_bias(self):
+        if self.scale_net is not None:
+            _set_final_conv_bias(self.scale_net, self.scale_init_logit)
 
     def forward(self, x):
         logits = self.net(x)
@@ -136,7 +159,7 @@ class FullImageHeatmapProposal(nn.Module):
             probs, kp_range=self.kp_range
         )
         score = 1.0 - entropy
-        return {
+        out = {
             "kp": kp,
             "var": var,
             "score": score,
@@ -147,6 +170,17 @@ class FullImageHeatmapProposal(nn.Module):
             "entropy": entropy,
             "proposal_type": "full_image_heatmap",
         }
+        if self.scale_net is not None:
+            scale_logits_map = self.scale_net(x)
+            scale_logits_map = scale_logits_map.view(
+                batch_size, n_kp, 2, height, width
+            )
+            out["scale_logits_map"] = scale_logits_map
+            out["scale_logits_global"] = scale_logits_map.mean(dim=(-2, -1))
+            out["scale_logits_local"] = (
+                probs[:, :, None] * scale_logits_map
+            ).sum(dim=(-2, -1))
+        return out
 
 
 class MaskCentroidProposal(nn.Module):
