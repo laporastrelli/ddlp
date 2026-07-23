@@ -38,12 +38,19 @@ def generate(
     config_root: Path,
     output_root: Path,
     source_run: Path,
+    checkpoint_path: Path | None,
     checkpoint_alias: str,
+    allow_missing_checkpoint: bool,
+    dataset_root: Path | None,
     seed: int,
 ) -> Path:
     base = _load_json(base_config)
-    source_checkpoint = _checkpoint_path(source_run, checkpoint_alias)
-    if not source_checkpoint.is_file():
+    source_checkpoint = (
+        checkpoint_path
+        if checkpoint_path is not None
+        else _checkpoint_path(source_run, checkpoint_alias)
+    )
+    if not source_checkpoint.is_file() and not allow_missing_checkpoint:
         raise FileNotFoundError(source_checkpoint)
 
     stage1_dir = output_root / "balls" / "G_v4_warmstart" / f"seed_{seed}" / "stage1"
@@ -129,6 +136,8 @@ def generate(
             "warmstart_checkpoint": str(source_checkpoint),
         }
     )
+    if dataset_root is not None:
+        config["root"] = str(dataset_root)
 
     config_path = (
         config_root / "balls" / "G_v4_warmstart" / f"seed_{seed}.json"
@@ -187,9 +196,32 @@ def main() -> None:
     )
     parser.add_argument("--source-run", type=Path, default=DEFAULT_SOURCE_RUN)
     parser.add_argument(
+        "--checkpoint-path",
+        type=Path,
+        default=None,
+        help=(
+            "Explicit v4 warm-start checkpoint path. This can be a "
+            "placeholder when --allow-missing-checkpoint is set."
+        ),
+    )
+    parser.add_argument(
         "--checkpoint-alias",
         choices=["best", "best_lpips", "last"],
         default="best",
+    )
+    parser.add_argument(
+        "--allow-missing-checkpoint",
+        action="store_true",
+        help=(
+            "Generate the config even when the selected warm-start "
+            "checkpoint is not present locally."
+        ),
+    )
+    parser.add_argument(
+        "--dataset-root",
+        type=Path,
+        default=None,
+        help="Optional BALLS_INTERACTION root written into the generated config.",
     )
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
@@ -198,7 +230,18 @@ def main() -> None:
         config_root=args.config_root.expanduser().resolve(),
         output_root=args.output_root.expanduser().resolve(),
         source_run=args.source_run.expanduser().resolve(),
+        checkpoint_path=(
+            args.checkpoint_path.expanduser().resolve()
+            if args.checkpoint_path is not None
+            else None
+        ),
         checkpoint_alias=args.checkpoint_alias,
+        allow_missing_checkpoint=args.allow_missing_checkpoint,
+        dataset_root=(
+            args.dataset_root.expanduser().resolve()
+            if args.dataset_root is not None
+            else None
+        ),
         seed=args.seed,
     )
 
