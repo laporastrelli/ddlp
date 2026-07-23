@@ -1,7 +1,10 @@
 from modules.position_dynamics import V2ModeBPositionPrior
 
 from .collision import FreeCollisionPositionPrior
-from .absolute import AbsolutePositionTransformerPrior
+from .absolute import (
+    AbsolutePositionTransformerPrior,
+    PositionOnlyNativeDeltaPrior,
+)
 from .long_range import GenericLongRangeAccelerationTransformerPrior
 
 
@@ -32,6 +35,10 @@ def resolve_position_prior_type(prior_type, dataset_name=None):
         "collision": "free_collision",
         "absolute_position": "absolute_position",
         "legacy_position_only": "absolute_position",
+        "position_only_native_delta": "position_only_native_delta",
+        "native_delta_position": "position_only_native_delta",
+        "absolute_delta_position": "position_only_native_delta",
+        "q_only_delta": "position_only_native_delta",
         "dataset_default": "dataset_default",
         "auto": "dataset_default",
     }
@@ -92,6 +99,14 @@ def build_position_prior(prior_type, *, dataset_name=None, **kwargs):
             "std_min_px",
             "std_init_px",
             "std_max_px",
+            "velocity_smoother_type",
+            "velocity_smoother_mode",
+            "velocity_smoother_d_model",
+            "velocity_smoother_d_state",
+            "velocity_smoother_n_layers",
+            "velocity_smoother_dropout",
+            "velocity_smoother_residual_init",
+            "velocity_smoother_fir_window",
         }
         return (
             GenericLongRangeAccelerationTransformerPrior(
@@ -126,6 +141,29 @@ def build_position_prior(prior_type, *, dataset_name=None, **kwargs):
             ),
             resolved,
         )
+    if resolved == "position_only_native_delta":
+        native_delta_keys = {
+            "block_size",
+            "image_size",
+            "hidden_dim",
+            "n_head",
+            "n_layer",
+            "dropout",
+            "max_delta",
+            "std_min_px",
+            "std_init_px",
+            "std_max_px",
+        }
+        return (
+            PositionOnlyNativeDeltaPrior(
+                **{
+                    key: value
+                    for key, value in kwargs.items()
+                    if key in native_delta_keys
+                }
+            ),
+            resolved,
+        )
     if resolved == "free_collision":
         collision_keys = {
             "block_size",
@@ -145,6 +183,20 @@ def build_position_prior(prior_type, *, dataset_name=None, **kwargs):
             "std_min_px",
             "std_init_px",
             "std_max_px",
+            "velocity_smoother_type",
+            "velocity_smoother_mode",
+            "velocity_smoother_d_model",
+            "velocity_smoother_d_state",
+            "velocity_smoother_n_layers",
+            "velocity_smoother_dropout",
+            "velocity_smoother_residual_init",
+            "velocity_smoother_fir_window",
+            "collision_transition_mode",
+            "collision_bounded_residual_use_eta",
+            "collision_bounded_residual_eta_mode",
+            "collision_bounded_residual_eta_min_px",
+            "collision_bounded_residual_eta_max_px",
+            "collision_bounded_residual_eta_init_px",
         }
         return (
             FreeCollisionPositionPrior(

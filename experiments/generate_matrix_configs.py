@@ -92,7 +92,17 @@ def generate(manifest_path):
 
     for dataset_name, dataset_spec in manifest["datasets"].items():
         base = _load(dataset_spec["base_config"])
+        loader_ds = dataset_spec.get("loader_ds", dataset_name)
+        config_overrides = dataset_spec.get("config_overrides", {})
+        if config_overrides is None:
+            config_overrides = {}
+        cell_overrides = dataset_spec.get("cell_overrides", {})
+        if cell_overrides is None:
+            cell_overrides = {}
+        environment_enabled = dataset_spec.get("environment_enabled")
         for cell in manifest["cells"]:
+            if cell not in CELL_PROFILES:
+                raise ValueError(f"Unknown matrix cell: {cell}")
             profile = CELL_PROFILES[cell]
             for seed in manifest["seeds"]:
                 config = deepcopy(base)
@@ -111,7 +121,8 @@ def generate(manifest_path):
                 config.update(defaults)
                 config.update(
                     {
-                        "ds": dataset_name,
+                        "ds": loader_ds,
+                        "matrix_dataset": dataset_name,
                         "seed": int(seed),
                         "experiment_cell": cell,
                         "training_stage": "native_ddlp",
@@ -140,10 +151,18 @@ def generate(manifest_path):
                         "run_prefix": f"_matrix_{cell}_seed{seed}",
                     }
                 )
+                if "root" in dataset_spec:
+                    config["root"] = str(dataset_spec["root"])
                 config.update(
                     _representation_overrides(profile["representation"])
                 )
-                if dataset_name != "balls":
+                config.update(config_overrides)
+                config.update(cell_overrides.get(cell, {}))
+                if environment_enabled is not None:
+                    config["dynamics_environment_enabled"] = bool(
+                        environment_enabled
+                    )
+                elif loader_ds != "balls":
                     config["dynamics_environment_enabled"] = False
                 config_path = (
                     config_root
@@ -157,8 +176,19 @@ def generate(manifest_path):
                 registry["runs"].append(
                     {
                         "dataset": dataset_name,
+                        "loader_ds": loader_ds,
                         "cell": cell,
                         "seed": int(seed),
+                        "slots": int(slots),
+                        "position_prior_type": prior,
+                        "environment_enabled": config.get(
+                            "dynamics_environment_enabled"
+                        ),
+                        "train_cond_steps": config.get("cond_steps"),
+                        "validation_cond_steps": config.get(
+                            "validation_cond_steps",
+                            config.get("cond_steps"),
+                        ),
                         "config": str(config_path),
                         "stage1_dir": str(stage1_dir),
                         "stage1_checkpoint": str(

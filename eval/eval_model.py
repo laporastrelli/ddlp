@@ -15,6 +15,7 @@ from datasets.get_dataset import get_video_dataset, get_image_dataset
 # util functions
 from utils.util_func import plot_keypoints_on_image_batch, animate_trajectories, \
     plot_bb_on_image_batch_from_z_scale_nms, plot_bb_on_image_batch_from_masks_nms
+from utils.model_config import proposal_context_indices_for_epoch
 
 
 def _object_debug_rows(cropped_objects_original, dec_objects_original, bg, max_imgs):
@@ -213,6 +214,13 @@ def evaluate_validation_elbo_dyn(model, config, epoch, batch_size=100, recon_los
         deterministic_model = epoch < int(posterior_stochastic_start_epoch)
 
     elbos = []
+    proposal_context_indices = proposal_context_indices_for_epoch(
+        config, epoch, sequence_length=timestep_horizon + 1
+    )
+    proposal_context_aggregate = config.get('proposal_context_aggregate', 'pool_nms')
+    proposal_context_scale_source = config.get(
+        'proposal_context_scale_source', 'selected_context'
+    )
     for batch in dataloader:
         x = batch[0][:, :timestep_horizon + 1].to(device)
         x_prior = x
@@ -237,6 +245,9 @@ def evaluate_validation_elbo_dyn(model, config, epoch, batch_size=100, recon_los
                 num_static_frames=num_static_frames,
                 use_tracking_encoder=use_tracking_encoder,
                 run_dynamics=run_dynamics,
+                proposal_context_indices=proposal_context_indices,
+                proposal_context_aggregate=proposal_context_aggregate,
+                proposal_context_scale_source=proposal_context_scale_source,
             )
             # calc elbo
             if run_dynamics:
@@ -387,11 +398,21 @@ def animate_trajectory_ddlp(model, config, epoch, device=torch.device('cpu'), fi
               f"Clamping animation horizon to {effective_horizon}.")
     model.eval()
     x_horizon = batch[0][:, :effective_horizon].to(device)
+    proposal_context_indices = proposal_context_indices_for_epoch(
+        config, epoch, sequence_length=effective_cond_steps
+    )
+    proposal_context_aggregate = config.get('proposal_context_aggregate', 'pool_nms')
+    proposal_context_scale_source = config.get(
+        'proposal_context_scale_source', 'selected_context'
+    )
     # forward pass
     with torch.no_grad():
         preds = model.sample(x_horizon, num_steps=effective_horizon - effective_cond_steps,
                              deterministic=deterministic, bg_masks_from_fg=False,
-                             cond_steps=effective_cond_steps)
+                             cond_steps=effective_cond_steps,
+                             proposal_context_indices=proposal_context_indices,
+                             proposal_context_aggregate=proposal_context_aggregate,
+                             proposal_context_scale_source=proposal_context_scale_source)
         # preds: [bs, timestep_horizon, 3, im_size, im_size]
     for i in range(num_trajetories):
         gt_traj = x_horizon[i].permute(0, 2, 3, 1).data.cpu().numpy()

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPOSITORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-REGISTRY="${REPOSITORY}/configs/experiments/matrix_a_g/run_registry.json"
+REGISTRY="${REGISTRY:-${REPOSITORY}/configs/experiments/matrix_a_g/run_registry.json}"
 PYTHON_BIN="${PYTHON_BIN:-/vol/bitbucket/lr4617/anaconda3/envs/ddlp/bin/python}"
 
 DATASET=""
@@ -18,9 +18,10 @@ GPUS=()
 usage() {
   cat <<'EOF'
 Usage:
-  experiments/run_dataset_matrix.sh --dataset twobody|balls [options]
+  experiments/run_dataset_matrix.sh --dataset DATASET_LABEL [options]
 
 Options:
+  --registry PATH       Matrix run registry; defaults to matrix_a_g.
   --cells A B ...       Cells to run; defaults to all A-G.
   --seeds 0 1 ...       Seeds to run; defaults to all registry seeds.
   --stage NAME          stage1, stage2, evaluation, or all (default: all).
@@ -37,6 +38,9 @@ Examples:
     --seeds 0 1 2 --jobs 2 --gpus 0 1
   experiments/run_dataset_matrix.sh --dataset balls --cells A B \
     --seeds 0 --jobs 2 --gpus 0 --allow-gpu-sharing
+  experiments/run_dataset_matrix.sh \
+    --registry configs/experiments/my_matrix/run_registry.json \
+    --dataset my_dataset --cells A B --seeds 0
 EOF
 }
 
@@ -44,6 +48,10 @@ while (($#)); do
   case "$1" in
     --dataset)
       DATASET="$2"
+      shift 2
+      ;;
+    --registry)
+      REGISTRY="$2"
       shift 2
       ;;
     --stage)
@@ -99,8 +107,8 @@ while (($#)); do
   esac
 done
 
-if [[ "${DATASET}" != "twobody" && "${DATASET}" != "balls" ]]; then
-  echo "--dataset must be twobody or balls" >&2
+if [[ -z "${DATASET}" ]]; then
+  echo "--dataset is required" >&2
   exit 2
 fi
 

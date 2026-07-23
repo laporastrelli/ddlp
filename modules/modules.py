@@ -788,6 +788,12 @@ class ParticleAttributeEncoder(nn.Module):
                 head.weight[1].zero_()
                 head.bias[1].zero_()
 
+    def reset_scale_mean_outputs(self, value=0.0):
+        """Initialize the existing scale-mean rows as residual outputs."""
+        with torch.no_grad():
+            self.scale_xy_head.weight[:2].zero_()
+            self.scale_xy_head.bias[:2].fill_(float(value))
+
     def forward(self, x, kp, z_scale=None, previous_objects=None):
         # x: [bs, ch, image_size, image_size]
         # kp: [bs, n_kp, 2] in [-1, 1]

@@ -17,6 +17,7 @@ class Balls(Dataset):
         ep_len=None,
         sample_length=20,
         train_window_mode="sliding",
+        train_window_stride=1,
         train_max_frames=None,
     ):
         """
@@ -40,10 +41,17 @@ class Balls(Dataset):
         if self.train_window_mode not in {
             "sliding",
             "random",
+            "strided",
             "non_overlapping",
         }:
             raise ValueError(
                 f"Unknown train_window_mode: {train_window_mode}"
+            )
+        self.train_window_stride = int(train_window_stride)
+        if self.train_window_stride <= 0:
+            raise ValueError(
+                "train_window_stride must be a positive integer, "
+                f"got {train_window_stride}"
             )
         with h5py.File(self.file, "r") as f:
             detected_ep_len = int(f["imgs"].shape[1])
@@ -66,6 +74,11 @@ class Balls(Dataset):
         if self.train_window_mode == "non_overlapping":
             self.seq_per_episode = max(
                 1, self.train_frames // self.sample_length
+            )
+        elif self.train_window_mode == "strided":
+            max_start = self.train_frames - self.sample_length
+            self.seq_per_episode = max(
+                1, (max_start // self.train_window_stride) + 1
             )
         else:
             self.seq_per_episode = (
@@ -94,6 +107,8 @@ class Balls(Dataset):
                     )
                 elif self.train_window_mode == "non_overlapping":
                     offset = window_index * self.sample_length
+                elif self.train_window_mode == "strided":
+                    offset = window_index * self.train_window_stride
                 else:
                     offset = window_index
                 end = offset + self.sample_length

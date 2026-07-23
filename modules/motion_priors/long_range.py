@@ -14,6 +14,7 @@ from .relational_blocks import (
     PairFeatureEncoder,
     SpatialTemporalInteractionLayer,
 )
+from .velocity_smoothing import build_velocity_smoother
 
 
 class GenericLongRangeAccelerationTransformerPrior(PositionMotionPrior):
@@ -42,9 +43,27 @@ class GenericLongRangeAccelerationTransformerPrior(PositionMotionPrior):
         std_min_px=0.1,
         std_init_px=0.5,
         std_max_px=4.0,
+        velocity_smoother_type="none",
+        velocity_smoother_mode="residual",
+        velocity_smoother_d_model=64,
+        velocity_smoother_d_state=64,
+        velocity_smoother_n_layers=1,
+        velocity_smoother_dropout=0.0,
+        velocity_smoother_residual_init=0.0,
+        velocity_smoother_fir_window=3,
     ):
         super().__init__(
             block_size=block_size, image_size=image_size, dt=dt
+        )
+        self.velocity_smoother = build_velocity_smoother(
+            velocity_smoother_type,
+            mode=velocity_smoother_mode,
+            d_model=velocity_smoother_d_model,
+            d_state=velocity_smoother_d_state,
+            n_layers=velocity_smoother_n_layers,
+            dropout=velocity_smoother_dropout,
+            residual_init=velocity_smoother_residual_init,
+            fir_window=velocity_smoother_fir_window,
         )
         self.acceleration_bound_enabled = bool(
             acceleration_bound_enabled
@@ -182,7 +201,11 @@ class GenericLongRangeAccelerationTransformerPrior(PositionMotionPrior):
         pixel_position = normalized_to_pixel_coordinates(
             q_history, self.image_size
         )
-        velocity = finite_difference_velocity(pixel_position, self.dt)
+        raw_velocity = finite_difference_velocity(pixel_position, self.dt)
+        velocity, smoother_diagnostics = self.velocity_smoother(
+            pixel_position,
+            raw_velocity_px=raw_velocity,
+        )
         content_sequence = self._content_sequence(content, q_history)
         pair_features = self._pair_features(
             pixel_position, velocity, content_sequence
@@ -237,6 +260,7 @@ class GenericLongRangeAccelerationTransformerPrior(PositionMotionPrior):
             logvar_q=logvar_q,
             velocity=velocity_next,
             diagnostics={
+                **smoother_diagnostics,
                 "acceleration_px": acceleration,
                 "pair_acceleration_px": pair_acceleration,
                 "interaction_gate": interaction_gate,
