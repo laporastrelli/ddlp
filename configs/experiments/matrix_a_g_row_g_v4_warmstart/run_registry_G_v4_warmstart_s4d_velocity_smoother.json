@@ -1,0 +1,18 @@
+{
+  "description": "Row-G full VAE warm-started from deterministic v4 AE (G_v4_warmstart_s4d_velocity_smoother).",
+  "base_config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/G/seed_0.json",
+  "source_run": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20/seed_0",
+  "checkpoint_alias": "best",
+  "runs": [
+    {
+      "dataset": "balls",
+      "cell": "G_v4_warmstart_s4d_velocity_smoother",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g_row_g_v4_warmstart/balls/G_v4_warmstart_s4d_velocity_smoother/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G_v4_warmstart_s4d_velocity_smoother/seed_0/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G_v4_warmstart_s4d_velocity_smoother/seed_0/stage1/saves/stage1_native_best_lpips.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G_v4_warmstart_s4d_velocity_smoother/seed_0/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G_v4_warmstart_s4d_velocity_smoother/seed_0/stage2/saves/stage2_rollout_best.pth"
+    }
+  ]
+}

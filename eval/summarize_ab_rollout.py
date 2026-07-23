@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize A/B prior-rollout evaluation outputs."""
+"""Summarize prior-rollout evaluation outputs."""
 
 from __future__ import annotations
 
@@ -15,6 +15,13 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 
+def _safe_name(value):
+    out = []
+    for char in str(value):
+        out.append(char if char.isalnum() or char in "._-" else "_")
+    return "".join(out).strip("_") or "rollout_eval"
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -25,6 +32,24 @@ def parse_args():
         ),
     )
     parser.add_argument("--cells", nargs="+", default=["A", "B"])
+    parser.add_argument(
+        "--comparison-name",
+        default=None,
+        help=(
+            "Filename prefix for summary outputs. Defaults to A_vs_B for the "
+            "default A/B comparison, otherwise a sanitized join of --cells."
+        ),
+    )
+    parser.add_argument(
+        "--cell-dir",
+        action="append",
+        default=[],
+        metavar="CELL=DIR",
+        help=(
+            "Read one cell's metric files from DIR instead of <eval-dir>/<CELL>. "
+            "DIR must contain rollout_eval_summary.json and the per-timestep CSVs."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -36,6 +61,21 @@ def _read_json(path):
 def _read_csv(path):
     with Path(path).open() as handle:
         return list(csv.DictReader(handle))
+
+
+def _parse_cell_dirs(entries, cells, eval_dir):
+    cell_dirs = {cell: eval_dir / cell for cell in cells}
+    for entry in entries:
+        if "=" not in entry:
+            raise ValueError(f"--cell-dir must have form CELL=DIR, got {entry!r}")
+        cell, directory = entry.split("=", 1)
+        cell = cell.strip()
+        if cell not in cell_dirs:
+            raise ValueError(
+                f"--cell-dir specified {cell!r}, but --cells are {cells}"
+            )
+        cell_dirs[cell] = Path(directory).expanduser().resolve()
+    return cell_dirs
 
 
 def _to_float(values, key):
@@ -53,21 +93,29 @@ def _timesteps(rows):
     return [int(float(row["timestep"])) for row in rows]
 
 
-def _plot_curves(eval_dir, cells, filename, csv_name, metrics, ylabel, title):
+DISPLAY_LABELS = {
+    "free_flight_acceleration_norm": "Free flight acceleration",
+    "free_flight_momentum_step_drift": "Free flight momentum drift",
+    "free_flight_kinetic_step_drift": "Free flight kinetic drift",
+}
+
+
+def _plot_curves(output_dir, cells, cell_dirs, filename, csv_name, metrics, ylabel, title):
     fig, axes = plt.subplots(len(metrics), 1, figsize=(8, 3.0 * len(metrics)), sharex=True)
     if len(metrics) == 1:
         axes = [axes]
     for axis, metric in zip(axes, metrics):
         for cell in cells:
-            rows = _read_csv(eval_dir / cell / csv_name)
+            rows = _read_csv(cell_dirs[cell] / csv_name)
             axis.plot(_timesteps(rows), _to_float(rows, metric), label=cell)
-        axis.set_ylabel(metric)
+        axis.set_ylabel(DISPLAY_LABELS.get(metric, metric.replace("_", " ")), fontsize=12)
+        axis.tick_params(axis="both", labelsize=11)
         axis.grid(True, alpha=0.3)
-        axis.legend()
-    axes[-1].set_xlabel("timestep")
-    fig.suptitle(title)
+        axis.legend(fontsize=11)
+    axes[-1].set_xlabel("timestep", fontsize=12)
+    fig.suptitle(title, fontsize=15)
     fig.tight_layout()
-    out = eval_dir / filename
+    out = output_dir / filename
     fig.savefig(out, dpi=160)
     plt.close(fig)
     return out
@@ -97,8 +145,29 @@ def _markdown_table(headers, rows):
 def main():
     args = parse_args()
     eval_dir = args.eval_dir.resolve()
+    if args.comparison_name:
+        comparison_name = _safe_name(args.comparison_name)
+    elif args.cells == ["A", "B"]:
+        comparison_name = "A_vs_B"
+    else:
+        comparison_name = _safe_name("_vs_".join(args.cells))
+    comparison_title = " vs ".join(args.cells)
+    cell_dirs = _parse_cell_dirs(args.cell_dir, args.cells, eval_dir)
+    missing_summaries = [
+        (cell, cell_dirs[cell] / "rollout_eval_summary.json")
+        for cell in args.cells
+        if not (cell_dirs[cell] / "rollout_eval_summary.json").is_file()
+    ]
+    if missing_summaries:
+        details = "\n".join(f"  {cell}: {path}" for cell, path in missing_summaries)
+        raise FileNotFoundError(
+            "Missing rollout evaluation summaries required for plotting:\n"
+            f"{details}\n"
+            "Run the corresponding rollout evaluation or finetuned checkpoint "
+            "summarizer/augmentation step before plotting."
+        )
     summaries = {
-        cell: _read_json(eval_dir / cell / "rollout_eval_summary.json")
+        cell: _read_json(cell_dirs[cell] / "rollout_eval_summary.json")
         for cell in args.cells
     }
     with (eval_dir / "all_rollout_eval_summaries.json").open("w") as handle:
@@ -108,34 +177,36 @@ def main():
         _plot_curves(
             eval_dir,
             args.cells,
-            "A_vs_B_frame_metrics.png",
+            cell_dirs,
+            f"{comparison_name}_frame_metrics.png",
             "frame_metrics_per_timestep.csv",
             ["mse", "psnr", "ssim", "lpips"],
             "frame metric",
-            "A vs B supervised frame-space rollout metrics",
+            f"{comparison_title} supervised frame-space rollout metrics",
         ),
         _plot_curves(
             eval_dir,
             args.cells,
-            "A_vs_B_position_metrics.png",
+            cell_dirs,
+            f"{comparison_name}_position_metrics.png",
             "supervised_state_metrics_per_timestep.csv",
             ["position_de", "position_mse", "running_ade", "velocity_mse"],
             "state metric",
-            "A vs B supervised object-state rollout metrics",
+            f"{comparison_title} supervised object-state rollout metrics",
         ),
         _plot_curves(
             eval_dir,
             args.cells,
-            "A_vs_B_physics_metrics.png",
+            cell_dirs,
+            f"{comparison_name}_physics_metrics.png",
             "physics_unsupervised_metrics_per_timestep.csv",
             [
                 "free_flight_acceleration_norm",
                 "free_flight_momentum_step_drift",
                 "free_flight_kinetic_step_drift",
-                "overlap_rate",
             ],
             "physics metric",
-            "A vs B unsupervised physics-plausibility metrics",
+            f"{comparison_title} unsupervised physics-plausibility metrics",
         ),
     ]
 
@@ -156,7 +227,7 @@ def main():
         )
 
     md = []
-    md.append("# A vs B prior-rollout evaluation\n")
+    md.append(f"# {comparison_title} prior-rollout evaluation\n")
     md.append("This report separates exact supervised validation prediction from unsupervised physical plausibility of the generated latent trajectory.\n")
     md.append("## Headline metrics\n")
     md.append(
@@ -204,14 +275,22 @@ def main():
     for plot in plots:
         md.append(f"- [{plot.name}]({plot.name})")
     md.append("\n## Interpretation guide\n")
-    md.append(
-        "- If B improves supervised frame/state metrics and unsupervised physics metrics, the free-collision prior is strongly favoured.\n"
-        "- If B has worse supervised metrics but better physics metrics, it may be physically plausible but phase/timing-shifted.\n"
-        "- If A has better supervised metrics but worse physics metrics, the legacy prior may fit validation videos without learning cleaner physical structure.\n"
-        "- If both models have poor slot-health or high duplicate rates, rollout metrics should be interpreted through that failure mode first.\n"
-    )
+    if args.cells == ["A", "B"]:
+        md.append(
+            "- If B improves supervised frame/state metrics and unsupervised physics metrics, the free-collision prior is strongly favoured.\n"
+            "- If B has worse supervised metrics but better physics metrics, it may be physically plausible but phase/timing-shifted.\n"
+            "- If A has better supervised metrics but worse physics metrics, the legacy prior may fit validation videos without learning cleaner physical structure.\n"
+            "- If both models have poor slot-health or high duplicate rates, rollout metrics should be interpreted through that failure mode first.\n"
+        )
+    else:
+        md.append(
+            "- Compare frame metrics for image-space rollout fidelity.\n"
+            "- Compare position/velocity metrics for object-state rollout quality and identity stability.\n"
+            "- Compare physics metrics for unsupervised plausibility of the generated latent trajectory.\n"
+            "- For one-to-one formulations, prefer direct all-slot evaluation and inspect identity-position error together with duplicate rates.\n"
+        )
 
-    out = eval_dir / "A_vs_B_summary.md"
+    out = eval_dir / f"{comparison_name}_summary.md"
     out.write_text("\n".join(md) + "\n")
     print(f"Wrote {out}")
     for plot in plots:

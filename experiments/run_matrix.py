@@ -47,37 +47,39 @@ def _build_commands(
         for stage_name in ("stage1", "stage2"):
             checkpoint_key = f"{stage_name}_checkpoint"
             run_dir_key = f"{stage_name}_dir"
-            commands.append(
-                [
-                    python,
-                    str(repository / "eval" / "eval_full_rollout_mse.py"),
-                    "--repo-dir",
-                    str(repository),
-                    "--run-dir",
-                    run[run_dir_key],
-                    "--checkpoint",
-                    run[checkpoint_key],
-                    "--output",
-                    str(
-                        Path(run[run_dir_key])
-                        / "evaluation"
-                        / "full_rollout_mse.json"
-                    ),
-                    "--label",
-                    (
-                        f"{run['dataset']}-{run['cell']}-"
-                        f"seed{run['seed']}-{stage_name}"
-                    ),
-                    "--matrix-dataset",
-                    run["dataset"],
-                    "--matrix-cell",
-                    run["cell"],
-                    "--matrix-stage",
-                    stage_name,
-                    "--matrix-seed",
-                    str(run["seed"]),
-                ]
-            )
+            command = [
+                python,
+                str(repository / "eval" / "eval_full_rollout_mse.py"),
+                "--repo-dir",
+                str(repository),
+                "--run-dir",
+                run[run_dir_key],
+                "--checkpoint",
+                run[checkpoint_key],
+                "--output",
+                str(
+                    Path(run[run_dir_key])
+                    / "evaluation"
+                    / "full_rollout_mse.json"
+                ),
+                "--label",
+                (
+                    f"{run['dataset']}-{run['cell']}-"
+                    f"seed{run['seed']}-{stage_name}"
+                ),
+                "--matrix-dataset",
+                run["dataset"],
+                "--matrix-cell",
+                run["cell"],
+                "--matrix-stage",
+                stage_name,
+                "--matrix-seed",
+                str(run["seed"]),
+            ]
+            validation_cond_steps = run.get("validation_cond_steps")
+            if validation_cond_steps is not None:
+                command.extend(["--cond-steps", str(validation_cond_steps)])
+            commands.append(command)
     return commands
 
 
@@ -142,7 +144,13 @@ def _run_pipeline(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--registry", type=Path, required=True)
-    parser.add_argument("--dataset", choices=["twobody", "balls"])
+    parser.add_argument(
+        "--dataset",
+        help=(
+            "Matrix dataset label from the registry. Omit to select all "
+            "registry datasets."
+        ),
+    )
     cell_group = parser.add_mutually_exclusive_group()
     cell_group.add_argument("--cell", choices=list("ABCDEFG"))
     cell_group.add_argument(

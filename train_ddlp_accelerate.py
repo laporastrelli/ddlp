@@ -1,23 +1,26 @@
 """
 Main DDLP training function for multi-GPU machines.
 We use HuggingFace Accelerate: https://huggingface.co/docs/accelerate/index
-1. Set visible GPUs under: `os.environ["CUDA_VISIBLE_DEVICES"] = "0, 1, 2, 3"`
-2. Set "num_processes": NUM_GPUS in `accel_conf.json/yaml`
+Set visible GPUs through `accelerate launch --gpu_ids` or CUDA_VISIBLE_DEVICES.
 """
 # imports
 import os
-
-os.environ["CUDA_VISIBLE_DEVICES"] = "0, 1, 2, 3"  # "0, 1, 2, 3"
 import numpy as np
-import os
 import matplotlib.pyplot as plt
 from tqdm import tqdm
 import matplotlib
 import argparse
+from pathlib import Path
+import random
 # torch
 import torch
 import torch.nn.functional as F
 from utils.loss_functions import calc_reconstruction_loss, VGGDistance
+from utils.latent_overshooting import (
+    calc_position_latent_overshooting_kl,
+    latent_overshooting_weight_for_epoch,
+    parse_latent_overshooting_horizons,
+)
 from torch.utils.data import DataLoader
 import torchvision.utils as vutils
 import torch.optim as optim
@@ -28,7 +31,11 @@ from datasets.get_dataset import get_video_dataset
 # util functions
 from utils.util_func import plot_keypoints_on_image_batch, prepare_logdir, get_config, \
     save_config, log_line, plot_bb_on_image_batch_from_z_scale_nms, plot_bb_on_image_batch_from_masks_nms
-from utils.model_config import stage6_position_model_kwargs
+from utils.model_config import (
+    proposal_context_indices_for_epoch,
+    proposal_context_log_message,
+    stage6_position_model_kwargs,
+)
 from eval.eval_model import evaluate_validation_elbo_dyn, animate_trajectory_ddlp
 from eval.eval_gen_metrics import eval_ddlp_im_metric
 from accelerate import Accelerator, DistributedDataParallelKwargs
@@ -72,6 +79,7 @@ def _filter_checkpoint_state_dict_for_weights_only(
     model,
     *,
     ignore_shape_mismatch=False,
+    exclude_prefixes=(),
 ):
     skipped_shape_mismatch = []
     skipped_missing_target = []
@@ -79,6 +87,11 @@ def _filter_checkpoint_state_dict_for_weights_only(
         state_dict = {
             key: value for key, value in state_dict.items()
             if not key.startswith('dyn_module.')
+        }
+    if exclude_prefixes:
+        state_dict = {
+            key: value for key, value in state_dict.items()
+            if not key.startswith(tuple(exclude_prefixes))
         }
     if ignore_shape_mismatch:
         target_state = model.state_dict()
@@ -106,12 +119,21 @@ def _filter_checkpoint_state_dict_for_weights_only(
     return state_dict, skipped_shape_mismatch, skipped_missing_target
 
 
-def train_ddlp(config_path='./configs/balls.json'):
+def train_ddlp(
+    config_path='./configs/balls.json',
+    *,
+    num_epochs_override=None,
+):
     # load config
     try:
         config = get_config(config_path)
     except FileNotFoundError:
         raise SystemExit("config file not found")
+    if num_epochs_override is not None:
+        num_epochs_override = int(num_epochs_override)
+        if num_epochs_override <= 0:
+            raise ValueError("num_epochs_override must be positive")
+        config['num_epochs'] = num_epochs_override
     dynamics_mode_cfg = str(config.get('dynamics_mode', 'scheduled')).strip().lower()
     find_unused_parameters = (
         config['start_dyn_epoch'] > 0
@@ -122,12 +144,22 @@ def train_ddlp(config_path='./configs/balls.json'):
     accelerator = Accelerator(kwargs_handlers=[ddp_kwargs])
     # in conf: "num_processes": num_visible_gpus
     hparams = config  # to save a copy of the hyper-parameters
+    seed = int(config.get('seed', 0))
+    random.seed(seed + accelerator.process_index)
+    np.random.seed(seed + accelerator.process_index)
+    torch.manual_seed(seed + accelerator.process_index)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed + accelerator.process_index)
     # data and general
     ds = config['ds']
     ch = config['ch']  # image channels
     image_size = config['image_size']
     root = config['root']  # dataset root
     animation_horizon = config['animation_horizon']
+    train_animation_horizon = int(
+        config.get('train_animation_horizon', animation_horizon)
+    )
+    validation_horizon = int(config.get('validation_horizon', animation_horizon))
     batch_size = config['batch_size']
     lr = config['lr']
     num_epochs = config['num_epochs']
@@ -143,6 +175,7 @@ def train_ddlp(config_path='./configs/balls.json'):
     scheduler_gamma = config['scheduler_gamma']
     eval_im_metrics = config['eval_im_metrics']
     cond_steps = config['cond_steps']  # conditional frames for the dynamics module during inference
+    validation_cond_steps = int(config.get('validation_cond_steps', cond_steps))
 
     # model
     timestep_horizon = config['timestep_horizon']
@@ -188,6 +221,14 @@ def train_ddlp(config_path='./configs/balls.json'):
     sequence_encoder_mode = str(config.get('sequence_encoder_mode', 'legacy')).strip().lower()
     dynamics_mode = str(config.get('dynamics_mode', 'scheduled')).strip().lower()
     deterministic_model = bool(config.get('deterministic_model', False))
+    training_stage = str(
+        config.get('training_stage', 'native_ddlp')
+    ).strip().lower()
+    if training_stage not in {'native_ddlp', 'stage1'}:
+        raise ValueError(
+            "train_ddlp_accelerate.py implements Stage 1 native DDLP training. "
+            "Use train_prior_rollout.py for Stage 2."
+        )
     posterior_stochastic_start_epoch = config.get(
         'posterior_stochastic_start_epoch', None
     )
@@ -210,6 +251,14 @@ def train_ddlp(config_path='./configs/balls.json'):
     ignore_incompatible_checkpoint_shapes = bool(
         config.get('ignore_incompatible_checkpoint_shapes', False)
     )
+    checkpoint_exclude_prefixes = config.get(
+        'checkpoint_exclude_prefixes', []
+    )
+    if isinstance(checkpoint_exclude_prefixes, str):
+        checkpoint_exclude_prefixes = [checkpoint_exclude_prefixes]
+    checkpoint_exclude_prefixes = tuple(
+        str(prefix) for prefix in checkpoint_exclude_prefixes
+    )
     proposal_type = config.get('proposal_type', 'patch')
     proposal_selection_method = config.get('proposal_selection_method', None)
     n_proposal_candidates = config.get('n_proposal_candidates', None)
@@ -230,6 +279,9 @@ def train_ddlp(config_path='./configs/balls.json'):
     proposal_heatmap_temperature = config.get('proposal_heatmap_temperature', 1.0)
     proposal_backbone = config.get('proposal_backbone', 'dilated_fcn')
     proposal_scale_head_init = config.get('proposal_scale_head_init', None)
+    proposal_scale_residual_init = config.get(
+        'proposal_scale_residual_init', None
+    )
     proposal_entropy_loss_weight = config.get('proposal_entropy_loss_weight', 0.0)
     proposal_diversity_loss_weight = config.get('proposal_diversity_loss_weight', 0.0)
     proposal_mask_activation = config.get('proposal_mask_activation', 'softplus')
@@ -294,11 +346,87 @@ def train_ddlp(config_path='./configs/balls.json'):
     predict_delta = config['predict_delta']  # dynamics module predicts the delta from previous step
     start_epoch = config['start_dyn_epoch']
 
+    # Optional Route-A latent overshooting. The ordinary reconstruction and
+    # one-step dynamics losses still use `timestep_horizon`; the longer window
+    # is used only for multi-step position-prior KL targets.
+    latent_overshooting_enabled = bool(
+        config.get('latent_overshooting_enabled', False)
+    )
+    latent_overshooting_horizons = parse_latent_overshooting_horizons(
+        config.get('latent_overshooting_horizons', [])
+    )
+    latent_overshooting_fields = config.get(
+        'latent_overshooting_fields', ['position']
+    )
+    if isinstance(latent_overshooting_fields, str):
+        latent_overshooting_fields = [
+            field.strip()
+            for field in latent_overshooting_fields.split(',')
+            if field.strip()
+        ]
+    latent_overshooting_beta = float(
+        config.get('latent_overshooting_beta', 0.0)
+    )
+    latent_overshooting_start_epoch = int(
+        config.get('latent_overshooting_start_epoch', 10)
+    )
+    latent_overshooting_ramp_epochs = int(
+        config.get('latent_overshooting_ramp_epochs', 5)
+    )
+    latent_overshooting_detach_anchor = bool(
+        config.get(
+            'latent_overshooting_detach_posterior_anchor',
+            config.get('latent_overshooting_detach_anchor', True),
+        )
+    )
+    latent_overshooting_detach_target = bool(
+        config.get('latent_overshooting_detach_posterior_target', True)
+    )
+    position_prior_lag = int(config.get('position_prior_lag', timestep_horizon))
+    max_overshooting_horizon = (
+        max(latent_overshooting_horizons)
+        if latent_overshooting_horizons
+        else 0
+    )
+    timestep_horizon_extended = int(
+        config.get(
+            'timestep_horizon_extended',
+            timestep_horizon + max_overshooting_horizon,
+        )
+    )
+    if latent_overshooting_enabled:
+        if 'position' not in latent_overshooting_fields:
+            raise ValueError(
+                "Only position latent overshooting is currently implemented; "
+                "set latent_overshooting_fields to include 'position'."
+            )
+        if not latent_overshooting_horizons:
+            raise ValueError(
+                "latent_overshooting_enabled=true requires "
+                "latent_overshooting_horizons."
+            )
+        min_extended = timestep_horizon + max_overshooting_horizon
+        if timestep_horizon_extended < min_extended:
+            raise ValueError(
+                "timestep_horizon_extended must be at least "
+                "timestep_horizon + max(latent_overshooting_horizons), got "
+                f"{timestep_horizon_extended} < {min_extended}"
+            )
+        if position_prior_lag < 2:
+            raise ValueError("position_prior_lag must be at least 2")
+        if latent_overshooting_beta < 0:
+            raise ValueError("latent_overshooting_beta must be non-negative")
+    train_sequence_length = (
+        timestep_horizon_extended + 1
+        if latent_overshooting_enabled
+        else timestep_horizon + 1
+    )
+
     # load data
     dataset = get_video_dataset(
         ds,
         root,
-        seq_len=timestep_horizon + 1,
+        seq_len=train_sequence_length,
         mode='train',
         image_size=image_size,
         dataset_kwargs=config.get('dataset_kwargs'),
@@ -355,6 +483,7 @@ def train_ddlp(config_path='./configs/balls.json'):
                               proposal_heatmap_temperature=proposal_heatmap_temperature,
                               proposal_backbone=proposal_backbone,
                               proposal_scale_head_init=proposal_scale_head_init,
+                              proposal_scale_residual_init=proposal_scale_residual_init,
                               proposal_entropy_loss_weight=proposal_entropy_loss_weight,
                               proposal_diversity_loss_weight=proposal_diversity_loss_weight,
                               proposal_mask_activation=proposal_mask_activation,
@@ -369,9 +498,18 @@ def train_ddlp(config_path='./configs/balls.json'):
             print(f"background shuffle enabled: prob={bg_shuffle_prob}, start_epoch={bg_shuffle_start_epoch}")
     # prepare saving location
     run_name = f'{ds}_ddlp' + run_prefix
-    log_dir = prepare_logdir(runname=run_name, src_dir='./', accelerator=accelerator)
+    configured_output_dir = config.get('output_dir')
+    if configured_output_dir:
+        log_dir = str(Path(configured_output_dir).expanduser().resolve())
+        if accelerator.is_main_process:
+            os.makedirs(log_dir, exist_ok=True)
+            os.makedirs(os.path.join(log_dir, 'figures'), exist_ok=True)
+            os.makedirs(os.path.join(log_dir, 'saves'), exist_ok=True)
+    else:
+        log_dir = prepare_logdir(runname=run_name, src_dir='./outputs', accelerator=accelerator)
     fig_dir = os.path.join(log_dir, 'figures')
     save_dir = os.path.join(log_dir, 'saves')
+    accelerator.wait_for_everyone()
     if accelerator.is_main_process:
         save_config(log_dir, hparams)
 
@@ -408,6 +546,7 @@ def train_ddlp(config_path='./configs/balls.json'):
                         state_dict,
                         unwrapped_model,
                         ignore_shape_mismatch=ignore_incompatible_checkpoint_shapes,
+                        exclude_prefixes=checkpoint_exclude_prefixes,
                     )
                 )
                 incompatible = unwrapped_model.load_state_dict(
@@ -417,7 +556,7 @@ def train_ddlp(config_path='./configs/balls.json'):
                     'position_dyn_module.',
                     'dyn_module.',
                     'attribute_dyn_module.',
-                )
+                ) + checkpoint_exclude_prefixes
                 unexpected_missing = [
                     key for key in incompatible.missing_keys
                     if not key.startswith(allowed_missing_prefixes)
@@ -479,6 +618,8 @@ def train_ddlp(config_path='./configs/balls.json'):
     losses_kl_scale = []
     losses_kl_depth = []
     losses_kl_obj_on = []
+    losses_latent_overshooting = []
+    losses_latent_overshooting_weight = []
 
     # initialize validation statistics
     valid_loss = best_valid_loss = 1e8
@@ -516,8 +657,19 @@ def train_ddlp(config_path='./configs/balls.json'):
         accelerator.print(f"resuming loop from epoch {train_start_epoch} with iteration={iteration}")
 
     proposal_freeze_last_active = None
+    proposal_context_last_message = None
+    proposal_context_configured = str(
+        config.get('proposal_context_mode', 'none')
+    ).strip().lower() not in {'', 'none', 'off', 'false', 'disabled', 'legacy', 'first_frame'}
     for epoch in range(train_start_epoch, num_epochs):
         model.train()
+        proposal_context_indices = proposal_context_indices_for_epoch(
+            config, epoch, sequence_length=timestep_horizon + 1
+        )
+        proposal_context_aggregate = config.get('proposal_context_aggregate', 'pool_nms')
+        proposal_context_scale_source = config.get(
+            'proposal_context_scale_source', 'selected_context'
+        )
         proposal_freeze_active = (
             proposal_freeze_epoch is not None
             and epoch >= proposal_freeze_epoch
@@ -551,11 +703,14 @@ def train_ddlp(config_path='./configs/balls.json'):
         batch_losses_kl_scale = []
         batch_losses_kl_depth = []
         batch_losses_kl_obj_on = []
+        batch_losses_latent_overshooting = []
+        batch_losses_latent_overshooting_weight = []
         batch_psnrs = []
 
         pbar = tqdm(iterable=dataloader, disable=not accelerator.is_local_main_process)
         for batch in pbar:
-            x = batch[0].to(accelerator.device)
+            x_full = batch[0].to(accelerator.device)
+            x = x_full[:, :timestep_horizon + 1].contiguous()
             x_prior = x  # the input image to the prior is the same as the posterior
             if posterior_stochastic_start_epoch is None:
                 deterministic_this_epoch = deterministic_model
@@ -588,6 +743,19 @@ def train_ddlp(config_path='./configs/balls.json'):
                 ):
                     use_tracking_encoder = False
 
+            if proposal_context_configured:
+                proposal_context_message = proposal_context_log_message(
+                    config,
+                    epoch,
+                    sequence_length=timestep_horizon + 1,
+                    use_tracking_encoder=use_tracking_encoder,
+                )
+                if proposal_context_message != proposal_context_last_message:
+                    accelerator.print(proposal_context_message)
+                    if accelerator.is_main_process:
+                        log_line(log_dir, proposal_context_message + "\n")
+                    proposal_context_last_message = proposal_context_message
+
             if dynamics_mode == 'none':
                 run_dynamics = False
             elif dynamics_mode in ('always', 'on', 'true'):
@@ -613,26 +781,120 @@ def train_ddlp(config_path='./configs/balls.json'):
                                  forward_dyn=run_dynamics, train_enc_prior=train_enc_prior,
                                  num_static_frames=num_static_frames, apply_bg_shuffle=apply_bg_shuffle,
                                  use_tracking_encoder=use_tracking_encoder, run_dynamics=run_dynamics,
-                                 offset_scale=offset_scale)
+                                 offset_scale=offset_scale,
+                                 proposal_context_indices=proposal_context_indices,
+                                 proposal_context_aggregate=proposal_context_aggregate,
+                                 proposal_context_scale_source=proposal_context_scale_source)
             # calculate loss
+            unwrapped_model = accelerator.unwrap_model(model)
             if run_dynamics:
                 discount = iteration / torch.tensor(max_iterations_per_step, device=x.device)
                 discount = discount.clamp(0.0, 1.0)
                 iteration += 1
-                all_losses = model.module.calc_elbo(x, model_output, warmup=(epoch < warmup_epoch), beta_kl=beta_kl,
-                                                    beta_dyn=beta_dyn_epoch, beta_rec=beta_rec, kl_balance=kl_balance,
-                                                    dynamic_discount=discount, recon_loss_type=recon_loss_type,
-                                                    recon_loss_func=recon_loss_func, beta_dyn_rec=beta_dyn_rec,
-                                                    num_static=num_static_frames, noisy=noisy)
+                all_losses = unwrapped_model.calc_elbo(
+                    x, model_output, warmup=(epoch < warmup_epoch),
+                    beta_kl=beta_kl, beta_dyn=beta_dyn_epoch,
+                    beta_rec=beta_rec, kl_balance=kl_balance,
+                    dynamic_discount=discount,
+                    recon_loss_type=recon_loss_type,
+                    recon_loss_func=recon_loss_func,
+                    beta_dyn_rec=beta_dyn_rec,
+                    num_static=num_static_frames,
+                    noisy=noisy,
+                )
             else:
                 discount_factor = 0.0
                 discount = discount_factor * torch.ones(size=(timestep_horizon,), device=x.device)
 
-                all_losses = model.module.calc_elbo_static(x, model_output, warmup=(epoch < warmup_epoch),
-                                                           beta_kl=beta_kl,
-                                                           beta_dyn=beta_dyn, beta_rec=beta_rec, kl_balance=kl_balance,
-                                                           dynamic_discount=discount, recon_loss_type=recon_loss_type,
-                                                           recon_loss_func=recon_loss_func, noisy=noisy)
+                all_losses = unwrapped_model.calc_elbo_static(
+                    x, model_output, warmup=(epoch < warmup_epoch),
+                    beta_kl=beta_kl, beta_dyn=beta_dyn,
+                    beta_rec=beta_rec, kl_balance=kl_balance,
+                    dynamic_discount=discount,
+                    recon_loss_type=recon_loss_type,
+                    recon_loss_func=recon_loss_func,
+                    noisy=noisy,
+                )
+
+            latent_overshooting_weight = 0.0
+            latent_overshooting_loss = torch.zeros(
+                (), device=x.device, dtype=all_losses['loss'].dtype
+            )
+            if latent_overshooting_enabled and run_dynamics:
+                latent_overshooting_weight = latent_overshooting_weight_for_epoch(
+                    epoch,
+                    start_dyn_epoch=start_epoch,
+                    latent_overshooting_start_epoch=(
+                        latent_overshooting_start_epoch
+                    ),
+                    latent_overshooting_ramp_epochs=(
+                        latent_overshooting_ramp_epochs
+                    ),
+                    latent_overshooting_beta=latent_overshooting_beta,
+                    beta_dyn_effective=beta_dyn_epoch,
+                )
+                if latent_overshooting_weight > 0.0:
+                    extended_output = model(
+                        x_full,
+                        x_prior=x_full,
+                        deterministic=deterministic_this_epoch,
+                        warmup=(epoch < warmup_epoch),
+                        noisy=noisy,
+                        bg_masks_from_fg=False,
+                        forward_dyn=False,
+                        train_enc_prior=train_enc_prior,
+                        num_static_frames=num_static_frames,
+                        apply_bg_shuffle=apply_bg_shuffle,
+                        use_tracking_encoder=use_tracking_encoder,
+                        run_dynamics=False,
+                        offset_scale=offset_scale,
+                        proposal_context_indices=proposal_context_indices,
+                        proposal_context_aggregate=proposal_context_aggregate,
+                        proposal_context_scale_source=proposal_context_scale_source,
+                    )
+                    (
+                        latent_overshooting_loss,
+                        latent_overshooting_logs,
+                    ) = calc_position_latent_overshooting_kl(
+                        unwrapped_model,
+                        x_full,
+                        extended_output,
+                        horizons=latent_overshooting_horizons,
+                        num_static=num_static_frames,
+                        position_prior_lag=position_prior_lag,
+                        detach_posterior_anchor=(
+                            latent_overshooting_detach_anchor
+                        ),
+                        detach_posterior_target=(
+                            latent_overshooting_detach_target
+                        ),
+                    )
+                    all_losses.update(latent_overshooting_logs)
+                    all_losses['loss'] = (
+                        all_losses['loss']
+                        + float(latent_overshooting_weight)
+                        * latent_overshooting_loss
+                    )
+                    all_losses['latent_overshooting_weight'] = torch.tensor(
+                        latent_overshooting_weight,
+                        device=x.device,
+                        dtype=latent_overshooting_loss.dtype,
+                    )
+                    del extended_output
+                else:
+                    all_losses['latent_overshooting_kl'] = (
+                        latent_overshooting_loss.detach()
+                    )
+                    all_losses['latent_overshooting_weight'] = torch.zeros(
+                        (), device=x.device, dtype=latent_overshooting_loss.dtype
+                    )
+            elif latent_overshooting_enabled:
+                all_losses['latent_overshooting_kl'] = (
+                    latent_overshooting_loss.detach()
+                )
+                all_losses['latent_overshooting_weight'] = torch.zeros(
+                    (), device=x.device, dtype=latent_overshooting_loss.dtype
+                )
 
             loss = all_losses['loss']
             optimizer.zero_grad()
@@ -667,6 +929,14 @@ def train_ddlp(config_path='./configs/balls.json'):
             loss_kl_scale = all_losses['loss_kl_scale']
             loss_kl_depth = all_losses['loss_kl_depth']
             loss_kl_obj_on = all_losses['loss_kl_obj_on']
+            loss_latent_overshooting = all_losses.get(
+                'latent_overshooting_kl',
+                torch.zeros((), device=x.device, dtype=loss.dtype),
+            )
+            latent_overshooting_weight_tensor = all_losses.get(
+                'latent_overshooting_weight',
+                torch.zeros((), device=x.device, dtype=loss.dtype),
+            )
 
             x = x.view(-1, *x.shape[2:])
             x_prior = x_prior.view(-1, *x_prior.shape[2:])
@@ -684,6 +954,12 @@ def train_ddlp(config_path='./configs/balls.json'):
             batch_losses_kl_scale.append(loss_kl_scale.data.cpu().item())
             batch_losses_kl_depth.append(loss_kl_depth.data.cpu().item())
             batch_losses_kl_obj_on.append(loss_kl_obj_on.data.cpu().item())
+            batch_losses_latent_overshooting.append(
+                loss_latent_overshooting.data.cpu().item()
+            )
+            batch_losses_latent_overshooting_weight.append(
+                latent_overshooting_weight_tensor.data.cpu().item()
+            )
             # progress bar
             if epoch < warmup_epoch:
                 pbar.set_description_str(f'epoch #{epoch} (warmup)')
@@ -693,7 +969,8 @@ def train_ddlp(config_path='./configs/balls.json'):
                 pbar.set_description_str(f'epoch #{epoch}')
             pbar.set_postfix(loss=loss.data.cpu().item(), rec=loss_rec.data.cpu().item(),
                              kl=loss_kl.data.cpu().item(), on_l1=obj_on_l1.cpu().item(),
-                             kl_dyn=loss_kl_dyn.data.cpu().item())
+                             kl_dyn=loss_kl_dyn.data.cpu().item(),
+                             kl_over=loss_latent_overshooting.data.cpu().item())
 
             # break  # for debug
         pbar.close()
@@ -706,6 +983,16 @@ def train_ddlp(config_path='./configs/balls.json'):
         losses_kl_scale.append(np.mean(batch_losses_kl_scale))
         losses_kl_depth.append(np.mean(batch_losses_kl_depth))
         losses_kl_obj_on.append(np.mean(batch_losses_kl_obj_on))
+        losses_latent_overshooting.append(
+            np.mean(batch_losses_latent_overshooting)
+            if batch_losses_latent_overshooting
+            else 0.0
+        )
+        losses_latent_overshooting_weight.append(
+            np.mean(batch_losses_latent_overshooting_weight)
+            if batch_losses_latent_overshooting_weight
+            else 0.0
+        )
         if len(batch_psnrs) > 0:
             psnrs.append(np.mean(batch_psnrs))
         # scheduler
@@ -718,6 +1005,15 @@ def train_ddlp(config_path='./configs/balls.json'):
         log_str += f'kl_scale: {losses_kl_scale[-1]:.3f}, kl_depth: {losses_kl_depth[-1]:.3f}, kl_obj_on: {losses_kl_obj_on[-1]:.3f}\n'
         log_str += f'kl_dyn: {losses_kl_dyn[-1]:.3f}\n'
         log_str += f'beta_dyn_effective: {beta_dyn_epoch:.6f}\n'
+        if latent_overshooting_enabled:
+            log_str += (
+                f'latent_overshooting_kl: '
+                f'{losses_latent_overshooting[-1]:.3f}, '
+                f'weight: {losses_latent_overshooting_weight[-1]:.6f}, '
+                f'horizons: {latent_overshooting_horizons}, '
+                f'position_prior_lag: {position_prior_lag}, '
+                f'timestep_horizon_extended: {timestep_horizon_extended}\n'
+            )
         if proposal_freeze_epoch is not None:
             log_str += (
                 f'proposal_freeze: active={proposal_freeze_active}, '
@@ -732,12 +1028,13 @@ def train_ddlp(config_path='./configs/balls.json'):
                    f' best: {best_valid_loss:.3f} @ epoch: {best_valid_epoch}\n'
         if obj_on is not None:
             log_str += f'obj_on max: {obj_on.max()}, obj_on min: {obj_on.min()}\n'
-            scale_norm = model.fg_module._scale_logits_to_norm(mu_scale)
-            scale_decode_norm = model.fg_module._scale_logits_to_norm(z_scale_decode)
+            unwrapped_model = accelerator.unwrap_model(model)
+            scale_norm = unwrapped_model.fg_module._scale_logits_to_norm(mu_scale)
+            scale_decode_norm = unwrapped_model.fg_module._scale_logits_to_norm(z_scale_decode)
             log_str += f'scale max: {scale_norm.max()}, scale min: {scale_norm.min()}\n'
             log_str += f'decode scale max: {scale_decode_norm.max()}, decode scale min: {scale_decode_norm.min()}\n'
             if z_scale_static is not None:
-                scale_static_norm = model.fg_module._scale_logits_to_norm(z_scale_static)
+                scale_static_norm = unwrapped_model.fg_module._scale_logits_to_norm(z_scale_static)
                 log_str += f'static scale max: {scale_static_norm.max()}, static scale min: {scale_static_norm.min()}\n'
             if 'scale_temporal_var_raw' in model_output:
                 log_str += (
@@ -778,7 +1075,7 @@ def train_ddlp(config_path='./configs/balls.json'):
                     bb_scores = -1 * logvar_sum
                     hard_threshold = None
                 kp_batch = mu_plot
-                scale_batch = model.fg_module._scale_logits_to_norm(z_scale_decode)
+                scale_batch = unwrapped_model.fg_module._scale_logits_to_norm(z_scale_decode)
                 img_with_masks_nms, nms_ind = plot_bb_on_image_batch_from_z_scale_nms(kp_batch, scale_batch, x,
                                                                                       scores=bb_scores,
                                                                                       iou_thresh=iou_thresh,
@@ -845,21 +1142,30 @@ def train_ddlp(config_path='./configs/balls.json'):
                     'optimizer_state_dict': optimizer.state_dict(),
                     'scheduler_state_dict': scheduler.state_dict(),
                     'epoch': epoch,
-                    'iteration': iteration
+                    'iteration': iteration,
+                    'training_stage': 'native_ddlp',
                 }
                 accelerator.save(checkpoint, os.path.join(save_dir, f'{ds}_ddlp{run_prefix}.pth'))
-            animate_trajectory_ddlp(model.module, config, epoch, device=accelerator.device, fig_dir=fig_dir,
-                                    timestep_horizon=animation_horizon, num_trajetories=1,
+                accelerator.save(
+                    checkpoint,
+                    os.path.join(save_dir, 'stage1_native_last.pth'),
+                )
+            animate_trajectory_ddlp(unwrapped_model, config, epoch, device=accelerator.device, fig_dir=fig_dir,
+                                    timestep_horizon=train_animation_horizon, num_trajetories=1,
                                     accelerator=accelerator, train=True, cond_steps=cond_steps)
             eval_model = unwrapped_model
             accelerator.print("validation step...")
+            # Validation ELBO uses timestep_horizon (model's max capacity).
+            # Long-range forecasting happens in animate/eval image metrics.
             valid_loss = evaluate_validation_elbo_dyn(eval_model, config, epoch, batch_size=batch_size,
                                                       recon_loss_type=recon_loss_type, device=accelerator.device,
                                                       save_image=True, fig_dir=fig_dir, topk=topk,
                                                       recon_loss_func=recon_loss_func, beta_rec=beta_rec,
                                                       beta_dyn=beta_dyn_epoch, iou_thresh=iou_thresh,
-                                                      timestep_horizon=timestep_horizon, beta_dyn_rec=beta_dyn_rec,
-                                                      beta_kl=beta_kl, kl_balance=kl_balance, accelerator=accelerator)
+                                                      timestep_horizon=timestep_horizon,
+                                                      animation_horizon=validation_horizon,
+                                                      beta_dyn_rec=beta_dyn_rec, beta_kl=beta_kl,
+                                                      kl_balance=kl_balance, accelerator=accelerator)
             log_str = f'validation loss: {valid_loss:.3f}\n'
             accelerator.print(log_str)
             if accelerator.is_main_process:
@@ -876,17 +1182,23 @@ def train_ddlp(config_path='./configs/balls.json'):
                     'optimizer_state_dict': optimizer.state_dict(),
                     'scheduler_state_dict': scheduler.state_dict(),
                     'epoch': epoch,
-                    'iteration': iteration
+                    'iteration': iteration,
+                    'training_stage': 'native_ddlp',
                 }
                 accelerator.save(checkpoint,
                                  os.path.join(save_dir, f'{ds}_ddlp{run_prefix}_best.pth'))
+                accelerator.save(
+                    checkpoint,
+                    os.path.join(save_dir, 'stage1_native_best.pth'),
+                )
             torch.cuda.empty_cache()
             if eval_im_metrics and epoch > 0:
                 if accelerator.is_main_process:
                     valid_imm_results = eval_ddlp_im_metric(unwrapped_model, accelerator.device, config,
-                                                            timestep_horizon=animation_horizon, val_mode='val',
+                                                            timestep_horizon=validation_horizon, val_mode='val',
                                                             eval_dir=log_dir,
-                                                            cond_steps=cond_steps, batch_size=batch_size)
+                                                            cond_steps=validation_cond_steps,
+                                                            batch_size=batch_size)
                     log_str = f'validation: lpips: {valid_imm_results["lpips"]:.3f}, '
                     log_str += f'psnr: {valid_imm_results["psnr"]:.3f}, ssim: {valid_imm_results["ssim"]:.3f}\n'
                     val_lpips = valid_imm_results['lpips']
@@ -903,10 +1215,17 @@ def train_ddlp(config_path='./configs/balls.json'):
                             'optimizer_state_dict': optimizer.state_dict(),
                             'scheduler_state_dict': scheduler.state_dict(),
                             'epoch': epoch,
-                            'iteration': iteration
+                            'iteration': iteration,
+                            'training_stage': 'native_ddlp',
                         }
                         accelerator.save(checkpoint,
                                          os.path.join(save_dir, f'{ds}_ddlp{run_prefix}_best_lpips.pth'))
+                        accelerator.save(
+                            checkpoint,
+                            os.path.join(
+                                save_dir, 'stage1_native_best_lpips.pth'
+                            ),
+                        )
                     torch.cuda.empty_cache()
         valid_losses.append(valid_loss)
         if eval_im_metrics:
@@ -940,13 +1259,33 @@ def train_ddlp(config_path='./configs/balls.json'):
 
     accelerator.wait_for_everyone()
     unwrapped_model = accelerator.unwrap_model(model)
+    if accelerator.is_main_process:
+        final_checkpoint = {
+            'model_state_dict': unwrapped_model.state_dict(),
+            'optimizer_state_dict': optimizer.state_dict(),
+            'scheduler_state_dict': scheduler.state_dict(),
+            'epoch': num_epochs - 1,
+            'iteration': iteration,
+            'training_stage': 'native_ddlp',
+        }
+        accelerator.save(
+            final_checkpoint,
+            os.path.join(save_dir, 'stage1_native_last.pth'),
+        )
+    accelerator.wait_for_everyone()
     return unwrapped_model
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="DDLP Single-GPU Training")
+    parser = argparse.ArgumentParser(description="DDLP Multi-GPU Training")
     parser.add_argument("-d", "--dataset", type=str, default='balls',
                         help="dataset of to train the model on: ['balls', 'traffic', 'clevrer', 'obj3d', 'phyre]")
+    parser.add_argument(
+        "--num-epochs",
+        type=int,
+        default=None,
+        help="Override num_epochs from the JSON configuration.",
+    )
     args = parser.parse_args()
 
     ds = args.dataset
@@ -955,4 +1294,4 @@ if __name__ == "__main__":
     else:
         conf_path = os.path.join('./configs', f'{ds}.json')
 
-    train_ddlp(conf_path)
+    train_ddlp(conf_path, num_epochs_override=args.num_epochs)

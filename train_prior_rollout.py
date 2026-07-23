@@ -52,6 +52,17 @@ def _checkpoint_state(model, optimizer, scheduler, epoch, source, metrics):
     }
 
 
+def _is_finite_number(value):
+    try:
+        return bool(np.isfinite(float(value)))
+    except (TypeError, ValueError):
+        return False
+
+
+def _horizon_checkpoint_name(horizon, kind):
+    return f"stage2_rollout_h{int(horizon):03d}_{kind}.pth"
+
+
 def _normalise_train_modules(value):
     mode = str(value or "all_prior").lower()
     aliases = {
@@ -77,11 +88,23 @@ def _normalise_train_modules(value):
     return mode
 
 
-def _set_prior_only_trainable(model, train_modules="all_prior"):
+def _set_prior_only_trainable(
+    model,
+    train_modules="all_prior",
+    *,
+    require_factorized_position_prior=False,
+):
     train_modules = _normalise_train_modules(train_modules)
     model.requires_grad_(False)
     modules = []
-    if getattr(model, "uses_factorized_position_prior", False):
+    is_factorized = bool(getattr(model, "uses_factorized_position_prior", False))
+    if require_factorized_position_prior and not is_factorized:
+        raise RuntimeError(
+            "Stage 2 was requested with "
+            "stage2_require_factorized_position_prior=True, but the loaded "
+            "model does not expose a factorized position prior."
+        )
+    if is_factorized:
         if train_modules in {"all_prior", "position_only"}:
             modules.append(model.position_dyn_module)
         if (
@@ -228,23 +251,26 @@ def _latent_position_loss(model, video, z_out, config, cond_steps, horizon):
     pred_q = z_out["z_pos"]
     pred_future = pred_q[:, cond_steps : cond_steps + horizon]
     target_future = target_q[:, cond_steps : cond_steps + horizon]
-    active_ids = _select_active_slots(
-        alpha,
-        target_q,
-        config,
-        cond_steps,
-        video.device,
-    )
-    pred_active = _gather_slots(pred_future, active_ids)
-    target_active = _gather_slots(target_future, active_ids)
-    active_per_timestep = (
-        pred_active - target_active
-    ).square().mean(dim=(0, 2, 3))
     all_per_timestep = (
         pred_future - target_future
     ).square().mean(dim=(0, 2, 3))
-    active_weight = float(config.get("stage2_latent_active_weight", 1.0))
-    all_weight = float(config.get("stage2_latent_all_weight", 0.05))
+    active_weight = float(config.get("stage2_latent_active_weight", 0.0))
+    all_weight = float(config.get("stage2_latent_all_weight", 1.0))
+    if active_weight != 0.0:
+        active_ids = _select_active_slots(
+            alpha,
+            target_q,
+            config,
+            cond_steps,
+            video.device,
+        )
+        pred_active = _gather_slots(pred_future, active_ids)
+        target_active = _gather_slots(target_future, active_ids)
+        active_per_timestep = (
+            pred_active - target_active
+        ).square().mean(dim=(0, 2, 3))
+    else:
+        active_per_timestep = torch.zeros_like(all_per_timestep)
     per_timestep = (
         active_weight * active_per_timestep
         + all_weight * all_per_timestep
@@ -475,6 +501,9 @@ def train_prior_rollout(config_path, stage1_checkpoint=None, output_dir=None, ov
     trainable_modules, parameters = _set_prior_only_trainable(
         model,
         train_modules=config["stage2_train_modules"],
+        require_factorized_position_prior=bool(
+            config.get("stage2_require_factorized_position_prior", False)
+        ),
     )
     optimizer = torch.optim.Adam(
         parameters,
@@ -515,6 +544,9 @@ def train_prior_rollout(config_path, stage1_checkpoint=None, output_dir=None, ov
             "stage2_output_dir": str(output),
             "stage2_rollout_horizons": horizons,
             "stage2_train_modules": config["stage2_train_modules"],
+            "stage2_require_factorized_position_prior": bool(
+                config.get("stage2_require_factorized_position_prior", False)
+            ),
             "stage2_resume_checkpoint": str(resume_checkpoint)
             if resume_checkpoint
             else None,
@@ -541,14 +573,25 @@ def train_prior_rollout(config_path, stage1_checkpoint=None, output_dir=None, ov
         if isinstance(resume_metrics, dict):
             history = [resume_metrics]
 
-    best_validation = min(
-        [
-            float(item["validation_rollout_loss"])
-            for item in history
-            if "validation_rollout_loss" in item
-        ]
-        or [float("inf")]
-    )
+    finite_validation_losses = [
+        float(item["validation_rollout_loss"])
+        for item in history
+        if _is_finite_number(item.get("validation_rollout_loss"))
+    ]
+    best_validation = min(finite_validation_losses or [float("inf")])
+    best_validation_by_horizon = {}
+    seen_horizons = set()
+    for item in history:
+        if "horizon" not in item:
+            continue
+        horizon = int(item["horizon"])
+        seen_horizons.add(horizon)
+        value = item.get("validation_rollout_loss")
+        if _is_finite_number(value):
+            best_validation_by_horizon[horizon] = min(
+                float(value),
+                best_validation_by_horizon.get(horizon, float("inf")),
+            )
     start_epoch = 0 if resume_epoch is None else resume_epoch + 1
     if start_epoch >= num_epochs:
         print(
@@ -559,6 +602,7 @@ def train_prior_rollout(config_path, stage1_checkpoint=None, output_dir=None, ov
 
     for epoch in range(start_epoch, num_epochs):
         horizon = _active_horizon(epoch, num_epochs, horizons)
+        horizon_entry = int(horizon) not in seen_horizons
         model.eval()
         for module in trainable_modules:
             module.train()
@@ -602,6 +646,8 @@ def train_prior_rollout(config_path, stage1_checkpoint=None, output_dir=None, ov
         metrics = {
             "epoch": epoch,
             "horizon": horizon,
+            "horizon_entry": horizon_entry,
+            "horizon_checkpoint_tag": f"h{int(horizon):03d}",
             "stage2_loss_mode": config["stage2_loss_mode"],
             "train_rollout_loss": torch.stack(epoch_losses).mean().item(),
             "validation_rollout_loss": validation_loss,
@@ -615,9 +661,31 @@ def train_prior_rollout(config_path, stage1_checkpoint=None, output_dir=None, ov
             model, optimizer, scheduler, epoch, source, metrics
         )
         torch.save(state, save_dir / "stage2_rollout_last.pth")
-        if validation_loss < best_validation:
+        torch.save(
+            state,
+            save_dir / _horizon_checkpoint_name(horizon, "last"),
+        )
+        if horizon_entry:
+            torch.save(
+                state,
+                save_dir / _horizon_checkpoint_name(horizon, "entry"),
+            )
+        if (
+            _is_finite_number(validation_loss)
+            and validation_loss < best_validation_by_horizon.get(
+                int(horizon),
+                float("inf"),
+            )
+        ):
+            best_validation_by_horizon[int(horizon)] = float(validation_loss)
+            torch.save(
+                state,
+                save_dir / _horizon_checkpoint_name(horizon, "best"),
+            )
+        if _is_finite_number(validation_loss) and validation_loss < best_validation:
             best_validation = validation_loss
             torch.save(state, save_dir / "stage2_rollout_best.pth")
+        seen_horizons.add(int(horizon))
         scheduler.step()
         with (output / "rollout_training_metrics.json").open("w") as handle:
             json.dump(history, handle, indent=2)
@@ -664,6 +732,15 @@ def main():
             "source, but model/optimizer/scheduler are loaded from here."
         ),
     )
+    parser.add_argument(
+        "--require-factorized-position-prior",
+        action="store_true",
+        help=(
+            "Fail unless the loaded model exposes a factorized position prior. "
+            "Use this with --train-modules position_only when true position-only "
+            "finetuning is required."
+        ),
+    )
     args = parser.parse_args()
     overrides = {
         "stage2_loss_mode": args.loss_mode,
@@ -679,6 +756,9 @@ def main():
         "stage2_latent_all_weight": args.latent_all_weight,
         "stage2_slot_nms_distance_px": args.slot_nms_distance_px,
         "stage2_train_modules": args.train_modules,
+        "stage2_require_factorized_position_prior": (
+            args.require_factorized_position_prior or None
+        ),
         "stage2_resume_checkpoint": str(args.resume_checkpoint)
         if args.resume_checkpoint is not None
         else None,

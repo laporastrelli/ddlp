@@ -1,0 +1,52 @@
+repository: /data2/users/lr4617/ddlp_minimal_equivariant
+output_root: /data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_stage2_balls_size1p5_vel1p5_dyn3_k8_prior_variance_nms_no_depth_no_transparency_dyn0
+config_root: /data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_stage2_balls_size1p5_vel1p5_dyn3_k8_prior_variance_nms_no_depth_no_transparency_dyn0
+
+datasets:
+  stage2_balls_size1p5_vel1p5_dyn3:
+    base_config: /data2/users/lr4617/ddlp_minimal_equivariant/configs/balls.json
+    loader_ds: stage2_balls
+    root: /data2/users/lr4617/ddlp_minimal_equivariant/data/stage2_balls_size1p5_vel1p5_dyn3_hdf5
+    overcomplete_slots: 8
+    matched_slots: 3
+    relative_prior: free_collision
+    environment_enabled: true
+    stage2_rollout_horizons: [7, 15, 30, 45]
+    dataset_kwargs:
+      train_max_frames: 60
+      train_window_mode: random
+    config_overrides:
+      cond_steps: 15
+      num_static_frames: 10
+      timestep_horizon: 30
+      train_animation_horizon: 60
+      validation_horizon: 100
+      validation_cond_steps: 20
+      use_depth: false
+      use_transparency: false
+      n_kp_prior: 16
+      prior_proposal_selection_method: variance_nms
+      proposal_selection_method: variance_nms
+      proposal_nms_box_size_px: 8
+      proposal_nms_iou_thresh: 0.1
+    cell_overrides:
+      A:
+        stage2_batch_size: 16
+
+cells: [A]
+seeds: [0]
+
+defaults:
+  dynamics_mode: scheduled
+  deterministic_model: false
+  start_dyn_epoch: 0
+  load_model: false
+  pretrained_path: null
+  checkpoint_load_mode: resume
+  dynamics_acceleration_bound_enabled: false
+  dynamics_max_acceleration_px: 1.0
+  dynamics_dt: 1.0
+  position_bound_loss_weight: 0.01
+  stage2_num_epochs: 50
+  stage2_clip_grad_norm: 1.0
+  image_metric_batch_size: 32

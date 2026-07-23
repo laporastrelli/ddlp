@@ -1,0 +1,21 @@
+{
+  "description": "K=5 A/B models sharing one framewise deterministic AE warmstart.",
+  "ae_config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/stage2_deterministic_ae_controlled/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_framewise_attributes/seed_0.json",
+  "ae_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/stage2_deterministic_ae_controlled/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_framewise_attributes/seed_0/saves/stage1_native_best_lpips.pth",
+  "runs": [
+    {
+      "cell": "A_k5_framewise_ae_warmstart",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_ab_k5_framewise_warmstart/stage2_balls_size1p5_vel1p5_dyn3/A_k5_framewise_ae_warmstart/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_ab_k5_framewise_warmstart/stage2_balls_size1p5_vel1p5_dyn3/A_k5_framewise_ae_warmstart/seed_0/stage1",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_ab_k5_framewise_warmstart/stage2_balls_size1p5_vel1p5_dyn3/A_k5_framewise_ae_warmstart/seed_0/stage2"
+    },
+    {
+      "cell": "B_k5_framewise_ae_warmstart",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_ab_k5_framewise_warmstart/stage2_balls_size1p5_vel1p5_dyn3/B_k5_framewise_ae_warmstart/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_ab_k5_framewise_warmstart/stage2_balls_size1p5_vel1p5_dyn3/B_k5_framewise_ae_warmstart/seed_0/stage1",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_ab_k5_framewise_warmstart/stage2_balls_size1p5_vel1p5_dyn3/B_k5_framewise_ae_warmstart/seed_0/stage2"
+    }
+  ]
+}

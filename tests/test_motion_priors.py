@@ -8,8 +8,12 @@ from modules.motion_priors.base import (
     normalized_to_pixel_coordinates,
     pixel_to_normalized_coordinates,
 )
+from modules.motion_priors.absolute import PositionOnlyNativeDeltaPrior
 from modules.motion_priors.collision import FreeCollisionPositionPrior
-from modules.motion_priors.factory import resolve_position_prior_type
+from modules.motion_priors.factory import (
+    build_position_prior,
+    resolve_position_prior_type,
+)
 from modules.motion_priors.long_range import (
     GenericLongRangeAccelerationTransformerPrior,
 )
@@ -114,6 +118,40 @@ def test_dataset_factory_resolution():
         resolve_position_prior_type("dataset_default", "balls")
         == "free_collision"
     )
+    assert (
+        resolve_position_prior_type("native_delta_position", "balls")
+        == "position_only_native_delta"
+    )
+
+
+def test_position_only_native_delta_prior_is_q_only_residual():
+    prior = PositionOnlyNativeDeltaPrior(
+        block_size=5,
+        image_size=64,
+        hidden_dim=32,
+        n_head=4,
+        n_layer=1,
+    )
+    q = torch.randn(2, 5, 3, 2).tanh()
+    out = prior(q)
+    assert out["mu"].shape == q.shape
+    assert out["logvar"].shape == q.shape
+    assert out["diagnostics"]["delta_q"].shape == q.shape
+    assert "velocity" not in out
+
+
+def test_factory_builds_position_only_native_delta_prior():
+    prior, resolved = build_position_prior(
+        "position_only_native_delta",
+        dataset_name="balls",
+        block_size=5,
+        image_size=64,
+        hidden_dim=32,
+        n_head=4,
+        n_layer=1,
+    )
+    assert resolved == "position_only_native_delta"
+    assert isinstance(prior, PositionOnlyNativeDeltaPrior)
 
 
 def test_generated_matrix_slot_counts_and_bound_default():

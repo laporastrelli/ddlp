@@ -1,0 +1,21 @@
+{
+  "description": "Deterministic K=4 stage-2 AE trained from scratch with the successful v4 heatmap-freeze/proposal-local-scale recipe.",
+  "base_config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/balls.json",
+  "data_root": "/data2/users/lr4617/ddlp_minimal_equivariant/data/stage2_balls_hdf5",
+  "dataset_label": "stage2_balls",
+  "ds": "stage2_balls",
+  "n_kp_enc": 3,
+  "num_dynamic_objects": 4,
+  "n_active": 3,
+  "runs": [
+    {
+      "dataset": "stage2_balls",
+      "ds": "stage2_balls",
+      "variant": "ae_k4_stage2_rgb_burnin_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/stage2_deterministic_ae/stage2_balls/ae_k4_stage2_rgb_burnin_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/stage2_deterministic_ae/stage2_balls/ae_k4_stage2_rgb_burnin_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20/seed_0",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/stage2_deterministic_ae/stage2_balls/ae_k4_stage2_rgb_burnin_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20/seed_0/saves/stage1_native_best_lpips.pth"
+    }
+  ]
+}

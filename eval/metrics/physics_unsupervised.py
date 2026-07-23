@@ -12,6 +12,149 @@ def _pairwise_distances(q):
     return np.where(eye, np.inf, dist)
 
 
+def _safe_mean(values):
+    values = np.asarray(values, dtype=np.float64)
+    return float(np.nanmean(values)) if values.size and np.isfinite(values).any() else float("nan")
+
+
+def _safe_ratio(num, denom, eps=1.0e-8):
+    return float(float(num) / (float(denom) + eps))
+
+
+def compute_unsupervised_physics_episode_diagnostics(
+    pred_active_px,
+    *,
+    radius_px=4.0,
+    image_size=64,
+    contact_margin_px=1.0,
+    penetration_margin_px=0.5,
+    episode_indices=None,
+    late_start=None,
+    late_end=None,
+    eps=1.0e-8,
+):
+    """Compute target-free physics diagnostics separately for each episode."""
+    q = np.asarray(pred_active_px, dtype=np.float32)
+    if q.ndim != 4 or q.shape[-1] != 2:
+        raise ValueError(f"expected pred_active_px [E,T,N,2], got {q.shape}")
+    episodes, horizon = int(q.shape[0]), int(q.shape[1])
+    if episode_indices is None:
+        episode_indices = np.arange(episodes, dtype=np.int64)
+    episode_indices = np.asarray(episode_indices, dtype=np.int64)
+    if episode_indices.shape[0] != episodes:
+        raise ValueError(
+            f"episode_indices must have length {episodes}, got {episode_indices.shape}"
+        )
+    late_start = horizon // 2 if late_start is None else int(late_start)
+    late_start = max(0, min(late_start, horizon - 1))
+    late_end = horizon if late_end is None else int(late_end)
+    late_end = max(late_start + 1, min(late_end, horizon))
+
+    v = np.diff(q, axis=1)
+    a = np.diff(v, axis=1)
+    speed = np.linalg.norm(v, axis=-1)
+    accel_norm = np.linalg.norm(a, axis=-1)
+    accel_total = accel_norm.sum(axis=-1)
+    momentum = v.sum(axis=2)
+    kinetic = 0.5 * (speed ** 2).sum(axis=2)
+
+    pair_dist = _pairwise_distances(q)
+    ball_contact = pair_dist <= (2.0 * radius_px + contact_margin_px)
+    any_ball_contact = ball_contact.any(axis=(-2, -1))
+    overlap = pair_dist < (2.0 * radius_px - penetration_margin_px)
+    any_overlap = overlap.any(axis=(-2, -1))
+
+    lo = float(radius_px)
+    hi = float(image_size - 1 - radius_px)
+    wall_contact_obj = (
+        (q[..., 0] <= lo + contact_margin_px)
+        | (q[..., 0] >= hi - contact_margin_px)
+        | (q[..., 1] <= lo + contact_margin_px)
+        | (q[..., 1] >= hi - contact_margin_px)
+    )
+    any_wall_contact = wall_contact_obj.any(axis=-1)
+    out_of_bounds_obj = (
+        (q[..., 0] < lo - penetration_margin_px)
+        | (q[..., 0] > hi + penetration_margin_px)
+        | (q[..., 1] < lo - penetration_margin_px)
+        | (q[..., 1] > hi + penetration_margin_px)
+    )
+
+    contact_acc = any_ball_contact[:, 1:-1] | any_wall_contact[:, 1:-1]
+    free_acc = ~contact_acc
+    delta_p = np.linalg.norm(np.diff(momentum, axis=1), axis=-1)
+    speed_denom = speed[:, :-1].sum(axis=-1) + eps
+    momentum_step_drift = delta_p / speed_denom
+    delta_e = np.abs(np.diff(kinetic, axis=1))
+    kinetic_step_drift = delta_e / (np.abs(kinetic[:, :-1]) + eps)
+
+    rows = []
+    for e in range(episodes):
+        late_q = slice(late_start, late_end)
+        late_v = slice(min(late_start, speed.shape[1] - 1), min(late_end, speed.shape[1]))
+        late_a_start = min(max(late_start - 1, 0), max(accel_total.shape[1] - 1, 0))
+        late_a_end = min(max(late_end - 1, late_a_start + 1), accel_total.shape[1])
+        acc_slice = slice(late_a_start, late_a_end)
+        free_all = free_acc[e]
+        free_late = free_acc[e, acc_slice]
+
+        row = {
+            "episode_index": int(episode_indices[e]),
+            "physics_late_start": int(late_start),
+            "physics_late_end": int(late_end),
+            "physics_mean_speed": _safe_mean(speed[e]),
+            "physics_mean_speed_late": _safe_mean(speed[e, late_v]),
+            "physics_speed_initial": _safe_mean(speed[e, :1]),
+            "physics_speed_final": _safe_mean(speed[e, -1:]),
+            "physics_speed_final_over_initial": _safe_ratio(_safe_mean(speed[e, -1:]), _safe_mean(speed[e, :1])),
+            "physics_kinetic_energy_initial": _safe_mean(kinetic[e, :1]),
+            "physics_kinetic_energy_final": _safe_mean(kinetic[e, -1:]),
+            "physics_kinetic_energy_final_over_initial": _safe_ratio(_safe_mean(kinetic[e, -1:]), _safe_mean(kinetic[e, :1])),
+            "physics_kinetic_energy_late": _safe_mean(kinetic[e, late_v]),
+            "physics_overlap_rate": float(any_overlap[e].mean()),
+            "physics_overlap_rate_late": float(any_overlap[e, late_q].mean()),
+            "physics_out_of_bounds_rate": float(out_of_bounds_obj[e].any(axis=-1).mean()),
+            "physics_out_of_bounds_rate_late": float(out_of_bounds_obj[e, late_q].any(axis=-1).mean()),
+            "physics_ball_contact_rate": float(any_ball_contact[e].mean()),
+            "physics_wall_contact_rate": float(any_wall_contact[e].mean()),
+            "physics_min_pairwise_distance_late": _safe_mean(np.nanmin(pair_dist[e, late_q], axis=(-2, -1))),
+            "physics_finite_position_rate": float(np.isfinite(q[e]).all(axis=-1).mean()),
+            "physics_nonfinite_timestep_rate": float((~np.isfinite(q[e]).all(axis=(-1, -2))).mean()),
+        }
+        row["physics_free_flight_acceleration_norm"] = (
+            _safe_mean(accel_total[e][free_all])
+            if free_all.any()
+            else float("nan")
+        )
+        row["physics_free_flight_momentum_step_drift"] = (
+            _safe_mean(momentum_step_drift[e][free_all])
+            if free_all.any()
+            else float("nan")
+        )
+        row["physics_free_flight_kinetic_step_drift"] = (
+            _safe_mean(kinetic_step_drift[e][free_all])
+            if free_all.any()
+            else float("nan")
+        )
+        row["physics_free_flight_acceleration_norm_late"] = (
+            _safe_mean(accel_total[e, acc_slice][free_late])
+            if free_late.any()
+            else float("nan")
+        )
+        row["physics_free_flight_momentum_step_drift_late"] = (
+            _safe_mean(momentum_step_drift[e, acc_slice][free_late])
+            if free_late.any()
+            else float("nan")
+        )
+        row["physics_free_flight_kinetic_step_drift_late"] = (
+            _safe_mean(kinetic_step_drift[e, acc_slice][free_late])
+            if free_late.any()
+            else float("nan")
+        )
+        rows.append(row)
+    return rows
+
+
 def compute_unsupervised_physics_metrics(
     pred_active_px,
     *,

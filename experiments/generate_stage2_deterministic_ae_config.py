@@ -1,16 +1,26 @@
 #!/usr/bin/env python3
-"""Generate the deterministic K=4 stage-2 AE config from the v4 recipe."""
+"""Generate a deterministic stage-2 AE config from the v4 recipe."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import subprocess
 from copy import deepcopy
 from pathlib import Path
 
+import numpy as np
 
-VARIANT = (
-    "ae_k4_stage2_rgb_burnin_bg_proposal_local_head_scale_"
+# Keep compatibility with the h5py version used in the ddlp environment.
+if not hasattr(np, "float"):
+    np.float = float  # type: ignore[attr-defined]
+
+import h5py
+
+
+VARIANT_SUFFIX = (
+    "stage2_rgb_burnin_bg_proposal_local_head_scale_"
     "tracking_ramp_warmup_freeze_heatmap_warmup20"
 )
 
@@ -19,35 +29,114 @@ def _load_json(path: Path) -> dict:
     return json.loads(path.read_text())
 
 
+def _source_state(repo_dir: Path) -> dict:
+    revision = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    diff = subprocess.run(
+        ["git", "diff", "--binary", "HEAD"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    ).stdout
+    return {
+        "source_revision": revision,
+        "source_diff_sha256": hashlib.sha256(diff).hexdigest(),
+    }
+
+
+def _infer_num_dynamic_objects(data_root: Path) -> int | None:
+    train_file = data_root / "train.hdf5"
+    if not train_file.is_file():
+        return None
+    with h5py.File(train_file, "r") as h5:
+        if "num_dynamic_objects" in h5.attrs:
+            return int(h5.attrs["num_dynamic_objects"])
+        if "positions" in h5:
+            return int(h5["positions"].shape[2])
+    return None
+
+
 def generate(
     *,
     base_config: Path,
     config_root: Path,
     output_root: Path,
     data_root: Path,
+    dataset_label: str,
+    ds_name: str,
+    n_kp_enc: int,
+    num_dynamic_objects: int | None,
+    proposal_scale_head_init: float,
+    scale_min: float,
+    scale_max: float,
+    num_static_frames: int,
+    timestep_horizon: int,
+    cond_steps: int | None,
     seed: int,
+    attribute_mode: str = "fixed",
+    variant_name: str | None = None,
+    proposal_freeze_epoch: int = 20,
+    train_window_mode: str = "non_overlapping",
+    batch_size: int | None = None,
+    num_epochs: int | None = None,
 ) -> Path:
     base = _load_json(base_config)
-    stage1_dir = output_root / "stage2_balls" / VARIANT / f"seed_{seed}"
+    inferred_dynamic = _infer_num_dynamic_objects(data_root)
+    if num_dynamic_objects is None:
+        num_dynamic_objects = inferred_dynamic
+    if num_dynamic_objects is None:
+        num_dynamic_objects = n_kp_enc
+    num_dynamic_objects = int(num_dynamic_objects)
+    n_kp_enc = int(n_kp_enc)
+    active_slots = max(1, min(n_kp_enc, num_dynamic_objects))
+    if cond_steps is None:
+        cond_steps = int(timestep_horizon)
+    attribute_mode = str(attribute_mode).strip().lower()
+    if attribute_mode not in {"fixed", "framewise"}:
+        raise ValueError("attribute_mode must be 'fixed' or 'framewise'")
+    variant = (
+        str(variant_name).strip()
+        if variant_name is not None
+        else f"ae_k{n_kp_enc}_{VARIANT_SUFFIX}"
+    )
+    if not variant:
+        raise ValueError("variant_name cannot be empty")
+    stage1_dir = output_root / dataset_label / variant / f"seed_{seed}"
     config = deepcopy(base)
+    config.update(_source_state(Path(__file__).resolve().parents[1]))
     config.update(
         {
-            "ds": "stage2_balls",
+            "ds": ds_name,
             "root": str(data_root),
             "seed": int(seed),
-            "deterministic_ae_variant": VARIANT,
-            "run_prefix": f"_stage2_deterministic_{VARIANT}_seed{seed}",
+            "dataset_label": dataset_label,
+            "deterministic_ae_variant": variant,
+            "run_prefix": (
+                f"_{dataset_label}_deterministic_{variant}_seed{seed}"
+            ),
             "output_dir": str(stage1_dir),
+            "attribute_temporality": attribute_mode,
 
-            # Stage-2 has four dynamic objects and two static obstacles.
-            # Dynamic slots should model the moving objects only.
-            "n_kp_enc": 4,
-            "topk": 4,
-            "n_active": 4,
-            "stage2_n_active": 4,
+            # Keep a K-slot architecture while recording the number of
+            # dynamic targets in this particular stage-2 variant.  Static
+            # obstacles remain in the RGB frames and are handled through the
+            # background/environment pathway rather than dynamic slots.
+            "n_kp_enc": n_kp_enc,
+            "topk": n_kp_enc,
+            "n_active": active_slots,
+            "stage2_n_active": active_slots,
+            "num_dynamic_objects": num_dynamic_objects,
             "train_animation_horizon": 60,
             "validation_horizon": 100,
-            "validation_cond_steps": 10,
+            "validation_cond_steps": int(cond_steps),
+            "num_static_frames": int(num_static_frames),
+            "timestep_horizon": int(timestep_horizon),
+            "cond_steps": int(cond_steps),
 
             # Deterministic AE from scratch.
             "deterministic_model": True,
@@ -59,11 +148,11 @@ def generate(
             "pretrained_path": None,
             "checkpoint_load_mode": "resume",
 
-            # The v4 tracking/proposal recipe, adapted to K=4.
+            # The v4 tracking/proposal recipe at the requested slot count.
             "proposal_type": "full_image_heatmap",
             "proposal_selection_method": "variance_nms",
             "n_proposal_candidates": 16,
-            "proposal_freeze_epoch": 20,
+            "proposal_freeze_epoch": int(proposal_freeze_epoch),
             "proposal_freeze_target": "heatmap",
             "sequence_encoder_mode": "tracking",
             "offset_warmup_epochs": 20,
@@ -75,9 +164,10 @@ def generate(
             # Proposal-local scale with bounds adjusted for stage-2 object sizes.
             "use_scale": True,
             "scale_mode": "proposal_local_head",
-            "proposal_scale_head_init": 0.22,
-            "scale_min": 0.10,
-            "scale_max": 0.35,
+            "proposal_scale_head_init": float(proposal_scale_head_init),
+            "proposal_scale_residual_init": 0.0,
+            "scale_min": float(scale_min),
+            "scale_max": float(scale_max),
 
             # Static properties should be burn-in quantities, not future
             # averages.  Stage-2 has static obstacles, so use a per-video
@@ -96,30 +186,53 @@ def generate(
             "use_transparency": False,
             "composition_mode": "premult_alpha",
 
+            # Context is intentionally excluded from the controlled
+            # attribute-temporality comparison.
+            "proposal_context_mode": "none",
+            "proposal_context_validation": "strict",
+
             # Train on short non-overlapping windows from the 60-frame train
             # episodes. Validation episodes are 960 frames but the AE validation
             # path only consumes the configured window length.
             "dataset_kwargs": {
-                "train_window_mode": "non_overlapping",
+                "train_window_mode": str(train_window_mode),
             },
         }
     )
+    if attribute_mode == "framewise":
+        config.update(
+            {
+                "content_mode": "framewise_debug",
+                "background_mode": "framewise_debug",
+                "scale_mode": "proposal_local_head_framewise",
+            }
+        )
+    if batch_size is not None:
+        config["batch_size"] = int(batch_size)
+    if num_epochs is not None:
+        config["num_epochs"] = int(num_epochs)
 
-    config_path = config_root / "stage2_balls" / VARIANT / f"seed_{seed}.json"
+    config_path = config_root / dataset_label / variant / f"seed_{seed}.json"
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(json.dumps(config, indent=2) + "\n")
 
     registry = {
         "description": (
-            "Deterministic K=4 stage-2 AE trained from scratch with the "
+            f"Deterministic K={n_kp_enc} stage-2 AE trained from scratch with the "
             "successful v4 heatmap-freeze/proposal-local-scale recipe."
         ),
         "base_config": str(base_config),
         "data_root": str(data_root),
+        "dataset_label": dataset_label,
+        "ds": ds_name,
+        "n_kp_enc": n_kp_enc,
+        "num_dynamic_objects": num_dynamic_objects,
+        "n_active": active_slots,
         "runs": [
             {
-                "dataset": "stage2_balls",
-                "variant": VARIANT,
+                "dataset": dataset_label,
+                "ds": ds_name,
+                "variant": variant,
                 "seed": int(seed),
                 "config": str(config_path),
                 "stage1_dir": str(stage1_dir),
@@ -129,7 +242,10 @@ def generate(
             }
         ],
     }
-    registry_path = config_root / "run_registry.json"
+    registry_path = (
+        config_root / dataset_label / f"run_registry_{variant}.json"
+    )
+    registry_path.parent.mkdir(parents=True, exist_ok=True)
     registry_path.write_text(json.dumps(registry, indent=2) + "\n")
     print(config_path)
     return config_path
@@ -167,6 +283,49 @@ def main() -> None:
             "/data2/users/lr4617/ddlp_minimal_equivariant/data/stage2_balls_hdf5"
         ),
     )
+    parser.add_argument(
+        "--dataset-label",
+        default="stage2_balls",
+        help=(
+            "Label used only for config/output folder names. The loader "
+            "dataset remains --ds-name."
+        ),
+    )
+    parser.add_argument(
+        "--ds-name",
+        default="stage2_balls",
+        help="Dataset key passed to get_video_dataset().",
+    )
+    parser.add_argument("--n-kp-enc", type=int, default=4)
+    parser.add_argument(
+        "--num-dynamic-objects",
+        type=int,
+        default=None,
+        help=(
+            "Number of true dynamic objects. Defaults to train.hdf5 attrs "
+            "when available, otherwise n_kp_enc."
+        ),
+    )
+    parser.add_argument("--proposal-scale-head-init", type=float, default=0.22)
+    parser.add_argument("--scale-min", type=float, default=0.10)
+    parser.add_argument("--scale-max", type=float, default=0.35)
+    parser.add_argument("--num-static-frames", type=int, default=10)
+    parser.add_argument("--timestep-horizon", type=int, default=20)
+    parser.add_argument(
+        "--attribute-mode",
+        choices=["fixed", "framewise"],
+        default="fixed",
+    )
+    parser.add_argument("--variant-name", default=None)
+    parser.add_argument("--cond-steps", type=int, default=None)
+    parser.add_argument("--proposal-freeze-epoch", type=int, default=20)
+    parser.add_argument(
+        "--train-window-mode",
+        choices=["random", "non_overlapping", "sliding"],
+        default="non_overlapping",
+    )
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--num-epochs", type=int, default=None)
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
     generate(
@@ -174,7 +333,23 @@ def main() -> None:
         config_root=args.config_root.expanduser().resolve(),
         output_root=args.output_root.expanduser().resolve(),
         data_root=args.data_root.expanduser().resolve(),
+        dataset_label=args.dataset_label,
+        ds_name=args.ds_name,
+        n_kp_enc=args.n_kp_enc,
+        num_dynamic_objects=args.num_dynamic_objects,
+        proposal_scale_head_init=args.proposal_scale_head_init,
+        scale_min=args.scale_min,
+        scale_max=args.scale_max,
+        num_static_frames=args.num_static_frames,
+        timestep_horizon=args.timestep_horizon,
+        cond_steps=args.cond_steps,
         seed=args.seed,
+        attribute_mode=args.attribute_mode,
+        variant_name=args.variant_name,
+        proposal_freeze_epoch=args.proposal_freeze_epoch,
+        train_window_mode=args.train_window_mode,
+        batch_size=args.batch_size,
+        num_epochs=args.num_epochs,
     )
 
 
