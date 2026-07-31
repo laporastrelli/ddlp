@@ -4,9 +4,7 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import subprocess
 from copy import deepcopy
 from pathlib import Path
 
@@ -17,6 +15,11 @@ if not hasattr(np, "float"):
     np.float = float  # type: ignore[attr-defined]
 
 import h5py
+
+try:
+    from experiments.source_provenance import source_state
+except ModuleNotFoundError:
+    from source_provenance import source_state
 
 
 VARIANT_SUFFIX = (
@@ -30,23 +33,7 @@ def _load_json(path: Path) -> dict:
 
 
 def _source_state(repo_dir: Path) -> dict:
-    revision = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=repo_dir,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    diff = subprocess.run(
-        ["git", "diff", "--binary", "HEAD"],
-        cwd=repo_dir,
-        check=True,
-        capture_output=True,
-    ).stdout
-    return {
-        "source_revision": revision,
-        "source_diff_sha256": hashlib.sha256(diff).hexdigest(),
-    }
+    return source_state(repo_dir)
 
 
 def _infer_num_dynamic_objects(data_root: Path) -> int | None:
@@ -84,6 +71,11 @@ def generate(
     train_window_mode: str = "non_overlapping",
     batch_size: int | None = None,
     num_epochs: int | None = None,
+    train_window_stride: int | None = None,
+    source_revision: str | None = None,
+    source_diff_sha256: str | None = None,
+    resume_checkpoint: Path | None = None,
+    profile_name: str | None = None,
 ) -> Path:
     base = _load_json(base_config)
     inferred_dynamic = _infer_num_dynamic_objects(data_root)
@@ -106,9 +98,37 @@ def generate(
     )
     if not variant:
         raise ValueError("variant_name cannot be empty")
+    train_window_mode = str(train_window_mode).strip().lower()
+    if train_window_mode not in {
+        "random",
+        "non_overlapping",
+        "sliding",
+        "strided",
+    }:
+        raise ValueError(f"unsupported train_window_mode={train_window_mode!r}")
+    if train_window_stride is not None and int(train_window_stride) <= 0:
+        raise ValueError("train_window_stride must be positive")
+    if train_window_mode == "strided" and train_window_stride is None:
+        raise ValueError("strided windows require train_window_stride")
+    if (source_revision is None) != (source_diff_sha256 is None):
+        raise ValueError(
+            "source_revision and source_diff_sha256 must be supplied together"
+        )
+    if resume_checkpoint is not None:
+        resume_checkpoint = Path(resume_checkpoint).expanduser().resolve()
+        if not resume_checkpoint.is_file():
+            raise FileNotFoundError(resume_checkpoint)
     stage1_dir = output_root / dataset_label / variant / f"seed_{seed}"
     config = deepcopy(base)
-    config.update(_source_state(Path(__file__).resolve().parents[1]))
+    if source_revision is None:
+        config.update(_source_state(Path(__file__).resolve().parents[1]))
+    else:
+        config.update(
+            {
+                "source_revision": str(source_revision),
+                "source_diff_sha256": str(source_diff_sha256),
+            }
+        )
     config.update(
         {
             "ds": ds_name,
@@ -121,6 +141,7 @@ def generate(
             ),
             "output_dir": str(stage1_dir),
             "attribute_temporality": attribute_mode,
+            "ae_profile": profile_name,
 
             # Keep a K-slot architecture while recording the number of
             # dynamic targets in this particular stage-2 variant.  Static
@@ -144,8 +165,10 @@ def generate(
             "training_stage": "native_ddlp",
             "start_dyn_epoch": 0,
             "warmup_epoch": 0,
-            "load_model": False,
-            "pretrained_path": None,
+            "load_model": resume_checkpoint is not None,
+            "pretrained_path": (
+                str(resume_checkpoint) if resume_checkpoint is not None else None
+            ),
             "checkpoint_load_mode": "resume",
 
             # The v4 tracking/proposal recipe at the requested slot count.
@@ -195,10 +218,14 @@ def generate(
             # episodes. Validation episodes are 960 frames but the AE validation
             # path only consumes the configured window length.
             "dataset_kwargs": {
-                "train_window_mode": str(train_window_mode),
+                "train_window_mode": train_window_mode,
             },
         }
     )
+    if train_window_stride is not None:
+        config["dataset_kwargs"]["train_window_stride"] = int(
+            train_window_stride
+        )
     if attribute_mode == "framewise":
         config.update(
             {
@@ -321,11 +348,16 @@ def main() -> None:
     parser.add_argument("--proposal-freeze-epoch", type=int, default=20)
     parser.add_argument(
         "--train-window-mode",
-        choices=["random", "non_overlapping", "sliding"],
+        choices=["random", "non_overlapping", "sliding", "strided"],
         default="non_overlapping",
     )
+    parser.add_argument("--train-window-stride", type=int)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--num-epochs", type=int, default=None)
+    parser.add_argument("--source-revision")
+    parser.add_argument("--source-diff-sha256")
+    parser.add_argument("--resume-checkpoint", type=Path)
+    parser.add_argument("--profile-name")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
     generate(
@@ -348,8 +380,13 @@ def main() -> None:
         variant_name=args.variant_name,
         proposal_freeze_epoch=args.proposal_freeze_epoch,
         train_window_mode=args.train_window_mode,
+        train_window_stride=args.train_window_stride,
         batch_size=args.batch_size,
         num_epochs=args.num_epochs,
+        source_revision=args.source_revision,
+        source_diff_sha256=args.source_diff_sha256,
+        resume_checkpoint=args.resume_checkpoint,
+        profile_name=args.profile_name,
     )
 
 

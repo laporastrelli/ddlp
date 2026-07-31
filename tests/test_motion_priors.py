@@ -165,8 +165,13 @@ def test_generated_matrix_slot_counts_and_bound_default():
     if not registry_path.exists():
         return
     registry = json.loads(registry_path.read_text())
+    repo_root = Path(__file__).parents[1]
     for run in registry["runs"]:
-        config = json.loads(Path(run["config"]).read_text())
+        config_path = Path(run["config"])
+        if not config_path.exists() and "configs" in config_path.parts:
+            config_index = config_path.parts.index("configs")
+            config_path = repo_root.joinpath(*config_path.parts[config_index:])
+        config = json.loads(config_path.read_text())
         if run["dataset"] == "balls":
             expected = 3 if run["cell"] == "G" else 6
         else:

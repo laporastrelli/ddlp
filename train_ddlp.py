@@ -16,7 +16,6 @@ import torch.nn.functional as F
 from utils.loss_functions import calc_reconstruction_loss, VGGDistance
 from utils.latent_overshooting import (
     calc_position_latent_overshooting_kl,
-    latent_overshooting_weight_for_epoch,
     parse_latent_overshooting_horizons,
 )
 from torch.utils.data import DataLoader
@@ -31,8 +30,18 @@ from utils.util_func import plot_keypoints_on_image_batch, prepare_logdir, save_
     plot_bb_on_image_batch_from_z_scale_nms, plot_bb_on_image_batch_from_masks_nms, get_config
 from eval.eval_model import evaluate_validation_elbo_dyn, animate_trajectory_ddlp
 from eval.eval_gen_metrics import eval_ddlp_im_metric
+from utils.checkpoint_loading import (
+    classify_weights_only_compatibility,
+    filter_checkpoint_state_dict_for_weights_only as _filter_checkpoint_state_dict_for_weights_only,
+)
+from utils.stage1_schedule import (
+    dynamics_beta_for_epoch,
+    offset_scale_for_epoch,
+    parse_optional_epoch,
+    resolve_stage1_epoch_state,
+)
 from utils.model_config import (
-    proposal_context_indices_for_epoch,
+    object_dynamics_model_kwargs,
     proposal_context_log_message,
 )
 
@@ -41,86 +50,9 @@ torch.backends.cudnn.benchmark = False
 torch.backends.cudnn.deterministic = True
 
 
-def offset_scale_for_epoch(epoch, disabled_epochs=0, ramp_epochs=0):
-    disabled_epochs = max(0, int(disabled_epochs))
-    ramp_epochs = max(0, int(ramp_epochs))
-    if epoch < disabled_epochs:
-        return 0.0
-    if ramp_epochs <= 0:
-        return 1.0
-    return float(min(1.0, (epoch - disabled_epochs + 1) / ramp_epochs))
-
-
-def dynamics_beta_for_epoch(epoch, beta_max, start_epoch=0, ramp_epochs=0):
-    if epoch < int(start_epoch):
-        return 0.0
-    ramp_epochs = max(0, int(ramp_epochs))
-    if ramp_epochs == 0:
-        return float(beta_max)
-    progress = (float(epoch) - float(start_epoch)) / float(ramp_epochs)
-    return float(beta_max) * min(max(progress, 0.0), 1.0)
-
-
-def parse_optional_epoch(value, *, key):
-    if value is None:
-        return None
-    value = int(value)
-    if value < 0:
-        raise ValueError(f"{key} must be non-negative or null")
-    return value
-
-
-def _filter_checkpoint_state_dict_for_weights_only(
-    state_dict,
-    model,
-    *,
-    ignore_shape_mismatch=False,
-    exclude_prefixes=(),
-):
-    """Prepare a checkpoint state dict for architecture-changing warm starts.
-
-    ``checkpoint_load_mode='weights_only'`` is used both for ordinary
-    optimizer-reset resumes and for more surgical warm starts, for example
-    deterministic AE -> full VAE with a newly constructed dynamics module.
-    This helper keeps the historical behavior by default, while optionally
-    dropping tensors whose shapes no longer match the target model.
-    """
-    skipped_shape_mismatch = []
-    skipped_missing_target = []
-    if getattr(model, "uses_factorized_position_prior", False):
-        state_dict = {
-            key: value for key, value in state_dict.items()
-            if not key.startswith('dyn_module.')
-        }
-    if exclude_prefixes:
-        state_dict = {
-            key: value for key, value in state_dict.items()
-            if not key.startswith(tuple(exclude_prefixes))
-        }
-    if ignore_shape_mismatch:
-        target_state = model.state_dict()
-        filtered = {}
-        for key, value in state_dict.items():
-            if key not in target_state:
-                skipped_missing_target.append(
-                    {
-                        "key": key,
-                        "checkpoint_shape": tuple(value.shape),
-                    }
-                )
-                continue
-            if tuple(value.shape) == tuple(target_state[key].shape):
-                filtered[key] = value
-            else:
-                skipped_shape_mismatch.append(
-                    {
-                        "key": key,
-                        "checkpoint_shape": tuple(value.shape),
-                        "model_shape": tuple(target_state[key].shape),
-                    }
-                )
-        state_dict = filtered
-    return state_dict, skipped_shape_mismatch, skipped_missing_target
+def build_model_from_config(config):
+    """Build ObjectDynamicsDLP from the shared constructor contract."""
+    return ObjectDynamicsDLP(**object_dynamics_model_kwargs(config))
 
 
 def train_ddlp(
@@ -522,99 +454,7 @@ def train_ddlp(
     dataloader = DataLoader(dataset, shuffle=True, batch_size=batch_size, num_workers=4, pin_memory=True,
                             drop_last=True)
     # model
-    model = ObjectDynamicsDLP(cdim=ch, enc_channels=enc_channels, prior_channels=prior_channels,
-                              image_size=image_size, n_kp=n_kp, learned_feature_dim=learned_feature_dim,
-                              pad_mode=pad_mode, sigma=sigma,
-                              dropout=dropout, patch_size=patch_size, n_kp_enc=n_kp_enc,
-                              n_kp_prior=n_kp_prior, kp_range=kp_range, kp_activation=kp_activation,
-                              anchor_s=anchor_s, use_resblock=use_resblock,
-                              timestep_horizon=timestep_horizon, predict_delta=predict_delta,
-                              scale_std=scale_std, offset_std=offset_std, obj_on_alpha=obj_on_alpha,
-                              obj_on_beta=obj_on_beta, pint_layers=pint_layers, pint_heads=pint_heads,
-                              pint_dim=pint_dim, use_correlation_heatmaps=use_correlation_heatmaps,
-                              enable_enc_attn=enable_enc_attn, filtering_heuristic=filtering_heuristic,
-                              use_depth=use_depth, use_transparency=use_transparency, use_scale=use_scale,
-                              fixed_scale_value=fixed_scale_value, use_recentering=use_recentering,
-                              recenter_update_position=recenter_update_position,
-                              recenter_weight_mode=recenter_weight_mode,
-                              scale_mode=scale_mode,
-                              scale_decode_mode=scale_decode_mode,
-                              scale_moment_factor=scale_moment_factor,
-                              scale_moment_eps=scale_moment_eps,
-                              scale_moment_detach=scale_moment_detach,
-                              scale_min=scale_min,
-                              scale_max=scale_max,
-                              use_fg_derived_bg_mask=use_fg_derived_bg_mask,
-                              use_sequence_shared_bg=use_sequence_shared_bg,
-                              use_additive_composition=use_additive_composition,
-                              composition_mode=composition_mode, content_mode=content_mode,
-                              use_fixed_background=use_fixed_background, fixed_bg_value=fixed_bg_value,
-                              learn_fixed_background=learn_fixed_background,
-                              learn_fixed_RGB_background=learn_fixed_RGB_background,
-                              proposal_type=proposal_type,
-                              proposal_selection_method=proposal_selection_method,
-                              prior_proposal_selection_method=prior_proposal_selection_method,
-                              n_proposal_candidates=n_proposal_candidates,
-                              proposal_nms_iou_thresh=proposal_nms_iou_thresh,
-                              proposal_nms_box_size_px=proposal_nms_box_size_px,
-                              proposal_soft_tau=proposal_soft_tau,
-                              proposal_soft_sinkhorn_iters=proposal_soft_sinkhorn_iters,
-                              proposal_entmax_alpha=proposal_entmax_alpha,
-                              proposal_entmax_tau=proposal_entmax_tau,
-                              proposal_soft_nms_gamma=proposal_soft_nms_gamma,
-                              proposal_soft_nms_sigma_px=proposal_soft_nms_sigma_px,
-                              proposal_slot_attention_iters=proposal_slot_attention_iters,
-                              proposal_slot_attention_dim=proposal_slot_attention_dim,
-                              proposal_slot_attention_tau=proposal_slot_attention_tau,
-                              proposal_slot_attention_use_position=proposal_slot_attention_use_position,
-                              proposal_slot_attention_use_variance=proposal_slot_attention_use_variance,
-                              proposal_slot_attention_use_score=proposal_slot_attention_use_score,
-                              proposal_heatmap_temperature=proposal_heatmap_temperature,
-                              proposal_backbone=proposal_backbone,
-                              proposal_scale_head_init=proposal_scale_head_init,
-                              proposal_scale_residual_init=proposal_scale_residual_init,
-                              proposal_entropy_loss_weight=proposal_entropy_loss_weight,
-                              proposal_diversity_loss_weight=proposal_diversity_loss_weight,
-                              proposal_mask_activation=proposal_mask_activation,
-                              proposal_min_mass=proposal_min_mass,
-                              proposal_min_mass_loss_weight=proposal_min_mass_loss_weight,
-                              proposal_area_loss_weight=proposal_area_loss_weight,
-                              proposal_overlap_loss_weight=proposal_overlap_loss_weight,
-                              dynamics_prior_type=dynamics_prior_type,
-                              dynamics_temporal_relative_bias=dynamics_temporal_relative_bias,
-                              dynamics_particle_index_bias=dynamics_particle_index_bias,
-                              dynamics_relation_dim=dynamics_relation_dim,
-                              dynamics_max_delta=dynamics_max_delta,
-                              posterior_position_mode=posterior_position_mode,
-                              posterior_logvar_parameterization=posterior_logvar_parameterization,
-                              posterior_std_min_px=posterior_std_min_px,
-                              posterior_std_init_px=posterior_std_init_px,
-                              posterior_std_max_px=posterior_std_max_px,
-                              tracking_position_source=tracking_position_source,
-                              dataset_name=ds,
-                              position_prior_type=position_prior_type,
-                              dynamics_dt=dynamics_dt,
-                              dynamics_relation_aggregation=dynamics_relation_aggregation,
-                              dynamics_acceleration_bound_enabled=dynamics_acceleration_bound_enabled,
-                              dynamics_max_acceleration_px=dynamics_max_acceleration_px,
-                              dynamics_environment_enabled=dynamics_environment_enabled,
-                              dynamics_environment_grid_size=dynamics_environment_grid_size,
-                              velocity_smoother_type=velocity_smoother_type,
-                              velocity_smoother_mode=velocity_smoother_mode,
-                              velocity_smoother_d_model=velocity_smoother_d_model,
-                              velocity_smoother_d_state=velocity_smoother_d_state,
-                              velocity_smoother_n_layers=velocity_smoother_n_layers,
-                              velocity_smoother_dropout=velocity_smoother_dropout,
-                              velocity_smoother_residual_init=velocity_smoother_residual_init,
-                              velocity_smoother_fir_window=velocity_smoother_fir_window,
-                              collision_transition_mode=collision_transition_mode,
-                              collision_bounded_residual_use_eta=collision_bounded_residual_use_eta,
-                              collision_bounded_residual_eta_mode=collision_bounded_residual_eta_mode,
-                              collision_bounded_residual_eta_min_px=collision_bounded_residual_eta_min_px,
-                              collision_bounded_residual_eta_max_px=collision_bounded_residual_eta_max_px,
-                              collision_bounded_residual_eta_init_px=collision_bounded_residual_eta_init_px,
-                              position_bound_loss_weight=position_bound_loss_weight,
-                              attribute_prior_type=attribute_prior_type).to(device)
+    model = build_model_from_config(config).to(device)
     print(model.info())
     if use_bg_shuffle:
         print(f"background shuffle enabled: prob={bg_shuffle_prob}, start_epoch={bg_shuffle_start_epoch}")
@@ -671,20 +511,15 @@ def train_ddlp(
                     )
                 )
                 incompatible = model.load_state_dict(state_dict, strict=False)
-                allowed_missing_prefixes = (
-                    'position_dyn_module.',
-                    'dyn_module.',
-                    'attribute_dyn_module.',
-                ) + checkpoint_exclude_prefixes
-                unexpected_missing = [
-                    key for key in incompatible.missing_keys
-                    if not key.startswith(allowed_missing_prefixes)
-                ]
-                if unexpected_missing or incompatible.unexpected_keys:
+                compatibility = classify_weights_only_compatibility(
+                    incompatible,
+                    allowed_missing_prefixes=checkpoint_exclude_prefixes,
+                )
+                if not compatibility.compatible:
                     raise ValueError(
                         "Unexpected checkpoint incompatibility in weights-only mode. "
-                        f"missing={unexpected_missing}, "
-                        f"unexpected={incompatible.unexpected_keys}"
+                        f"missing={compatibility.unexpected_missing_keys}, "
+                        f"unexpected={compatibility.unexpected_keys}"
                     )
                 if reset_posterior_logvar_on_load:
                     model.reset_position_logvar_outputs()
@@ -815,17 +650,17 @@ def train_ddlp(
     ).strip().lower() not in {'', 'none', 'off', 'false', 'disabled', 'legacy', 'first_frame'}
     for epoch in range(train_start_epoch, num_epochs):
         model.train()
-        proposal_context_indices = proposal_context_indices_for_epoch(
-            config, epoch, sequence_length=timestep_horizon + 1
+        epoch_state = resolve_stage1_epoch_state(
+            config,
+            epoch,
+            sequence_length=timestep_horizon + 1,
         )
+        proposal_context_indices = epoch_state.proposal_context_indices
         proposal_context_aggregate = config.get('proposal_context_aggregate', 'pool_nms')
         proposal_context_scale_source = config.get(
             'proposal_context_scale_source', 'selected_context'
         )
-        proposal_freeze_active = (
-            proposal_freeze_epoch is not None
-            and epoch >= proposal_freeze_epoch
-        )
+        proposal_freeze_active = epoch_state.proposal_freeze_active
         if proposal_freeze_epoch is not None:
             freeze_status = model.set_proposal_freeze(
                 freeze=proposal_freeze_active,
@@ -864,37 +699,10 @@ def train_ddlp(
             x_full = batch[0].to(device) # get video of size [batch_size, seq_len, ch, h, w]
             x = x_full[:, :timestep_horizon + 1].contiguous()
             x_prior = x  # the input image to the prior is the same as the posterior
-            if posterior_stochastic_start_epoch is None:
-                deterministic_this_epoch = deterministic_model
-            else:
-                deterministic_this_epoch = (
-                    epoch < posterior_stochastic_start_epoch
-                )
-            noisy = (
-                noisy_warmup_enabled
-                and
-                (not deterministic_this_epoch)
-                and (epoch < (warmup_epoch + 1))
-            )
-            if sequence_encoder_mode == 'tracking':
-                use_tracking_encoder = True
-            elif sequence_encoder_mode == 'framewise':
-                use_tracking_encoder = False
-            else:
-                # legacy behavior ties tracking to start_dyn_epoch
-                use_tracking_encoder = (epoch >= start_epoch)
-            offset_scale = offset_scale_for_epoch(
-                epoch, disabled_epochs=offset_warmup_epochs,
-                ramp_epochs=offset_warmup_ramp_epochs
-            )
-            if offset_warmup_force_framewise:
-                if epoch < offset_warmup_epochs:
-                    use_tracking_encoder = False
-                elif (
-                    offset_warmup_force_framewise_during_ramp
-                    and offset_scale < 1.0
-                ):
-                    use_tracking_encoder = False
+            deterministic_this_epoch = epoch_state.deterministic
+            noisy = epoch_state.noisy
+            use_tracking_encoder = epoch_state.use_tracking_encoder
+            offset_scale = epoch_state.offset_scale
 
             if proposal_context_configured:
                 proposal_context_message = proposal_context_log_message(
@@ -908,19 +716,8 @@ def train_ddlp(
                     log_line(log_dir, proposal_context_message + "\n")
                     proposal_context_last_message = proposal_context_message
 
-            if dynamics_mode == 'none':
-                run_dynamics = False
-            elif dynamics_mode in ('always', 'on', 'true'):
-                run_dynamics = True
-            else:
-                # scheduled + legacy default
-                run_dynamics = (epoch >= start_epoch)
-            beta_dyn_epoch = dynamics_beta_for_epoch(
-                epoch,
-                beta_dyn,
-                start_epoch=start_epoch,
-                ramp_epochs=beta_dyn_ramp_epochs,
-            )
+            run_dynamics = epoch_state.run_dynamics
+            beta_dyn_epoch = epoch_state.beta_dyn
 
             apply_bg_shuffle = (
                 use_bg_shuffle and
@@ -931,7 +728,7 @@ def train_ddlp(
             
             # iteration-wise forward pass
             model_output = model(x, x_prior=x_prior, deterministic=deterministic_this_epoch,
-                                 warmup=(epoch < warmup_epoch), noisy=noisy, bg_masks_from_fg=False,
+                                 warmup=epoch_state.warmup_active, noisy=noisy, bg_masks_from_fg=False,
                                  forward_dyn=run_dynamics, train_enc_prior=train_enc_prior,
                                  num_static_frames=num_static_frames, apply_bg_shuffle=apply_bg_shuffle,
                                  use_tracking_encoder=use_tracking_encoder, run_dynamics=run_dynamics,
@@ -946,7 +743,7 @@ def train_ddlp(
                 discount = discount.clamp(0.0, 1.0)
                 iteration += 1
 
-                all_losses = model.calc_elbo(x, model_output, warmup=(epoch < warmup_epoch), beta_kl=beta_kl,
+                all_losses = model.calc_elbo(x, model_output, warmup=epoch_state.warmup_active, beta_kl=beta_kl,
                                              beta_dyn=beta_dyn_epoch, beta_rec=beta_rec, kl_balance=kl_balance,
                                              dynamic_discount=discount, recon_loss_type=recon_loss_type,
                                              recon_loss_func=recon_loss_func, beta_dyn_rec=beta_dyn_rec,
@@ -955,7 +752,7 @@ def train_ddlp(
                 discount_factor = 0.0
                 discount = discount_factor * torch.ones(size=(timestep_horizon,), device=x.device)
 
-                all_losses = model.calc_elbo_static(x, model_output, warmup=(epoch < warmup_epoch),
+                all_losses = model.calc_elbo_static(x, model_output, warmup=epoch_state.warmup_active,
                                                     beta_kl=beta_kl,
                                                     beta_dyn=beta_dyn, beta_rec=beta_rec, kl_balance=kl_balance,
                                                     dynamic_discount=discount, recon_loss_type=recon_loss_type,
@@ -966,24 +763,15 @@ def train_ddlp(
                 (), device=x.device, dtype=all_losses['loss'].dtype
             )
             if latent_overshooting_enabled and run_dynamics:
-                latent_overshooting_weight = latent_overshooting_weight_for_epoch(
-                    epoch,
-                    start_dyn_epoch=start_epoch,
-                    latent_overshooting_start_epoch=(
-                        latent_overshooting_start_epoch
-                    ),
-                    latent_overshooting_ramp_epochs=(
-                        latent_overshooting_ramp_epochs
-                    ),
-                    latent_overshooting_beta=latent_overshooting_beta,
-                    beta_dyn_effective=beta_dyn_epoch,
+                latent_overshooting_weight = (
+                    epoch_state.latent_overshooting_weight
                 )
                 if latent_overshooting_weight > 0.0:
                     extended_output = model(
                         x_full,
                         x_prior=x_full,
                         deterministic=deterministic_this_epoch,
-                        warmup=(epoch < warmup_epoch),
+                        warmup=epoch_state.warmup_active,
                         noisy=noisy,
                         bg_masks_from_fg=False,
                         forward_dyn=False,

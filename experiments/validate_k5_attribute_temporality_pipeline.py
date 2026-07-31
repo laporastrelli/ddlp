@@ -7,6 +7,21 @@ import argparse
 import json
 from pathlib import Path
 
+try:
+    from experiments.attribute_temporality_ae_profiles import (
+        AEProfile,
+        get_profile,
+        normalize_attribute_mode,
+        validate_dataset_files,
+    )
+except ModuleNotFoundError:
+    from attribute_temporality_ae_profiles import (
+        AEProfile,
+        get_profile,
+        normalize_attribute_mode,
+        validate_dataset_files,
+    )
+
 
 AE_IDENTITY_KEYS = {
     "attribute_temporality",
@@ -53,6 +68,129 @@ def _require(config: dict, expected: dict, label: str) -> None:
             for key, (actual, expected_value) in mismatches.items()
         )
         raise ValueError(f"{label} contract mismatch: {details}")
+
+
+def validate_profile_config(
+    config_path: Path,
+    profile_name: str,
+    attribute_mode: str,
+    *,
+    data_root: Path | None = None,
+    check_dataset: bool = True,
+) -> dict:
+    profile = get_profile(profile_name)
+    attribute_mode = normalize_attribute_mode(attribute_mode)
+    config = _load(config_path)
+    common = {
+        "ae_profile": profile.name,
+        "ds": profile.ds_name,
+        "dataset_label": profile.dataset_label,
+        "n_kp_enc": profile.n_kp_enc,
+        "topk": profile.n_kp_enc,
+        "n_active": profile.num_dynamic_objects,
+        "stage2_n_active": profile.num_dynamic_objects,
+        "num_dynamic_objects": profile.num_dynamic_objects,
+        "batch_size": profile.batch_size,
+        "num_epochs": 150,
+        "num_static_frames": profile.num_static_frames,
+        "timestep_horizon": profile.timestep_horizon,
+        "cond_steps": profile.timestep_horizon,
+        "validation_cond_steps": profile.timestep_horizon,
+        "deterministic_model": True,
+        "dynamics_mode": "none",
+        "proposal_type": "full_image_heatmap",
+        "proposal_selection_method": "variance_nms",
+        "n_proposal_candidates": 16,
+        "proposal_freeze_epoch": 30,
+        "proposal_freeze_target": "heatmap",
+        "sequence_encoder_mode": "tracking",
+        "offset_warmup_epochs": 20,
+        "offset_warmup_ramp_epochs": 5,
+        "offset_warmup_force_framewise": True,
+        "offset_warmup_force_framewise_during_ramp": False,
+        "proposal_scale_head_init": profile.proposal_scale_head_init,
+        "proposal_scale_residual_init": 0.0,
+        "scale_min": profile.scale_min,
+        "scale_max": profile.scale_max,
+        "proposal_context_mode": "none",
+        "proposal_context_validation": "strict",
+        "use_depth": False,
+        "use_transparency": False,
+        "composition_mode": "premult_alpha",
+    }
+    _require(config, common, f"{profile.name} {attribute_mode} AE")
+    expected_windows = {
+        "train_window_mode": profile.train_window_mode,
+        "train_window_stride": profile.train_window_stride,
+    }
+    if config.get("dataset_kwargs") != expected_windows:
+        raise ValueError(
+            f"{profile.name} window contract mismatch: "
+            f"{config.get('dataset_kwargs')!r} != {expected_windows!r}"
+        )
+    temporality = {
+        "fixed": {
+            "attribute_temporality": "fixed",
+            "content_mode": "burnin_mean",
+            "background_mode": "burnin_mean",
+            "scale_mode": "proposal_local_head",
+        },
+        "framewise": {
+            "attribute_temporality": "framewise",
+            "content_mode": "framewise_debug",
+            "background_mode": "framewise_debug",
+            "scale_mode": "proposal_local_head_framewise",
+        },
+    }
+    _require(config, temporality[attribute_mode], f"{attribute_mode} AE")
+    if not config.get("source_revision"):
+        raise ValueError("generated config is missing source_revision")
+    if not config.get("source_diff_sha256"):
+        raise ValueError("generated config is missing source_diff_sha256")
+    if config.get("load_model"):
+        if config.get("checkpoint_load_mode") != "resume":
+            raise ValueError("AE resume must use checkpoint_load_mode='resume'")
+        checkpoint = Path(str(config.get("pretrained_path", "")))
+        if not checkpoint.is_file():
+            raise FileNotFoundError(checkpoint)
+    elif config.get("pretrained_path") is not None:
+        raise ValueError("fresh AE config must not set pretrained_path")
+
+    resolved_data_root = (
+        Path(data_root).expanduser().resolve()
+        if data_root is not None
+        else Path(config["root"]).expanduser().resolve()
+    )
+    if Path(config["root"]).expanduser().resolve() != resolved_data_root:
+        raise ValueError(
+            f"config root {config['root']} does not match {resolved_data_root}"
+        )
+    if check_dataset:
+        _validate_dataset(profile, resolved_data_root)
+    return config
+
+
+def _validate_dataset(profile: AEProfile, data_root: Path) -> None:
+    import h5py
+
+    validate_dataset_files(profile, data_root)
+    for split in profile.required_splits:
+        path = data_root / f"{split}.hdf5"
+        with h5py.File(path, "r") as h5:
+            if "imgs" not in h5:
+                raise ValueError(f"{path} has no imgs dataset")
+            if int(h5["imgs"].shape[1]) < profile.input_frames:
+                raise ValueError(
+                    f"{path} has {h5['imgs'].shape[1]} frames; "
+                    f"{profile.input_frames} are required"
+                )
+            if "positions" in h5 and int(h5["positions"].shape[2]) != (
+                profile.num_dynamic_objects
+            ):
+                raise ValueError(
+                    f"{path} has {h5['positions'].shape[2]} dynamic objects; "
+                    f"expected {profile.num_dynamic_objects}"
+                )
 
 
 def validate_ae_pair(fixed_path: Path, framewise_path: Path) -> tuple[dict, dict]:
@@ -190,7 +328,10 @@ def validate_checkpoint(
     import torch
 
     from eval.eval_full_rollout_mse import build_model
-    from train_ddlp import _filter_checkpoint_state_dict_for_weights_only
+    from utils.checkpoint_loading import (
+        classify_weights_only_compatibility,
+        filter_checkpoint_state_dict_for_weights_only,
+    )
 
     checkpoint = torch.load(checkpoint_path, map_location="cpu")
     state_dict = (
@@ -205,7 +346,7 @@ def validate_checkpoint(
         model = build_model(config, torch.device("cpu"))
         exclusions = tuple(config["checkpoint_exclude_prefixes"])
         filtered, shape_skips, target_skips = (
-            _filter_checkpoint_state_dict_for_weights_only(
+            filter_checkpoint_state_dict_for_weights_only(
                 state_dict,
                 model,
                 ignore_shape_mismatch=False,
@@ -218,27 +359,58 @@ def validate_checkpoint(
                 f"shape={shape_skips}, target={target_skips}"
             )
         incompatible = model.load_state_dict(filtered, strict=False)
-        unexpected_missing = [
-            key
-            for key in incompatible.missing_keys
-            if not key.startswith(exclusions)
-        ]
-        if unexpected_missing or incompatible.unexpected_keys:
+        compatibility = classify_weights_only_compatibility(
+            incompatible,
+            allowed_missing_prefixes=exclusions,
+        )
+        if not compatibility.compatible:
             raise ValueError(
-                f"{label} warmstart incompatibility: missing={unexpected_missing}, "
-                f"unexpected={incompatible.unexpected_keys}"
+                f"{label} warmstart incompatibility: "
+                f"missing={compatibility.unexpected_missing_keys}, "
+                f"unexpected={compatibility.unexpected_keys}"
             )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fixed-config", type=Path, required=True)
-    parser.add_argument("--framewise-config", type=Path, required=True)
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--profile", choices=["stage2_k5", "balls_k3"])
+    parser.add_argument("--attribute-mode", choices=["fixed", "framewise"])
+    parser.add_argument("--data-root", type=Path)
+    parser.add_argument("--skip-dataset-preflight", action="store_true")
+    parser.add_argument("--fixed-config", type=Path)
+    parser.add_argument("--framewise-config", type=Path)
     parser.add_argument("--a-config", type=Path)
     parser.add_argument("--b-config", type=Path)
     parser.add_argument("--checkpoint", type=Path)
     args = parser.parse_args()
 
+    if args.config is not None:
+        if args.profile is None or args.attribute_mode is None:
+            raise ValueError(
+                "--config requires --profile and --attribute-mode"
+            )
+        if args.fixed_config is not None or args.framewise_config is not None:
+            raise ValueError(
+                "--config cannot be combined with the legacy AE-pair options"
+            )
+        validate_profile_config(
+            args.config.expanduser().resolve(),
+            args.profile,
+            args.attribute_mode,
+            data_root=args.data_root,
+            check_dataset=not args.skip_dataset_preflight,
+        )
+        print(
+            f"{args.profile} {args.attribute_mode} AE validation passed"
+        )
+        return
+
+    if args.fixed_config is None or args.framewise_config is None:
+        raise ValueError(
+            "supply --config/--profile/--attribute-mode or both "
+            "--fixed-config and --framewise-config"
+        )
     fixed, framewise = validate_ae_pair(
         args.fixed_config.resolve(), args.framewise_config.resolve()
     )
