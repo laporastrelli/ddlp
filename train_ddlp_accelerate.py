@@ -1043,6 +1043,15 @@ def train_ddlp(
                     f'{model_output["scale_temporal_var_decode"].detach().item():.6f}\n'
                 )
             log_str += f'depth max: {mu_depth.max()}, depth min: {mu_depth.min()}\n'
+        dynamics_diagnostics = model_output.get(
+            "dynamics_diagnostics", {}
+        )
+        if "pair_attention_bias_abs_mean" in dynamics_diagnostics:
+            log_str += (
+                "pair attention bias |mean|/max: "
+                f'{dynamics_diagnostics["pair_attention_bias_abs_mean"].detach().item():.6f} / '
+                f'{dynamics_diagnostics["pair_attention_bias_abs_max"].detach().item():.6f}\n'
+            )
         if eval_im_metrics:
             log_str += f'val lpips (freq: {eval_epoch_freq}): {val_lpips:.3f},' \
                        f' best: {best_val_lpips:.3f} @ epoch: {best_val_lpips_epoch}\n'

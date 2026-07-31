@@ -242,6 +242,25 @@ def train_ddlp(
     dynamics_environment_grid_size = int(
         config.get('dynamics_environment_grid_size', 8)
     )
+    dynamics_pair_bias_hidden_dim = int(
+        config.get('dynamics_pair_bias_hidden_dim', 64)
+    )
+    dynamics_pair_bias_symmetric = bool(
+        config.get('dynamics_pair_bias_symmetric', True)
+    )
+    dynamics_pair_bias_max_abs = float(
+        config.get('dynamics_pair_bias_max_abs', 1.0)
+    )
+    dynamics_pair_bias_num_layers = int(
+        config.get('dynamics_pair_bias_num_layers', 2)
+    )
+    dynamics_pair_bias_detach_static = bool(
+        config.get('dynamics_pair_bias_detach_static', True)
+    )
+    dynamics_pair_bias_content_norm = config.get(
+        'dynamics_pair_bias_content_norm',
+        'layernorm',
+    )
     velocity_smoother_type = config.get('velocity_smoother_type', 'none')
     velocity_smoother_mode = config.get(
         'velocity_smoother_mode',
@@ -528,7 +547,9 @@ def train_ddlp(
                               dropout=dropout, patch_size=patch_size, n_kp_enc=n_kp_enc,
                               n_kp_prior=n_kp_prior, kp_range=kp_range, kp_activation=kp_activation,
                               anchor_s=anchor_s, use_resblock=use_resblock,
-                              timestep_horizon=timestep_horizon, predict_delta=predict_delta,
+                              timestep_horizon=timestep_horizon,
+                              num_static_frames=num_static_frames,
+                              predict_delta=predict_delta,
                               scale_std=scale_std, offset_std=offset_std, obj_on_alpha=obj_on_alpha,
                               obj_on_beta=obj_on_beta, pint_layers=pint_layers, pint_heads=pint_heads,
                               pint_dim=pint_dim, use_correlation_heatmaps=use_correlation_heatmaps,
@@ -600,6 +621,12 @@ def train_ddlp(
                               dynamics_max_acceleration_px=dynamics_max_acceleration_px,
                               dynamics_environment_enabled=dynamics_environment_enabled,
                               dynamics_environment_grid_size=dynamics_environment_grid_size,
+                              dynamics_pair_bias_hidden_dim=dynamics_pair_bias_hidden_dim,
+                              dynamics_pair_bias_symmetric=dynamics_pair_bias_symmetric,
+                              dynamics_pair_bias_max_abs=dynamics_pair_bias_max_abs,
+                              dynamics_pair_bias_num_layers=dynamics_pair_bias_num_layers,
+                              dynamics_pair_bias_detach_static=dynamics_pair_bias_detach_static,
+                              dynamics_pair_bias_content_norm=dynamics_pair_bias_content_norm,
                               velocity_smoother_type=velocity_smoother_type,
                               velocity_smoother_mode=velocity_smoother_mode,
                               velocity_smoother_d_model=velocity_smoother_d_model,
@@ -1194,6 +1221,15 @@ def train_ddlp(
                     f'{model_output["scale_temporal_var_decode"].detach().item():.6f}\n'
                 )
             log_str += f'depth max: {mu_depth.max()}, depth min: {mu_depth.min()}\n'
+        dynamics_diagnostics = model_output.get(
+            "dynamics_diagnostics", {}
+        )
+        if "pair_attention_bias_abs_mean" in dynamics_diagnostics:
+            log_str += (
+                "pair attention bias |mean|/max: "
+                f'{dynamics_diagnostics["pair_attention_bias_abs_mean"].detach().item():.6f} / '
+                f'{dynamics_diagnostics["pair_attention_bias_abs_max"].detach().item():.6f}\n'
+            )
         if eval_im_metrics:
             log_str += f'val lpips (freq: {eval_epoch_freq}): {val_lpips:.3f},' \
                        f' best: {best_val_lpips:.3f} @ epoch: {best_val_lpips_epoch}\n'

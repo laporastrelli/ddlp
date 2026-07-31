@@ -4,6 +4,11 @@ from .base import MotionPriorOutput, PositionMotionPrior
 from .absolute import (
     AbsolutePositionTransformerPrior,
     PositionOnlyNativeDeltaPrior,
+    ScaleContentPairBiasNativeDeltaPrior,
+    ScaleContentConditionedNativeDeltaPrior,
+    ScaleConditionedNativeDeltaPrior,
+    ScalePairBiasNativeDeltaPrior,
+    StaticPairAttentionBias,
 )
 from .collision import FreeCollisionPositionPrior
 from .factory import build_position_prior, resolve_position_prior_type
@@ -20,6 +25,11 @@ __all__ = [
     "PositionMotionPrior",
     "AbsolutePositionTransformerPrior",
     "PositionOnlyNativeDeltaPrior",
+    "ScaleContentPairBiasNativeDeltaPrior",
+    "ScaleContentConditionedNativeDeltaPrior",
+    "ScaleConditionedNativeDeltaPrior",
+    "ScalePairBiasNativeDeltaPrior",
+    "StaticPairAttentionBias",
     "GenericLongRangeAccelerationTransformerPrior",
     "FreeCollisionPositionPrior",
     "IdentityVelocitySmoother",

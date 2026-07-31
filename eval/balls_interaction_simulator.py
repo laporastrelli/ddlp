@@ -286,6 +286,7 @@ class BallsInteractionSimulator:
         layers: np.ndarray | None = None,
         present: np.ndarray | None = None,
         render: bool = True,
+        return_events: bool = False,
     ) -> dict[str, np.ndarray]:
         """Simulate a rollout initialized from a dataset state.
 
@@ -361,20 +362,47 @@ class BallsInteractionSimulator:
 
         positions = np.zeros((num_steps, num_objects, 2), dtype=np.float64)
         velocities = np.zeros_like(positions)
+        wall_bounce_substeps = None
+        object_collision_substeps = None
+        if return_events:
+            num_transitions = max(0, num_steps - 1)
+            num_substeps = int(self.updates_per_second)
+            wall_bounce_substeps = np.zeros(
+                (num_transitions, num_substeps, num_objects, 2),
+                dtype=bool,
+            )
+            object_collision_substeps = np.zeros(
+                (num_transitions, num_substeps, num_objects, num_objects),
+                dtype=bool,
+            )
         x = positions_t.copy()
         v = velocities_t.copy()
         positions[0] = x
         velocities[0] = v
 
         for timestep in range(1, num_steps):
-            for _ in range(int(self.updates_per_second)):
+            transition_index = timestep - 1
+            for substep in range(int(self.updates_per_second)):
                 size_t = sizes[timestep, :, np.newaxis]
 
                 x_attempt = x + eps * v
                 indices = x_attempt - size_t < 0
+                v_before = v.copy() if return_events else None
                 v[indices] = np.abs(v[indices])
+                if return_events:
+                    wall_bounce_substeps[
+                        transition_index,
+                        substep,
+                    ] |= indices & np.not_equal(v, v_before)
+
                 indices = x_attempt + size_t > bounds
+                v_before = v.copy() if return_events else None
                 v[indices] = -1 * np.abs(v[indices])
+                if return_events:
+                    wall_bounce_substeps[
+                        transition_index,
+                        substep,
+                    ] |= indices & np.not_equal(v, v_before)
 
                 x_attempt = x + eps * v
                 if self.interaction:
@@ -392,14 +420,33 @@ class BallsInteractionSimulator:
                                 present[timestep, i],
                                 present[timestep, j],
                             ):
-                                v[i], v[j] = update_speed(
+                                v_i_before = v[i].copy()
+                                v_j_before = v[j].copy()
+                                v_i_after, v_j_after = update_speed(
                                     x_attempt[i],
                                     x_attempt[j],
-                                    v[i],
-                                    v[j],
+                                    v_i_before,
+                                    v_j_before,
                                     masses[timestep, i],
                                     masses[timestep, j],
                                 )
+                                v[i], v[j] = v_i_after, v_j_after
+                                if return_events and (
+                                    np.any(np.not_equal(v_i_after, v_i_before))
+                                    or np.any(np.not_equal(v_j_after, v_j_before))
+                                ):
+                                    object_collision_substeps[
+                                        transition_index,
+                                        substep,
+                                        i,
+                                        j,
+                                    ] = True
+                                    object_collision_substeps[
+                                        transition_index,
+                                        substep,
+                                        j,
+                                        i,
+                                    ] = True
                 x = x + eps * v
 
             positions[timestep] = x.copy()
@@ -415,6 +462,25 @@ class BallsInteractionSimulator:
             "layers": layers,
             "present": present,
         }
+        if return_events:
+            wall_bounce_by_transition = wall_bounce_substeps.any(axis=(1, 3))
+            object_collision_by_transition = object_collision_substeps.any(
+                axis=(1, 3)
+            )
+            output.update(
+                {
+                    "wall_bounce_substeps": wall_bounce_substeps,
+                    "object_collision_substeps": object_collision_substeps,
+                    "wall_bounce_by_transition": wall_bounce_by_transition,
+                    "object_collision_by_transition": (
+                        object_collision_by_transition
+                    ),
+                    "event_affected_by_transition": (
+                        wall_bounce_by_transition
+                        | object_collision_by_transition
+                    ),
+                }
+            )
         if render:
             frames, in_camera, ids = render_frames(
                 positions=positions,

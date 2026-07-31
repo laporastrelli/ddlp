@@ -2,9 +2,12 @@
 """Stage 2: prior-only open-loop rollout training for DDLP."""
 
 import argparse
+import hashlib
 import json
+import math
 import os
 import random
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -40,8 +43,89 @@ def _active_horizon(epoch, num_epochs, horizons):
     return horizons[index]
 
 
-def _checkpoint_state(model, optimizer, scheduler, epoch, source, metrics):
-    return {
+def _sha256_file(path, chunk_size=8 * 1024 * 1024):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _snapshot_checkpoint(source, destination):
+    source = Path(source).expanduser().resolve()
+    destination = Path(destination).expanduser().resolve()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    source_before = source.stat()
+    temporary = destination.with_name(f".{destination.name}.tmp-{os.getpid()}")
+    try:
+        shutil.copy2(str(source), str(temporary))
+        source_after = source.stat()
+        if (
+            source_before.st_size != source_after.st_size
+            or source_before.st_mtime_ns != source_after.st_mtime_ns
+        ):
+            raise RuntimeError(
+                "Stage-1 checkpoint changed while it was being snapshotted: "
+                f"{source}"
+            )
+        os.replace(str(temporary), str(destination))
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return _sha256_file(destination)
+
+
+def _payload_epoch(payload):
+    if isinstance(payload, dict) and "epoch" in payload:
+        return int(payload["epoch"])
+    return None
+
+
+def _parameter_l2_norm(parameters):
+    total = 0.0
+    with torch.no_grad():
+        for parameter in parameters:
+            total += parameter.detach().float().square().sum().item()
+    return math.sqrt(total)
+
+
+def _gradient_l2_norm(parameters):
+    total = 0.0
+    with torch.no_grad():
+        for parameter in parameters:
+            if parameter.grad is None:
+                continue
+            total += parameter.grad.detach().float().square().sum().item()
+    return math.sqrt(total)
+
+
+def _clone_parameters(parameters):
+    return [parameter.detach().clone() for parameter in parameters]
+
+
+def _update_l2_norm(parameters, initial_values):
+    total = 0.0
+    with torch.no_grad():
+        for parameter, initial in zip(parameters, initial_values):
+            total += (
+                parameter.detach().float() - initial.float()
+            ).square().sum().item()
+    return math.sqrt(total)
+
+
+def _checkpoint_state(
+    model,
+    optimizer,
+    scheduler,
+    epoch,
+    source,
+    metrics,
+    source_metadata=None,
+):
+    state = {
         "model_state_dict": model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
         "scheduler_state_dict": scheduler.state_dict(),
@@ -50,6 +134,17 @@ def _checkpoint_state(model, optimizer, scheduler, epoch, source, metrics):
         "stage1_checkpoint": str(source),
         "metrics": metrics,
     }
+    if source_metadata:
+        state.update(
+            {
+                "stage1_checkpoint_original": source_metadata.get(
+                    "original_path"
+                ),
+                "stage1_checkpoint_sha256": source_metadata.get("sha256"),
+                "stage1_checkpoint_epoch": source_metadata.get("epoch"),
+            }
+        )
+    return state
 
 
 def _is_finite_number(value):
@@ -61,6 +156,10 @@ def _is_finite_number(value):
 
 def _horizon_checkpoint_name(horizon, kind):
     return f"stage2_rollout_h{int(horizon):03d}_{kind}.pth"
+
+
+def _epoch_checkpoint_name(horizon, epoch):
+    return f"stage2_rollout_h{int(horizon):03d}_epoch{int(epoch):03d}.pth"
 
 
 def _normalise_train_modules(value):
@@ -389,7 +488,7 @@ def train_prior_rollout(config_path, stage1_checkpoint=None, output_dir=None, ov
     config["stage2_train_modules"] = _normalise_train_modules(
         config.get("stage2_train_modules", "all_prior")
     )
-    seed = int(config.get("seed", 0))
+    seed = int(config.get("stage2_run_seed", config.get("seed", 0)))
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -403,28 +502,63 @@ def train_prior_rollout(config_path, stage1_checkpoint=None, output_dir=None, ov
         if "cuda" not in device_name or torch.cuda.is_available()
         else "cpu"
     )
-    source = Path(
+    source_input = Path(
         stage1_checkpoint
         or config.get("stage2_source_checkpoint")
         or config.get("pretrained_path")
         or ""
     ).expanduser().resolve()
-    if not source.is_file():
+    if not source_input.is_file():
         raise FileNotFoundError(
             "Stage 2 requires a Stage 1 checkpoint; not found: "
-            f"{source}"
+            f"{source_input}"
         )
     output = Path(
         output_dir
         or config.get("stage2_output_dir")
-        or source.parent.parent / "stage2_rollout"
+        or source_input.parent.parent / "stage2_rollout"
     ).expanduser().resolve()
+    fail_if_output_exists = bool(
+        config.get("stage2_fail_if_output_exists", False)
+    )
+    if fail_if_output_exists and output.exists():
+        raise FileExistsError(
+            "Refusing to reuse an existing Stage-2 output directory: "
+            f"{output}"
+        )
     save_dir = output / "saves"
     save_dir.mkdir(parents=True, exist_ok=True)
 
     horizons = _parse_horizons(
         config.get("stage2_rollout_horizons", [7, 15, 30, 50])
     )
+    require_single_horizon = bool(
+        config.get("stage2_require_single_horizon", False)
+    )
+    if require_single_horizon and len(horizons) != 1:
+        raise ValueError(
+            "Independent Stage-2 runs require exactly one rollout horizon; "
+            f"got {horizons}"
+        )
+    validate_before_training = bool(
+        config.get("stage2_validate_before_training", False)
+    )
+    save_every_epoch = bool(config.get("stage2_save_every_epoch", False))
+    disable_global_best = bool(
+        config.get("stage2_disable_global_best", False)
+    )
+    snapshot_source = bool(config.get("stage2_source_snapshot", False))
+
+    source_origin = Path(
+        config.get("stage2_source_origin") or source_input
+    ).expanduser().resolve()
+    if snapshot_source:
+        source = output / "source" / "source_stage1.pth"
+        source_sha256 = _snapshot_checkpoint(source_input, source)
+    else:
+        source = source_input
+        source_sha256 = _sha256_file(source)
+
     cond_steps = int(config.get("cond_steps", 10))
     max_sequence_length = cond_steps + max(horizons)
     num_epochs = int(config.get("stage2_num_epochs", 50))
@@ -460,6 +594,7 @@ def train_prior_rollout(config_path, stage1_checkpoint=None, output_dir=None, ov
         num_workers=num_workers,
         pin_memory=True,
         drop_last=True,
+        generator=torch.Generator().manual_seed(seed),
     )
     validation_loader = DataLoader(
         validation_dataset,
@@ -472,6 +607,17 @@ def train_prior_rollout(config_path, stage1_checkpoint=None, output_dir=None, ov
 
     model = build_model(config, device)
     checkpoint = torch.load(str(source), map_location=device)
+    source_metadata = {
+        "original_path": str(source_origin),
+        "input_path": str(source_input),
+        "snapshot_path": str(source) if snapshot_source else None,
+        "sha256": source_sha256,
+        "epoch": _payload_epoch(checkpoint),
+    }
+    source_manifest_path = output / "source" / "source_manifest.json"
+    source_manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    with source_manifest_path.open("w") as handle:
+        json.dump(source_metadata, handle, indent=2)
     state_dict = (
         checkpoint["model_state_dict"]
         if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint
@@ -479,6 +625,14 @@ def train_prior_rollout(config_path, stage1_checkpoint=None, output_dir=None, ov
     )
     model.load_state_dict(state_dict)
     resume_checkpoint = config.get("stage2_resume_checkpoint")
+    require_fresh_optimizer = bool(
+        config.get("stage2_require_fresh_optimizer", False)
+    )
+    if require_fresh_optimizer and resume_checkpoint:
+        raise ValueError(
+            "Independent Stage-2 training requires a fresh optimizer, but "
+            f"stage2_resume_checkpoint={resume_checkpoint!r} was configured"
+        )
     resume_payload = None
     resume_epoch = None
     if resume_checkpoint:
@@ -550,6 +704,17 @@ def train_prior_rollout(config_path, stage1_checkpoint=None, output_dir=None, ov
             "stage2_resume_checkpoint": str(resume_checkpoint)
             if resume_checkpoint
             else None,
+            "stage2_require_fresh_optimizer": require_fresh_optimizer,
+            "stage2_run_seed": seed,
+            "stage2_require_single_horizon": require_single_horizon,
+            "stage2_validate_before_training": validate_before_training,
+            "stage2_save_every_epoch": save_every_epoch,
+            "stage2_disable_global_best": disable_global_best,
+            "stage2_source_snapshot": snapshot_source,
+            "stage2_source_checkpoint_original": str(source_origin),
+            "stage2_source_checkpoint_input": str(source_input),
+            "stage2_source_checkpoint_sha256": source_sha256,
+            "stage2_source_checkpoint_epoch": source_metadata["epoch"],
         }
     )
     with (output / "hparams.json").open("w") as handle:
@@ -600,13 +765,92 @@ def train_prior_rollout(config_path, stage1_checkpoint=None, output_dir=None, ov
         )
         return model
 
+    if (
+        validate_before_training
+        and resume_epoch is None
+        and not history
+    ):
+        initial_horizon = _active_horizon(0, num_epochs, horizons)
+        initial_validation, initial_curve, initial_components = _validate(
+            model,
+            validation_loader,
+            device,
+            cond_steps,
+            initial_horizon,
+            max_validation_batches,
+            config,
+        )
+        initial_parameter_norm = _parameter_l2_norm(parameters)
+        initial_metrics = {
+            "epoch": -1,
+            "checkpoint_kind": "init",
+            "horizon": initial_horizon,
+            "horizon_entry": True,
+            "horizon_checkpoint_tag": f"h{int(initial_horizon):03d}",
+            "stage2_loss_mode": config["stage2_loss_mode"],
+            "stage2_run_seed": seed,
+            "learning_rate": float(optimizer.param_groups[0]["lr"]),
+            "gradient_norm_before_clipping": None,
+            "gradient_norm_after_clipping": None,
+            "parameter_norm": initial_parameter_norm,
+            "update_norm": 0.0,
+            "update_to_parameter_norm": 0.0,
+            "train_rollout_loss": None,
+            "validation_rollout_loss": initial_validation,
+            "train_rollout_mse": None,
+            "validation_rollout_mse": initial_validation,
+            "validation_mse_by_predicted_timestep": initial_curve,
+            "source_checkpoint_sha256": source_sha256,
+        }
+        initial_metrics.update(initial_components)
+        history.append(initial_metrics)
+        initial_state = _checkpoint_state(
+            model,
+            optimizer,
+            scheduler,
+            -1,
+            source,
+            initial_metrics,
+            source_metadata=source_metadata,
+        )
+        torch.save(
+            initial_state,
+            save_dir / _horizon_checkpoint_name(
+                initial_horizon, "init"
+            ),
+        )
+        if _is_finite_number(initial_validation):
+            best_validation_by_horizon[int(initial_horizon)] = float(
+                initial_validation
+            )
+            best_validation = float(initial_validation)
+            torch.save(
+                initial_state,
+                save_dir / _horizon_checkpoint_name(
+                    initial_horizon, "best"
+                ),
+            )
+            if not disable_global_best:
+                torch.save(
+                    initial_state,
+                    save_dir / "stage2_rollout_best.pth",
+                )
+        seen_horizons.add(int(initial_horizon))
+        with history_path.open("w") as handle:
+            json.dump(history, handle, indent=2)
+        print(json.dumps(initial_metrics, indent=2))
+
     for epoch in range(start_epoch, num_epochs):
         horizon = _active_horizon(epoch, num_epochs, horizons)
         horizon_entry = int(horizon) not in seen_horizons
         model.eval()
         for module in trainable_modules:
             module.train()
+        initial_parameters = _clone_parameters(parameters)
+        initial_parameter_norm = _parameter_l2_norm(parameters)
         epoch_losses = []
+        gradient_norms_before = []
+        gradient_norms_after = []
         progress = tqdm(
             train_loader,
             desc=f"stage2 epoch={epoch} horizon={horizon}",
@@ -627,7 +871,11 @@ def train_prior_rollout(config_path, stage1_checkpoint=None, output_dir=None, ov
                 config,
             )
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(parameters, clip_grad)
+            gradient_before = torch.nn.utils.clip_grad_norm_(
+                parameters, clip_grad
+            )
+            gradient_norms_before.append(float(gradient_before))
+            gradient_norms_after.append(_gradient_l2_norm(parameters))
             optimizer.step()
             epoch_losses.append(loss.detach())
             progress.set_postfix(loss=float(loss.detach()))
@@ -643,28 +891,59 @@ def train_prior_rollout(config_path, stage1_checkpoint=None, output_dir=None, ov
             max_validation_batches,
             config,
         )
+        parameter_norm = _parameter_l2_norm(parameters)
+        update_norm = _update_l2_norm(parameters, initial_parameters)
+        del initial_parameters
+        train_loss = torch.stack(epoch_losses).mean().item()
         metrics = {
             "epoch": epoch,
+            "checkpoint_kind": "epoch",
             "horizon": horizon,
             "horizon_entry": horizon_entry,
             "horizon_checkpoint_tag": f"h{int(horizon):03d}",
             "stage2_loss_mode": config["stage2_loss_mode"],
-            "train_rollout_loss": torch.stack(epoch_losses).mean().item(),
+            "stage2_run_seed": seed,
+            "learning_rate": float(optimizer.param_groups[0]["lr"]),
+            "gradient_norm_before_clipping": float(
+                np.mean(gradient_norms_before)
+            ),
+            "gradient_norm_after_clipping": float(
+                np.mean(gradient_norms_after)
+            ),
+            "parameter_norm": parameter_norm,
+            "update_norm": update_norm,
+            "update_to_parameter_norm": (
+                update_norm / max(initial_parameter_norm, 1e-12)
+            ),
+            "train_rollout_loss": train_loss,
             "validation_rollout_loss": validation_loss,
-            "train_rollout_mse": torch.stack(epoch_losses).mean().item(),
+            "train_rollout_mse": train_loss,
             "validation_rollout_mse": validation_loss,
             "validation_mse_by_predicted_timestep": validation_curve,
+            "source_checkpoint_sha256": source_sha256,
         }
         metrics.update(validation_components)
         history.append(metrics)
         state = _checkpoint_state(
-            model, optimizer, scheduler, epoch, source, metrics
+            model,
+            optimizer,
+            scheduler,
+            epoch,
+            source,
+            metrics,
+            source_metadata=source_metadata,
         )
-        torch.save(state, save_dir / "stage2_rollout_last.pth")
+        if not require_single_horizon:
+            torch.save(state, save_dir / "stage2_rollout_last.pth")
         torch.save(
             state,
             save_dir / _horizon_checkpoint_name(horizon, "last"),
         )
+        if save_every_epoch:
+            torch.save(
+                state,
+                save_dir / _epoch_checkpoint_name(horizon, epoch),
+            )
         if horizon_entry:
             torch.save(
                 state,
@@ -682,7 +961,11 @@ def train_prior_rollout(config_path, stage1_checkpoint=None, output_dir=None, ov
                 state,
                 save_dir / _horizon_checkpoint_name(horizon, "best"),
             )
-        if _is_finite_number(validation_loss) and validation_loss < best_validation:
+        if (
+            not disable_global_best
+            and _is_finite_number(validation_loss)
+            and validation_loss < best_validation
+        ):
             best_validation = validation_loss
             torch.save(state, save_dir / "stage2_rollout_best.pth")
         seen_horizons.add(int(horizon))
@@ -714,6 +997,50 @@ def main():
     parser.add_argument("--latent-active-weight", type=float)
     parser.add_argument("--latent-all-weight", type=float)
     parser.add_argument("--slot-nms-distance-px", type=float)
+    parser.add_argument(
+        "--run-seed",
+        type=int,
+        help="Stage-2 data-order/optimization seed without changing Stage-1 weights.",
+    )
+    parser.add_argument(
+        "--require-single-horizon",
+        action="store_true",
+        help="Fail unless --rollout-horizons contains exactly one value.",
+    )
+    parser.add_argument(
+        "--validate-before-training",
+        action="store_true",
+        help="Validate and save an immutable hNNN_init checkpoint before any update.",
+    )
+    parser.add_argument(
+        "--save-every-epoch",
+        action="store_true",
+        help="Save immutable hNNN_epochEEE checkpoints in addition to best/last.",
+    )
+    parser.add_argument(
+        "--source-snapshot",
+        action="store_true",
+        help="Atomically copy the Stage-1 source into the output and load only that copy.",
+    )
+    parser.add_argument(
+        "--source-origin",
+        help="Original Stage-1 path to retain when --stage1-checkpoint is a suite snapshot.",
+    )
+    parser.add_argument(
+        "--fail-if-output-exists",
+        action="store_true",
+        help="Refuse to start when the requested output directory already exists.",
+    )
+    parser.add_argument(
+        "--disable-global-best",
+        action="store_true",
+        help="Do not write stage2_rollout_best.pth; use horizon-specific best files.",
+    )
+    parser.add_argument(
+        "--require-fresh-optimizer",
+        action="store_true",
+        help="Fail if a Stage-2 resume checkpoint would restore optimizer state.",
+    )
     parser.add_argument(
         "--train-modules",
         choices=["all_prior", "position_only", "attribute_only"],
@@ -755,6 +1082,25 @@ def main():
         "stage2_latent_active_weight": args.latent_active_weight,
         "stage2_latent_all_weight": args.latent_all_weight,
         "stage2_slot_nms_distance_px": args.slot_nms_distance_px,
+        "stage2_run_seed": args.run_seed,
+        "stage2_require_single_horizon": (
+            args.require_single_horizon or None
+        ),
+        "stage2_validate_before_training": (
+            args.validate_before_training or None
+        ),
+        "stage2_save_every_epoch": args.save_every_epoch or None,
+        "stage2_source_snapshot": args.source_snapshot or None,
+        "stage2_source_origin": args.source_origin,
+        "stage2_fail_if_output_exists": (
+            args.fail_if_output_exists or None
+        ),
+        "stage2_disable_global_best": (
+            args.disable_global_best or None
+        ),
+        "stage2_require_fresh_optimizer": (
+            args.require_fresh_optimizer or None
+        ),
         "stage2_train_modules": args.train_modules,
         "stage2_require_factorized_position_prior": (
             args.require_factorized_position_prior or None

@@ -7,6 +7,7 @@ import argparse
 import csv
 import json
 import math
+import sys
 from collections import defaultdict
 from pathlib import Path
 
@@ -17,9 +18,29 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.lines import Line2D
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from eval.metrics.perturbation_correlations import (
+    direct_frame_rmse,
+    direct_position_rmse,
+    error_curve_correlations,
+    frame_error_curves,
+    position_error_curves,
+)
+
 
 DEFAULT_EVAL_DIR = Path("outputs/matrix_a_g/balls/perturbation_amplification")
 DEFAULT_CELLS = ["A", "B", "G_v4_warmstart"]
+PRIMARY_MODES = ["position_only", "momentum_only", "position_velocity"]
+STATE_SUBSETS = ["all", "free_flight", "collision_conditioned"]
+PLOT_MODE_CHOICES = [
+    "position_velocity",
+    "position_only",
+    "momentum_only",
+    "norm_matched_random",
+]
 
 
 def parse_args() -> argparse.Namespace:
@@ -29,13 +50,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--main-mode",
         default="position_velocity",
-        choices=["position_velocity", "position_only", "norm_matched_random"],
+        choices=PLOT_MODE_CHOICES,
     )
     parser.add_argument(
         "--plot-modes",
         nargs="+",
-        default=["position_velocity", "position_only"],
-        choices=["position_velocity", "position_only", "norm_matched_random"],
+        default=PRIMARY_MODES,
+        choices=PLOT_MODE_CHOICES,
         help=(
             "Perturbation modes for which to save the full diagnostic plot "
             "family. The main mode keeps the unsuffixed legacy filenames."
@@ -114,15 +135,27 @@ def _ratio(numerator: float, denominator: float, eps: float = 1.0e-12) -> float:
     return float(numerator / max(float(denominator), eps))
 
 
-def _aggregate(rows: list[dict[str, str]]) -> tuple[list[dict[str, object]], list[str]]:
+def _aggregate(
+    rows: list[dict[str, str]],
+    *,
+    state_subset: str | None = None,
+) -> tuple[list[dict[str, object]], list[str]]:
+    if state_subset is not None and state_subset not in STATE_SUBSETS:
+        raise ValueError(f"Unknown state subset: {state_subset}")
+    selected_rows = rows
+    if state_subset not in {None, "all"}:
+        selected_rows = [
+            row for row in rows if row.get("state_stratum") == state_subset
+        ]
+    if not selected_rows:
+        return [], []
     metric_keys = [
         key
-        for key in rows[0].keys()
-        if key not in {"cell", "perturbation_source", "anchor", "mode"}
-        and key not in {"episode_row", "episode_index", "num_steps"}
+        for key in selected_rows[0].keys()
+        if key.startswith(("learned_", "sim_", "avoidable_"))
     ]
     groups: dict[tuple[str, str, str, str], list[dict[str, str]]] = defaultdict(list)
-    for row in rows:
+    for row in selected_rows:
         source = row.get("perturbation_source", "gt_residual")
         groups[(row["cell"], source, row["anchor"], row["mode"])].append(row)
 
@@ -137,6 +170,8 @@ def _aggregate(rows: list[dict[str, str]]) -> tuple[list[dict[str, object]], lis
             "num_episodes": len(group),
             "num_steps_mean": _finite_mean([_to_float(row["num_steps"]) for row in group]),
         }
+        if state_subset is not None:
+            agg["state_subset"] = state_subset
         for metric in metric_keys:
             values = [_to_float(row[metric]) for row in group]
             agg[f"{metric}_mean"] = _finite_mean(values)
@@ -522,6 +557,433 @@ def _plot_position_mse_over_common_window(
     return outputs
 
 
+def _state_subset_mask(
+    episode_rows: np.ndarray,
+    *,
+    cell: str,
+    anchor: int,
+    state_subset: str,
+    strata_lookup: dict[tuple[str, int, int], str],
+) -> np.ndarray:
+    episode_rows = np.asarray(episode_rows, dtype=np.int64)
+    if state_subset == "all":
+        return np.ones(episode_rows.shape[0], dtype=bool)
+    labels = []
+    for episode_row in episode_rows:
+        key = (cell, int(anchor), int(episode_row))
+        if key not in strata_lookup:
+            raise KeyError(
+                "Missing anchor state stratum for "
+                f"cell={cell}, anchor={anchor}, episode_row={episode_row}"
+            )
+        labels.append(strata_lookup[key])
+    return np.asarray(labels) == state_subset
+
+
+def _nan_correlation_bundle() -> dict[str, float | int]:
+    return {
+        "episode_score_correlation": math.nan,
+        "episode_score_valid_count": 0,
+        "mean_within_episode_temporal_correlation": math.nan,
+        "within_episode_valid_count": 0,
+        "population_mean_curve_correlation": math.nan,
+        "num_episodes": 0,
+        "num_steps": 0,
+    }
+
+
+def _prefixed(
+    prefix: str,
+    values: dict[str, object],
+) -> dict[str, object]:
+    return {f"{prefix}_{key}": value for key, value in values.items()}
+
+
+def _compute_correlations(
+    *,
+    eval_dir: Path,
+    inputs_dir: Path,
+    cells: list[str],
+    perturbation_source: str,
+    modes: list[str],
+    anchors: list[int],
+    state_subsets: list[str],
+    strata_rows: list[dict[str, str]],
+) -> list[dict[str, object]]:
+    strata_lookup = {
+        (row["cell"], int(row["anchor"]), int(row["episode_row"])): row[
+            "state_stratum"
+        ]
+        for row in strata_rows
+    }
+    output = []
+    for cell in cells:
+        residual_path = inputs_dir / f"{cell}_residuals.npz"
+        if not residual_path.is_file():
+            raise FileNotFoundError(residual_path)
+        with np.load(residual_path, allow_pickle=False) as residuals:
+            learned_positions_all = residuals["pred_q_px_xy"]
+            gt_positions_all = residuals["gt_q_px_xy"]
+            learned_frames_all = residuals["pred_frames_hwc_uint8"]
+            gt_frames_all = residuals["gt_frames_hwc_uint8"]
+
+            for mode in modes:
+                for anchor in anchors:
+                    mode_dir = (
+                        eval_dir
+                        / f"model={cell}"
+                        / f"source={perturbation_source}"
+                        / f"anchor_{anchor:03d}"
+                        / mode
+                    )
+                    states_path = mode_dir / "simulated_states.npz"
+                    frames_path = mode_dir / "simulated_frames.npz"
+                    if not states_path.is_file():
+                        raise FileNotFoundError(states_path)
+                    if not frames_path.is_file():
+                        raise FileNotFoundError(
+                            f"{frames_path} is required for frame correlations"
+                        )
+                    with np.load(states_path, allow_pickle=False) as states:
+                        episode_rows = states["episode_rows"].astype(np.int64)
+                        simulated_positions = states["positions"].astype(
+                            np.float64,
+                            copy=False,
+                        )
+                    with np.load(frames_path, allow_pickle=False) as frames:
+                        frame_episode_rows = frames["episode_rows"].astype(
+                            np.int64
+                        )
+                        if not np.array_equal(
+                            episode_rows,
+                            frame_episode_rows,
+                        ):
+                            raise ValueError(
+                                "State/frame episode rows differ for "
+                                f"{cell}/{mode}/anchor={anchor}"
+                            )
+                        simulated_frames = frames["frames"]
+
+                    num_steps = int(simulated_positions.shape[1])
+                    stop = int(anchor) + num_steps
+                    learned_positions = learned_positions_all[
+                        episode_rows,
+                        anchor:stop,
+                    ]
+                    gt_positions = gt_positions_all[
+                        episode_rows,
+                        anchor:stop,
+                    ]
+                    learned_frames = learned_frames_all[
+                        episode_rows,
+                        anchor:stop,
+                    ]
+                    gt_frames = gt_frames_all[
+                        episode_rows,
+                        anchor:stop,
+                    ]
+
+                    for state_subset in state_subsets:
+                        mask = _state_subset_mask(
+                            episode_rows,
+                            cell=cell,
+                            anchor=anchor,
+                            state_subset=state_subset,
+                            strata_lookup=strata_lookup,
+                        )
+                        row = {
+                            "cell": cell,
+                            "perturbation_source": perturbation_source,
+                            "mode": mode,
+                            "state_subset": state_subset,
+                            "anchor": int(anchor),
+                            "num_episodes": int(mask.sum()),
+                            "num_steps": num_steps,
+                        }
+                        if not mask.any():
+                            row.update(
+                                _prefixed(
+                                    "position",
+                                    _nan_correlation_bundle(),
+                                )
+                            )
+                            row["position_direct_learned_simulator_rmse_px"] = (
+                                math.nan
+                            )
+                            row.update(
+                                _prefixed(
+                                    "frame",
+                                    _nan_correlation_bundle(),
+                                )
+                            )
+                            row[
+                                "frame_direct_learned_simulator_rmse_normalized"
+                            ] = math.nan
+                            output.append(row)
+                            continue
+
+                        learned_position_subset = learned_positions[mask]
+                        simulated_position_subset = simulated_positions[mask]
+                        gt_position_subset = gt_positions[mask]
+                        position_bundle = error_curve_correlations(
+                            position_error_curves(
+                                learned_position_subset,
+                                gt_position_subset,
+                            ),
+                            position_error_curves(
+                                simulated_position_subset,
+                                gt_position_subset,
+                            ),
+                        )
+                        row.update(_prefixed("position", position_bundle))
+                        row[
+                            "position_direct_learned_simulator_rmse_px"
+                        ] = direct_position_rmse(
+                            learned_position_subset,
+                            simulated_position_subset,
+                        )
+
+                        learned_frame_subset = learned_frames[mask]
+                        simulated_frame_subset = simulated_frames[mask]
+                        gt_frame_subset = gt_frames[mask]
+                        frame_bundle = error_curve_correlations(
+                            frame_error_curves(
+                                learned_frame_subset,
+                                gt_frame_subset,
+                            ),
+                            frame_error_curves(
+                                simulated_frame_subset,
+                                gt_frame_subset,
+                            ),
+                        )
+                        row.update(_prefixed("frame", frame_bundle))
+                        row[
+                            "frame_direct_learned_simulator_rmse_normalized"
+                        ] = direct_frame_rmse(
+                            learned_frame_subset,
+                            simulated_frame_subset,
+                        )
+                        output.append(row)
+    return output
+
+
+def _plot_correlations(
+    *,
+    output_dir: Path,
+    comparison_name: str,
+    cells: list[str],
+    rows: list[dict[str, object]],
+    mode: str,
+    state_subset: str,
+    metric_kind: str,
+) -> Path:
+    selected = [
+        row
+        for row in rows
+        if row["mode"] == mode and row["state_subset"] == state_subset
+    ]
+    anchors = _anchors(selected)
+    specs = [
+        ("episode_score_correlation", "episode score"),
+        (
+            "mean_within_episode_temporal_correlation",
+            "within episode",
+        ),
+        ("population_mean_curve_correlation", "population mean"),
+    ]
+    fig, axes = plt.subplots(1, 3, figsize=(13.0, 4.0), sharey=True)
+    for axis, (suffix, title) in zip(axes, specs):
+        for cell in cells:
+            lookup = {
+                int(row["anchor"]): row
+                for row in selected
+                if row["cell"] == cell
+            }
+            values = [
+                _to_float(
+                    lookup.get(anchor, {}).get(f"{metric_kind}_{suffix}")
+                )
+                for anchor in anchors
+            ]
+            axis.plot(anchors, values, marker="o", label=cell)
+        axis.axhline(0.0, color="black", linewidth=0.8, alpha=0.3)
+        axis.set_title(title)
+        axis.set_xlabel("anchor timestep h")
+        axis.set_ylim(-1.05, 1.05)
+        axis.grid(True, alpha=0.3)
+    axes[0].set_ylabel("Pearson correlation")
+    axes[-1].legend(fontsize=8)
+    fig.suptitle(
+        f"{metric_kind.capitalize()} error correlations "
+        f"({_display_token(mode)}, {_display_token(state_subset)})"
+    )
+    fig.tight_layout()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    out = output_dir / (
+        f"{comparison_name}_{_filename_token(mode)}_"
+        f"{metric_kind}_correlations.png"
+    )
+    fig.savefig(out, dpi=160)
+    plt.close(fig)
+    return out
+
+
+def _write_correlation_markdown(
+    path: Path,
+    rows: list[dict[str, object]],
+) -> None:
+    lines = ["# Perturbation-Amplification Correlations\n"]
+    for state_subset in STATE_SUBSETS:
+        lines.append(f"## {_display_token(state_subset).title()}\n")
+        for mode in PRIMARY_MODES:
+            selected = [
+                row
+                for row in rows
+                if row["state_subset"] == state_subset and row["mode"] == mode
+            ]
+            if not selected:
+                continue
+            lines.append(f"### {_display_token(mode).title()}\n")
+            table_rows = []
+            for row in sorted(
+                selected,
+                key=lambda item: (item["cell"], int(item["anchor"])),
+            ):
+                table_rows.append(
+                    [
+                        str(row["cell"]),
+                        str(row["anchor"]),
+                        str(row["num_episodes"]),
+                        _fmt(row["position_episode_score_correlation"], 3),
+                        _fmt(
+                            row[
+                                "position_mean_within_episode_temporal_correlation"
+                            ],
+                            3,
+                        ),
+                        _fmt(
+                            row[
+                                "position_population_mean_curve_correlation"
+                            ],
+                            4,
+                        ),
+                        _fmt(
+                            row[
+                                "position_direct_learned_simulator_rmse_px"
+                            ],
+                            2,
+                        ),
+                        (
+                            f"{row['position_episode_score_valid_count']}/"
+                            f"{row['position_within_episode_valid_count']}"
+                        ),
+                        _fmt(row["frame_episode_score_correlation"], 3),
+                        _fmt(
+                            row[
+                                "frame_mean_within_episode_temporal_correlation"
+                            ],
+                            3,
+                        ),
+                        _fmt(
+                            row["frame_population_mean_curve_correlation"],
+                            4,
+                        ),
+                        _fmt(
+                            row[
+                                "frame_direct_learned_simulator_rmse_normalized"
+                            ],
+                            4,
+                        ),
+                        (
+                            f"{row['frame_episode_score_valid_count']}/"
+                            f"{row['frame_within_episode_valid_count']}"
+                        ),
+                    ]
+                )
+            lines.append(
+                _markdown_table(
+                    [
+                        "cell",
+                        "anchor",
+                        "episodes",
+                        "pos episode",
+                        "pos within",
+                        "pos population",
+                        "pos direct RMSE",
+                        "pos valid episode/within",
+                        "frame episode",
+                        "frame within",
+                        "frame population",
+                        "frame direct RMSE",
+                        "frame valid episode/within",
+                    ],
+                    table_rows,
+                )
+            )
+            lines.append("")
+    path.write_text("\n".join(lines) + "\n")
+
+
+def _write_strata_summary(
+    path: Path,
+    rows: list[dict[str, str]],
+) -> None:
+    groups: dict[tuple[str, int], list[dict[str, str]]] = defaultdict(list)
+    for row in rows:
+        groups[(row["cell"], int(row["anchor"]))].append(row)
+    table_rows = []
+    for (cell, anchor), group in sorted(groups.items()):
+        num_episodes = len(group)
+        collision_count = sum(
+            row["state_stratum"] == "collision_conditioned" for row in group
+        )
+        table_rows.append(
+            [
+                cell,
+                str(anchor),
+                str(num_episodes),
+                str(num_episodes - collision_count),
+                str(collision_count),
+                _fmt(collision_count / max(1, num_episodes), 3),
+                _fmt(
+                    _finite_mean(
+                        [
+                            _to_float(row["affected_object_count"])
+                            for row in group
+                        ]
+                    ),
+                    3,
+                ),
+                _fmt(
+                    _finite_mean(
+                        [
+                            _to_float(row["event_proxy_agree"])
+                            for row in group
+                        ]
+                    ),
+                    3,
+                ),
+            ]
+        )
+    path.write_text(
+        "# Anchor State Strata\n\n"
+        + _markdown_table(
+            [
+                "cell",
+                "anchor",
+                "episodes",
+                "free flight",
+                "collision conditioned",
+                "conditioned fraction",
+                "mean affected objects",
+                "event/proxy agreement",
+            ],
+            table_rows,
+        )
+        + "\n"
+    )
+
+
 def _fmt(value: object, digits: int = 4) -> str:
     value = _to_float(value)
     if not np.isfinite(value):
@@ -592,12 +1054,31 @@ def main() -> None:
     aggregated, metric_keys = _aggregate(raw_rows)
     aggregate_path = eval_dir / "perturbation_amplification_metrics.csv"
     _write_csv(aggregate_path, aggregated)
+    stratified = []
+    for state_subset in STATE_SUBSETS:
+        subset_rows, _ = _aggregate(
+            raw_rows,
+            state_subset=state_subset,
+        )
+        stratified.extend(subset_rows)
+    stratified_path = (
+        eval_dir / "perturbation_amplification_metrics_stratified.csv"
+    )
+    _write_csv(stratified_path, stratified)
 
     run_metadata_path = eval_dir / "perturbation_amplification_run_metadata.json"
     if not run_metadata_path.is_file():
         raise FileNotFoundError(run_metadata_path)
     run_metadata = _read_json(run_metadata_path)
     inputs_dir = Path(str(run_metadata["inputs_dir"])).resolve()
+    strata_path = eval_dir / "anchor_state_strata.csv"
+    if not strata_path.is_file():
+        raise FileNotFoundError(
+            f"{strata_path} is required for state-stratified summaries"
+        )
+    strata_rows = _read_csv(strata_path)
+    strata_summary_path = eval_dir / "anchor_state_strata_summary.md"
+    _write_strata_summary(strata_summary_path, strata_rows)
 
     plot_modes = list(dict.fromkeys([args.main_mode, *args.plot_modes]))
     available_modes = {row["mode"] for row in raw_rows}
@@ -606,6 +1087,17 @@ def main() -> None:
         raise ValueError(
             f"Requested plot modes are absent from the evaluation: {missing_modes}. "
             f"Available modes: {sorted(available_modes)}"
+        )
+    correlation_modes = [
+        mode for mode in PRIMARY_MODES if mode in available_modes
+    ]
+    missing_correlation_modes = [
+        mode for mode in PRIMARY_MODES if mode not in correlation_modes
+    ]
+    if missing_correlation_modes:
+        raise ValueError(
+            "The stratified correlation analysis requires modes "
+            f"{PRIMARY_MODES}; missing {missing_correlation_modes}"
         )
 
     plots = []
@@ -675,10 +1167,120 @@ def main() -> None:
         )
     )
 
+    correlations = _compute_correlations(
+        eval_dir=eval_dir,
+        inputs_dir=inputs_dir,
+        cells=args.cells,
+        perturbation_source=args.perturbation_source,
+        modes=correlation_modes,
+        anchors=anchors,
+        state_subsets=STATE_SUBSETS,
+        strata_rows=strata_rows,
+    )
+    correlations_path = (
+        eval_dir / "perturbation_amplification_correlations.csv"
+    )
+    correlations_md_path = (
+        eval_dir / "perturbation_amplification_correlations.md"
+    )
+    _write_csv(correlations_path, correlations)
+    _write_correlation_markdown(correlations_md_path, correlations)
+
+    stratified_plots = []
+    stratified_dir = eval_dir / "stratified"
+    for state_subset in STATE_SUBSETS:
+        subset_dir = stratified_dir / f"state_subset={state_subset}"
+        subset_plots_dir = subset_dir / "plots"
+        subset_plots_dir.mkdir(parents=True, exist_ok=True)
+        subset_aggregated = [
+            row
+            for row in stratified
+            if row.get("state_subset") == state_subset
+        ]
+        subset_correlations = [
+            row
+            for row in correlations
+            if row["state_subset"] == state_subset
+        ]
+        _write_csv(subset_dir / "metrics.csv", subset_aggregated)
+        _write_csv(subset_dir / "correlations.csv", subset_correlations)
+        for mode in plot_modes:
+            if not any(row["mode"] == mode for row in subset_aggregated):
+                continue
+            mode_name = (
+                f"{args.comparison_name}_{_filename_token(mode)}"
+            )
+            stratified_plots.extend(
+                [
+                    _plot_error_curves(
+                        eval_dir=subset_plots_dir,
+                        comparison_name=mode_name,
+                        cells=args.cells,
+                        rows=subset_aggregated,
+                        perturbation_source=args.perturbation_source,
+                        mode=mode,
+                        metric_kind="frame",
+                    ),
+                    _plot_error_curves(
+                        eval_dir=subset_plots_dir,
+                        comparison_name=mode_name,
+                        cells=args.cells,
+                        rows=subset_aggregated,
+                        perturbation_source=args.perturbation_source,
+                        mode=mode,
+                        metric_kind="position",
+                    ),
+                    _plot_anchor_heatmap(
+                        eval_dir=subset_plots_dir,
+                        comparison_name=mode_name,
+                        cells=args.cells,
+                        rows=subset_aggregated,
+                        perturbation_source=args.perturbation_source,
+                        mode=mode,
+                    ),
+                    _plot_ratio_curves(
+                        eval_dir=subset_plots_dir,
+                        comparison_name=mode_name,
+                        cells=args.cells,
+                        rows=subset_aggregated,
+                        perturbation_source=args.perturbation_source,
+                        mode=mode,
+                    ),
+                ]
+            )
+            if mode in correlation_modes:
+                stratified_plots.extend(
+                    [
+                        _plot_correlations(
+                            output_dir=subset_plots_dir,
+                            comparison_name=args.comparison_name,
+                            cells=args.cells,
+                            rows=correlations,
+                            mode=mode,
+                            state_subset=state_subset,
+                            metric_kind="position",
+                        ),
+                        _plot_correlations(
+                            output_dir=subset_plots_dir,
+                            comparison_name=args.comparison_name,
+                            cells=args.cells,
+                            rows=correlations,
+                            mode=mode,
+                            state_subset=state_subset,
+                            metric_kind="frame",
+                        ),
+                    ]
+                )
+
     summary = {
         "eval_dir": str(eval_dir),
         "raw_metrics": str(raw_path),
         "aggregated_metrics": str(aggregate_path),
+        "stratified_metrics": str(stratified_path),
+        "anchor_state_strata": str(strata_path),
+        "anchor_state_strata_summary": str(strata_summary_path),
+        "correlations": str(correlations_path),
+        "correlations_markdown": str(correlations_md_path),
         "cells": args.cells,
         "perturbation_source": args.perturbation_source,
         "main_mode": args.main_mode,
@@ -686,6 +1288,7 @@ def main() -> None:
         "inputs_dir": str(inputs_dir),
         "metric_keys": metric_keys,
         "plots": [str(path) for path in plots],
+        "stratified_plots": [str(path) for path in stratified_plots],
     }
     _write_json(eval_dir / "perturbation_amplification_summary.json", summary)
 
@@ -708,6 +1311,11 @@ def main() -> None:
         "All anchors use the same number of states; see `num_steps_mean` in "
         "the aggregated CSV. Position and velocity MSE use mean squared "
         "Euclidean distance.\n"
+    )
+    md.append(
+        "Results are also reported for `all`, `free_flight`, and "
+        "`collision_conditioned` episode-anchor subsets. Learned and "
+        "simulator metrics use the same episode mask within each subset.\n"
     )
     md.append("## Main Aggregate\n")
     md.append(
@@ -743,12 +1351,30 @@ def main() -> None:
     for path in plots:
         md.append(f"- [{path.name}]({path.name})")
     md.append(f"\nAggregated CSV: [{aggregate_path.name}]({aggregate_path.name})")
+    md.append(
+        f"\nStratified CSV: "
+        f"[{stratified_path.name}]({stratified_path.name})"
+    )
+    md.append(
+        f"\nCorrelations: "
+        f"[{correlations_md_path.name}]({correlations_md_path.name})"
+    )
+    md.append(
+        f"\nState strata: "
+        f"[{strata_summary_path.name}]({strata_summary_path.name})"
+    )
     summary_md = eval_dir / "perturbation_amplification_summary.md"
     summary_md.write_text("\n".join(md) + "\n")
 
     print(f"Wrote {aggregate_path}")
+    print(f"Wrote {stratified_path}")
+    print(f"Wrote {correlations_path}")
+    print(f"Wrote {correlations_md_path}")
+    print(f"Wrote {strata_summary_path}")
     print(f"Wrote {summary_md}")
     for plot in plots:
+        print(f"Wrote {plot}")
+    for plot in stratified_plots:
         print(f"Wrote {plot}")
 
 

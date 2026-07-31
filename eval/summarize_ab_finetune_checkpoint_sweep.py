@@ -259,12 +259,23 @@ def _candidate_row(entry: dict, baseline_metrics: dict) -> dict:
         "stage2_loss_mode": entry.get("stage2_loss_mode", ""),
         "stage2_train_modules": entry.get("stage2_train_modules", ""),
         "stage2_rollout_horizons": entry.get("stage2_rollout_horizons", ""),
+        "stage2_lr": entry.get("stage2_lr", ""),
+        "stage2_run_seed": entry.get("stage2_run_seed", ""),
         "stage2_require_factorized_position_prior": entry.get(
             "stage2_require_factorized_position_prior",
             "",
         ),
+        "source_checkpoint_sha256": entry.get(
+            "source_checkpoint_sha256",
+            "",
+        ),
+        "checkpoint_sha256": entry.get("checkpoint_sha256", ""),
         "checkpoint_horizon": entry.get("checkpoint_horizon"),
         "checkpoint_kind": entry.get("checkpoint_kind", ""),
+        "checkpoint_epoch_index": entry.get(
+            "checkpoint_epoch_index",
+            "",
+        ),
         "stage_has_horizon_checkpoints": entry.get("stage_has_horizon_checkpoints", ""),
         "weighted_score_vs_stage1": math.nan,
         "score_improvement_vs_stage1": math.nan,

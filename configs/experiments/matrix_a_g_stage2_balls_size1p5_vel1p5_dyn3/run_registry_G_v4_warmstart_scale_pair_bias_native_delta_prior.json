@@ -1,0 +1,22 @@
+{
+  "description": "Stage-2 balls scale pair-bias native-delta G warmstart.",
+  "dataset": "stage2_balls_size1p5_vel1p5_dyn3",
+  "source_run": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/stage2_deterministic_ae/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_stage2_rgb_burnin_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20_bs16_ddp2_sliding_ctx/seed_0",
+  "checkpoint_alias": "best",
+  "runs": [
+    {
+      "dataset": "stage2_balls_size1p5_vel1p5_dyn3",
+      "cell": "G_v4_warmstart_scale_pair_bias_native_delta_prior",
+      "seed": 0,
+      "slots": 5,
+      "loader_ds": "stage2_balls",
+      "position_prior_type": "scale_pair_bias_native_delta",
+      "environment_enabled": false,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g_stage2_balls_size1p5_vel1p5_dyn3/stage2_balls_size1p5_vel1p5_dyn3/G_v4_warmstart_scale_pair_bias_native_delta_prior/seed_0.json",
+      "stage1_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_stage2_balls_size1p5_vel1p5_dyn3/stage2_balls_size1p5_vel1p5_dyn3/G_v4_warmstart_scale_pair_bias_native_delta_prior/seed_0/stage1",
+      "stage1_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_stage2_balls_size1p5_vel1p5_dyn3/stage2_balls_size1p5_vel1p5_dyn3/G_v4_warmstart_scale_pair_bias_native_delta_prior/seed_0/stage1/saves/stage1_native_best_lpips.pth",
+      "stage2_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_stage2_balls_size1p5_vel1p5_dyn3/stage2_balls_size1p5_vel1p5_dyn3/G_v4_warmstart_scale_pair_bias_native_delta_prior/seed_0/stage2",
+      "stage2_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_stage2_balls_size1p5_vel1p5_dyn3/stage2_balls_size1p5_vel1p5_dyn3/G_v4_warmstart_scale_pair_bias_native_delta_prior/seed_0/stage2/saves/stage2_rollout_best.pth"
+    }
+  ]
+}

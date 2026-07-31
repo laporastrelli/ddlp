@@ -1803,7 +1803,8 @@ class ObjectDynamicsDLP(nn.Module):
                  pad_mode='replicate', sigma=1.0, dropout=0.0,
                  patch_size=16, n_kp_enc=20, n_kp_prior=20, learned_feature_dim=16, bg_learned_feature_dim=None,
                  kp_range=(-1, 1), kp_activation="tanh", anchor_s=0.25, predict_delta=True,
-                 timestep_horizon=10, enable_enc_attn=False, use_correlation_heatmaps=True,
+                 timestep_horizon=10, num_static_frames=4,
+                 enable_enc_attn=False, use_correlation_heatmaps=True,
                  use_resblock=False, scale_std=0.3, offset_std=0.2, obj_on_alpha=0.1, obj_on_beta=0.1, pint_layers=6,
                  pint_heads=8, pint_dim=256, filtering_heuristic='variance', use_depth=True,
                  use_transparency=True, use_scale=True, fixed_scale_value=None, use_recentering=False,
@@ -1841,6 +1842,12 @@ class ObjectDynamicsDLP(nn.Module):
                  dynamics_particle_index_bias=False,
                  dynamics_relation_dim=64,
                  dynamics_max_delta=1.0,
+                 dynamics_pair_bias_hidden_dim=64,
+                 dynamics_pair_bias_symmetric=True,
+                 dynamics_pair_bias_max_abs=1.0,
+                 dynamics_pair_bias_num_layers=2,
+                 dynamics_pair_bias_detach_static=True,
+                 dynamics_pair_bias_content_norm="layernorm",
                  posterior_position_mode="legacy",
                  posterior_logvar_parameterization="unbounded",
                  posterior_std_min_px=0.1,
@@ -2032,6 +2039,9 @@ class ObjectDynamicsDLP(nn.Module):
         self.use_correlation_heatmpas = use_correlation_heatmaps
         self.cdim = cdim
         self.timestep_horizon = timestep_horizon
+        self.num_static_frames = int(num_static_frames)
+        if self.num_static_frames < 1:
+            raise ValueError("num_static_frames must be positive")
         self.predict_delta = predict_delta
         self.use_resblock = use_resblock
         self.pint_layers = pint_layers
@@ -2082,6 +2092,24 @@ class ObjectDynamicsDLP(nn.Module):
             raise ValueError("v2_mode_b forbids particle-index attention bias")
         self.dynamics_relation_dim = int(dynamics_relation_dim)
         self.dynamics_max_delta = float(dynamics_max_delta)
+        self.dynamics_pair_bias_hidden_dim = int(
+            dynamics_pair_bias_hidden_dim
+        )
+        self.dynamics_pair_bias_symmetric = bool(
+            dynamics_pair_bias_symmetric
+        )
+        self.dynamics_pair_bias_max_abs = float(
+            dynamics_pair_bias_max_abs
+        )
+        self.dynamics_pair_bias_num_layers = int(
+            dynamics_pair_bias_num_layers
+        )
+        self.dynamics_pair_bias_detach_static = bool(
+            dynamics_pair_bias_detach_static
+        )
+        self.dynamics_pair_bias_content_norm = str(
+            dynamics_pair_bias_content_norm
+        )
         self.posterior_position_mode = _canonical_posterior_position_mode(
             posterior_position_mode
         )
@@ -2197,6 +2225,18 @@ class ObjectDynamicsDLP(nn.Module):
             std_min_px=self.posterior_std_min_px,
             std_init_px=self.posterior_std_init_px,
             std_max_px=self.posterior_std_max_px,
+            scale_min=self.scale_min,
+            scale_max=self.scale_max,
+            pair_bias_hidden_dim=self.dynamics_pair_bias_hidden_dim,
+            pair_bias_symmetric=self.dynamics_pair_bias_symmetric,
+            pair_bias_max_abs=self.dynamics_pair_bias_max_abs,
+            pair_bias_num_layers=self.dynamics_pair_bias_num_layers,
+            pair_bias_detach_static=(
+                self.dynamics_pair_bias_detach_static
+            ),
+            pair_bias_content_norm=(
+                self.dynamics_pair_bias_content_norm
+            ),
             aggregation=self.dynamics_relation_aggregation,
             dt=self.dynamics_dt,
             content_dim=self.learned_feature_dim,
@@ -2568,6 +2608,35 @@ class ObjectDynamicsDLP(nn.Module):
             raise RuntimeError(f"Unhandled scale_mode: {mode}")
         z_scale_decode = scale_static.expand(-1, timestep_horizon, -1, -1).reshape_as(z_scale)
         return z_scale_decode, scale_static.squeeze(1)
+
+    def _resolve_static_scale_for_prior(
+        self,
+        z_scale_decode,
+        z_scale_static,
+        batch_size,
+        timestep_horizon,
+        num_static_frames,
+    ):
+        """Return one static scale-logit tensor shared by prior and decoder."""
+        if not self.use_scale:
+            return None
+        if z_scale_static is not None:
+            expected = (batch_size, self.n_kp_enc, 2)
+            if tuple(z_scale_static.shape) != expected:
+                raise ValueError(
+                    "Expected static scale logits with shape "
+                    f"{expected}, got {tuple(z_scale_static.shape)}"
+                )
+            return z_scale_static
+        scale_sequence = z_scale_decode.view(
+            batch_size,
+            timestep_horizon,
+            *z_scale_decode.shape[1:],
+        )
+        burnin = max(
+            1, min(int(num_static_frames), timestep_horizon)
+        )
+        return scale_sequence[:, :burnin].mean(dim=1)
 
     def _scale_norm_from_logits(self, scale_logits):
         return self.fg_module._scale_logits_to_norm(scale_logits)
@@ -3392,12 +3461,14 @@ class ObjectDynamicsDLP(nn.Module):
         deterministic=True,
         bg_masks_from_fg=False,
         cond_steps=None,
+        num_static_frames=None,
         return_z=False,
         detach_z=True,
         decode=True,
         proposal_context_indices=None,
         proposal_context_aggregate="pool_nms",
         proposal_context_scale_source="selected_context",
+        position_intervention=None,
     ):
         """
         (Conditioanl) Sampling from DDLP: x is the conditional frames, encoded to latent particles
@@ -3408,6 +3479,11 @@ class ObjectDynamicsDLP(nn.Module):
         # encode-decode
         batch_size, timestep_horizon_all = x.size(0), x.size(1)
         timestep_horizon = self.timestep_horizon if cond_steps is None else cond_steps
+        if num_static_frames is None:
+            num_static_frames = self.num_static_frames
+        num_static_frames = max(
+            1, min(int(num_static_frames), timestep_horizon)
+        )
 
         # sequential
         recenter_bg = self._recenter_background_reference(
@@ -3415,6 +3491,7 @@ class ObjectDynamicsDLP(nn.Module):
         )
         fg_dict = self.fg_sequential_opt(x[:, :timestep_horizon], deterministic=deterministic,
                                          x_prior=x[:, :timestep_horizon], reshape=True,
+                                         num_static_frames=num_static_frames,
                                          recenter_bg=recenter_bg,
                                          proposal_context_indices=proposal_context_indices,
                                          proposal_context_aggregate=proposal_context_aggregate,
@@ -3428,12 +3505,38 @@ class ObjectDynamicsDLP(nn.Module):
         z_depth = fg_dict['z_depth']
         z_scale = fg_dict['z_scale']
 
+        # Resolve static attributes once, then use the same tensors for
+        # conditioning-frame decoding, prior conditioning, and future decode.
+        z_features_context, z_features_static = self._build_decode_features(
+            fg_dict["mu_features"],
+            fg_dict["z_features"],
+            batch_size,
+            timestep_horizon,
+            num_static_frames,
+        )
+        z_scale_decode, z_scale_static = self._build_decode_scales(
+            fg_dict["mu_scale"],
+            z_scale,
+            batch_size,
+            timestep_horizon,
+            num_static_frames,
+        )
+        fg_dec_dict = self.fg_module.decode_all(
+            z,
+            z_features_context,
+            z_obj_on,
+            z_depth=z_depth,
+            noisy=False,
+            z_scale=z_scale_decode,
+            recenter_bg=recenter_bg,
+        )
+
         # decoder
         if self.use_fg_derived_bg_mask:
-            bg_mask = fg_dict['bg_mask']
+            bg_mask = fg_dec_dict['bg_mask']
         else:
-            bg_mask = torch.ones_like(fg_dict['bg_mask'])
-        dec_objects_trans = fg_dict['dec_objects']
+            bg_mask = torch.ones_like(fg_dec_dict['bg_mask'])
+        dec_objects_trans = fg_dec_dict['dec_objects_trans']
 
         if self.use_fg_derived_bg_mask:
             if bg_masks_from_fg:
@@ -3443,11 +3546,11 @@ class ObjectDynamicsDLP(nn.Module):
         else:
             bg_enc_mask = None
         bg_dict = self._encode_background(x_in, bg_enc_mask, deterministic)
-        z_bg, _ = self._build_decode_background(
+        z_bg, z_bg_static = self._build_decode_background(
             bg_dict['z_bg'],
             batch_size,
             timestep_horizon,
-            timestep_horizon,
+            num_static_frames,
             apply_bg_shuffle=False,
         )
         bg = self._decode_background(z_bg)
@@ -3457,7 +3560,9 @@ class ObjectDynamicsDLP(nn.Module):
         rec = rec.view(batch_size, -1, *rec.shape[1:])
 
         z_v = z.view(batch_size, timestep_horizon, *z.shape[1:])
-        z_scale_v = z_scale.view(batch_size, timestep_horizon, *z_scale.shape[1:])
+        z_scale_v = z_scale_decode.view(
+            batch_size, timestep_horizon, *z_scale_decode.shape[1:]
+        )
         z_obj_on_v = z_obj_on.view(batch_size, timestep_horizon, *z_obj_on.shape[1:])
         z_depth_v = z_depth.view(batch_size, timestep_horizon, *z_depth.shape[1:])
         z_features_v = z_features.view(batch_size, timestep_horizon, *z_features.shape[1:])
@@ -3468,35 +3573,40 @@ class ObjectDynamicsDLP(nn.Module):
             mu_q_v = (
                 fg_dict["z_base"] + fg_dict["mu_offset"]
             ).view(batch_size, timestep_horizon, self.n_kp_enc, 2)
-            z_features_context, z_features_static = self._build_decode_features(
-                fg_dict["mu_features"],
-                fg_dict["z_features"],
-                batch_size,
-                timestep_horizon,
-                timestep_horizon,
-            )
             if z_features_static is None:
                 z_features_static = z_features_context.view(
                     batch_size, timestep_horizon, *z_features_context.shape[1:]
                 )[:, -1]
-            z_scale_static = z_scale_v.mean(dim=1)
+            scale_for_prior = self._resolve_static_scale_for_prior(
+                z_scale_decode,
+                z_scale_static,
+                batch_size,
+                timestep_horizon,
+                num_static_frames,
+            )
+            scale_for_decode = (
+                scale_for_prior
+                if scale_for_prior is not None
+                else z_scale_v[:, -1]
+            )
             environment_tokens = None
             if hasattr(self.position_dyn_module, "encode_environment"):
                 environment_tokens = self.position_dyn_module.encode_environment(
-                    x[:, :timestep_horizon],
+                    x[:, :num_static_frames],
                     bg_mask.view(
                         batch_size,
                         timestep_horizon,
                         *bg_mask.shape[1:],
-                    ),
+                    )[:, :num_static_frames],
                 )
             z_dyn = self.position_dyn_module.sample(
                 mu_q_v,
                 steps=num_steps,
-                scale=z_scale_static,
+                scale=scale_for_prior,
                 content=z_features_static,
                 environment_tokens=environment_tokens,
                 deterministic=deterministic,
+                intervention=position_intervention,
             )
 
             z_features_dyn = torch.cat(
@@ -3513,7 +3623,9 @@ class ObjectDynamicsDLP(nn.Module):
             z_scale_dyn = torch.cat(
                 [
                     z_scale_v,
-                    z_scale_v[:, -1:].expand(-1, num_steps, -1, -1),
+                    scale_for_decode[:, None].expand(
+                        -1, num_steps, -1, -1
+                    ),
                 ],
                 dim=1,
             )
@@ -3534,7 +3646,11 @@ class ObjectDynamicsDLP(nn.Module):
             z_bg_features_dyn = torch.cat(
                 [
                     z_bg_features_v,
-                    z_bg_features_v[:, -1:].expand(-1, num_steps, -1),
+                    (
+                        z_bg_static
+                        if z_bg_static is not None
+                        else z_bg_features_v[:, -1]
+                    )[:, None].expand(-1, num_steps, -1),
                 ],
                 dim=1,
             )
@@ -3556,6 +3672,11 @@ class ObjectDynamicsDLP(nn.Module):
                     deterministic=deterministic,
                 )
         else:
+            if position_intervention is not None:
+                raise ValueError(
+                    "position_intervention is only supported by factorized "
+                    "position priors"
+                )
             dyn_out = self.dyn_module.sample(
                 z_v, z_scale_v, z_obj_on_v, z_depth_v,
                 z_features_v, z_bg_features_v,
@@ -4160,12 +4281,17 @@ class ObjectDynamicsDLP(nn.Module):
         return output_dict
 
     def forward(self, x, deterministic=False, bg_masks_from_fg=False, x_prior=None, warmup=False, noisy=False,
-                forward_dyn=True, train_enc_prior=True, num_static_frames=4, continuation_state=None,
+                forward_dyn=True, train_enc_prior=True, num_static_frames=None, continuation_state=None,
                 apply_bg_shuffle=False, use_tracking_encoder=None, run_dynamics=None, offset_scale=1.0,
                 proposal_context_indices=None, proposal_context_aggregate="pool_nms",
                 proposal_context_scale_source="selected_context"):
         # x: [bs, T + 1, ...]
         batch_size, timestep_horizon = x.size(0), x.size(1)
+        if num_static_frames is None:
+            num_static_frames = self.num_static_frames
+        num_static_frames = max(
+            1, min(int(num_static_frames), timestep_horizon)
+        )
         if use_tracking_encoder is None:
             use_tracking_encoder = forward_dyn
         if run_dynamics is None:
@@ -4302,13 +4428,13 @@ class ObjectDynamicsDLP(nn.Module):
                 q_v = (z_base + mu_offset).view(
                     batch_size, timestep_horizon, self.n_kp_enc, 2
                 )[:, :-1]
-                scale_for_prior = z_scale_static
-                if scale_for_prior is None:
-                    scale_for_prior = z_scale_decode.view(
-                        batch_size,
-                        timestep_horizon,
-                        *z_scale_decode.shape[1:],
-                    )[:, :num_static_frames].mean(dim=1)
+                scale_for_prior = self._resolve_static_scale_for_prior(
+                    z_scale_decode,
+                    z_scale_static,
+                    batch_size,
+                    timestep_horizon,
+                    num_static_frames,
+                )
                 content_for_prior = z_features_static
                 if content_for_prior is None:
                     content_for_prior = z_features_decode.view(

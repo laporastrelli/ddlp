@@ -115,7 +115,7 @@ class CausalParticleSelfAttention(nn.Module):
         else:
             self.rel_pos_bias = nn.Identity()
 
-    def forward(self, x):
+    def forward(self, x, particle_attention_bias=None):
         B, N, T, C = x.size()  # batch size, n_particles, sequence length, embedding dimensionality (n_embd)
 
         # calculate query, key, values for all heads in batch and move head forward to be the batch dim
@@ -136,6 +136,39 @@ class CausalParticleSelfAttention(nn.Module):
                 bias_t, _ = self.rel_pos_bias(T)
                 bias_t = bias_t.view(1, bias_t.shape[1], 1, T, 1, T)
                 att = att + bias_t
+        if particle_attention_bias is not None:
+            if particle_attention_bias.ndim != 4:
+                raise ValueError(
+                    "particle_attention_bias must have shape "
+                    f"[B,H,N,N], got {tuple(particle_attention_bias.shape)}"
+                )
+            if particle_attention_bias.shape[0] != B:
+                raise ValueError(
+                    "particle_attention_bias batch dimension must match "
+                    f"the input; got {particle_attention_bias.shape[0]} "
+                    f"for batch size {B}"
+                )
+            if particle_attention_bias.shape[1] not in {1, self.n_head}:
+                raise ValueError(
+                    "particle_attention_bias head dimension must be 1 or "
+                    f"{self.n_head}, got {particle_attention_bias.shape[1]}"
+                )
+            if tuple(particle_attention_bias.shape[2:]) != (N, N):
+                raise ValueError(
+                    "particle_attention_bias particle dimensions must "
+                    f"match {(N, N)}, got "
+                    f"{tuple(particle_attention_bias.shape[2:])}"
+                )
+            particle_attention_bias = particle_attention_bias.to(
+                device=att.device,
+                dtype=att.dtype,
+            )
+            att = (
+                att
+                + particle_attention_bias[
+                    :, :, :, None, :, None
+                ]
+            )
         att = att.masked_fill(self.mask[:, :, :, :T, :, :T] == 0, float('-inf'))
         att = att.view(B, -1, N * T, N * T)  # (B, nh, N * T, N * T)
         att = F.softmax(att, dim=-1)
@@ -178,8 +211,11 @@ class Block(nn.Module):
                                                 positional_bias=positional_bias, max_particles=max_particles)
         self.mlp = MLP(n_embed, resid_pdrop, hidden_dim_multiplier, activation=activation)
 
-    def forward(self, x):
-        x = x + self.attn(self.ln1(x))
+    def forward(self, x, particle_attention_bias=None):
+        x = x + self.attn(
+            self.ln1(x),
+            particle_attention_bias=particle_attention_bias,
+        )
         x = x + self.mlp(self.ln2(x))
         return x
 
@@ -235,17 +271,39 @@ class ParticleTransformer(nn.Module):
             if not self.positional_bias:
                 torch.nn.init.normal_(module.pos_emb, mean=0.0, std=std)
 
-    def forward(self, x):
+    def forward(
+        self,
+        x,
+        particle_attention_bias=None,
+        attention_bias_start_layer=0,
+    ):
         b, n, t, f = x.size()
         # n is the number of particles
         assert t <= self.block_size, "Cannot forward, model block size is exhausted."
         assert f == self.n_embed, "invalid particle feature dim"
+        attention_bias_start_layer = int(attention_bias_start_layer)
+        if (
+            attention_bias_start_layer < 0
+            or attention_bias_start_layer > self.n_layer
+        ):
+            raise ValueError(
+                "attention_bias_start_layer must be between 0 and "
+                f"{self.n_layer}, got {attention_bias_start_layer}"
+            )
 
         if not self.positional_bias:
             position_embeddings = self.pos_emb[:, None, :t, :]
             x = x + position_embeddings
-        for block in self.blocks:
-            x = block(x)
+        for layer_index, block in enumerate(self.blocks):
+            layer_bias = (
+                particle_attention_bias
+                if layer_index >= attention_bias_start_layer
+                else None
+            )
+            x = block(
+                x,
+                particle_attention_bias=layer_bias,
+            )
         x = self.ln_f(x)
         logits = self.head(x)
 

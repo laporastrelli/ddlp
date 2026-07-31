@@ -13,6 +13,8 @@ SWEEP_ROOT="${RUN_ROOT}/rollout_eval_finetune_sweep"
 MANIFEST=""
 MANIFEST_TSV=""
 CELLS=(A B)
+STAGE_GLOBS=()
+CHECKPOINT_KINDS=()
 DEVICES=(cuda:0)
 JOBS=1
 HORIZON="100"
@@ -20,6 +22,7 @@ COND_STEPS="10"
 BATCH_SIZE="1"
 METRIC_BATCH_SIZE="16"
 MAX_EPISODES=""
+EPISODE_IDS_FILE=""
 N_ACTIVE="3"
 SLOT_SELECTION_MODE="nms"
 SLOT_NMS_DISTANCE_PX="8.0"
@@ -32,6 +35,7 @@ OVERWRITE=0
 RANK_AFTER=1
 AUGMENT_AFTER=1
 COPY_BEST=0
+HASH_CHECKPOINTS=0
 EXTRA_EVAL_ARGS=()
 
 usage() {
@@ -48,11 +52,17 @@ Common options:
   --devices cuda:0 cuda:1     Devices used round-robin. Default: cuda:0
   --jobs N                    Max concurrent evaluations. Default: 1
   --cells A B                 Cells to sweep. Default: A B
+  --stage-glob GLOB           Stage glob under <cell>/seed_0; repeatable.
+                              Supports recursive ** patterns.
+  --checkpoint-kinds KINDS    Filter to init, entry, epoch, best, and/or last.
+                              Default: evaluate every available kind.
+  --hash-checkpoints          Record checkpoint SHA-256 values in the manifest.
   --horizon 100|full          Evaluation horizon. Default: 100
   --cond-steps 10             Conditioning frames. Default: 10
   --batch-size 1              Evaluation dataloader batch size. Default: 1
   --metric-batch-size 16      Frame metric batch size. Default: 16
   --max-episodes N            Optional debug cap.
+  --episode-ids-file PATH     Fixed dataset episode cohort JSON/text file.
   --n-active N                Number of active objects. Default: 3
   --slot-selection-mode MODE  nms|direct. Default: nms
   --skip-perceptual           Skip SSIM/LPIPS computation.
@@ -84,12 +94,28 @@ while [[ $# -gt 0 ]]; do
       CELLS=()
       while [[ $# -gt 0 && "$1" != --* ]]; do CELLS+=("$1"); shift; done
       ;;
+    --stage-glob) STAGE_GLOBS+=("$2"); shift 2 ;;
+    --checkpoint-kinds)
+      shift
+      CHECKPOINT_KINDS=()
+      while [[ $# -gt 0 && "$1" != --* ]]; do
+        case "$1" in
+          init|entry|epoch|best|last) CHECKPOINT_KINDS+=("$1") ;;
+          *)
+            echo "error: unsupported checkpoint kind $1" >&2
+            exit 2
+            ;;
+        esac
+        shift
+      done
+      ;;
     --jobs) JOBS="$2"; shift 2 ;;
     --horizon) HORIZON="$2"; shift 2 ;;
     --cond-steps) COND_STEPS="$2"; shift 2 ;;
     --batch-size) BATCH_SIZE="$2"; shift 2 ;;
     --metric-batch-size) METRIC_BATCH_SIZE="$2"; shift 2 ;;
     --max-episodes) MAX_EPISODES="$2"; shift 2 ;;
+    --episode-ids-file) EPISODE_IDS_FILE="$2"; shift 2 ;;
     --n-active) N_ACTIVE="$2"; shift 2 ;;
     --slot-selection-mode) SLOT_SELECTION_MODE="$2"; shift 2 ;;
     --slot-nms-distance-px) SLOT_NMS_DISTANCE_PX="$2"; shift 2 ;;
@@ -105,6 +131,7 @@ while [[ $# -gt 0 ]]; do
     --no-rank) RANK_AFTER=0; shift ;;
     --no-augment) AUGMENT_AFTER=0; shift ;;
     --copy-best) COPY_BEST=1; shift ;;
+    --hash-checkpoints) HASH_CHECKPOINTS=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) EXTRA_EVAL_ARGS+=("$1"); shift ;;
@@ -132,12 +159,24 @@ mkdir -p "${LOG_DIR}"
 cd "${REPO_DIR}"
 
 echo "[manifest] ${MANIFEST}"
-"${PYTHON_BIN}" eval/build_ab_finetune_checkpoint_manifest.py \
-  --run-root "${RUN_ROOT}" \
-  --sweep-root "${SWEEP_ROOT}" \
-  --cells "${CELLS[@]}" \
-  --write-manifest "${MANIFEST}" \
+manifest_cmd=(
+  "${PYTHON_BIN}" eval/build_ab_finetune_checkpoint_manifest.py
+  --run-root "${RUN_ROOT}"
+  --sweep-root "${SWEEP_ROOT}"
+  --cells "${CELLS[@]}"
+  --write-manifest "${MANIFEST}"
   --write-tsv "${MANIFEST_TSV}"
+)
+for stage_glob in "${STAGE_GLOBS[@]}"; do
+  manifest_cmd+=(--stage-glob "${stage_glob}")
+done
+if [[ "${#CHECKPOINT_KINDS[@]}" -gt 0 ]]; then
+  manifest_cmd+=(--checkpoint-kinds "${CHECKPOINT_KINDS[@]}")
+fi
+if [[ "${HASH_CHECKPOINTS}" -eq 1 ]]; then
+  manifest_cmd+=(--hash-checkpoints)
+fi
+"${manifest_cmd[@]}"
 
 device_for_index() {
   local idx="$1"
@@ -212,6 +251,9 @@ run_eval_entry() {
   )
   if [[ "${HORIZON}" != "full" ]]; then cmd+=(--horizon "${HORIZON}"); fi
   if [[ -n "${MAX_EPISODES}" ]]; then cmd+=(--max-episodes "${MAX_EPISODES}"); fi
+  if [[ -n "${EPISODE_IDS_FILE}" ]]; then
+    cmd+=(--episode-ids-file "${EPISODE_IDS_FILE}")
+  fi
   if [[ "${SKIP_PERCEPTUAL}" -eq 1 ]]; then cmd+=(--skip-perceptual); fi
   if [[ "${NO_SAVE_ARRAYS}" -eq 1 ]]; then cmd+=(--no-save-arrays); fi
   if [[ "${DRY_RUN}" -eq 1 ]]; then cmd+=(--dry-run); fi

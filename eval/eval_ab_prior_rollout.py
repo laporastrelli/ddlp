@@ -21,6 +21,7 @@ import itertools
 import json
 import math
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -63,10 +64,29 @@ def parse_args():
             "the real conditioning clip and are not used as targets."
         ),
     )
+    parser.add_argument(
+        "--compute-unsupervised-frame-metrics",
+        action="store_true",
+        help=(
+            "Compute target-free rendered-frame degradation metrics alongside "
+            "supervised frame/state metrics. This does not permit horizons "
+            "longer than the available ground-truth clip."
+        ),
+    )
     parser.add_argument("--cond-steps", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--max-episodes", type=int, default=None)
+    parser.add_argument(
+        "--episode-ids-file",
+        type=Path,
+        default=None,
+        help=(
+            "Optional JSON/text cohort of dataset episode IDs. JSON may "
+            "contain episode_ids, retained_episode_ids, or removed_episode_ids "
+            "plus total_samples, as in an OOB-filter manifest."
+        ),
+    )
     parser.add_argument("--n-active", type=int, default=3)
     parser.add_argument(
         "--slot-selection-mode",
@@ -92,7 +112,27 @@ def parse_args():
         ),
     )
     parser.add_argument("--frame-unsup-bg-threshold", type=float, default=0.12)
+    parser.add_argument(
+        "--frame-unsup-background-mode",
+        choices=["border_median", "conditioning_median"],
+        default="border_median",
+        help=(
+            "Background reference for target-free rendered-frame diagnostics. "
+            "conditioning_median is appropriate when a dark arena border makes "
+            "the border median unlike the interior background."
+        ),
+    )
     parser.add_argument("--frame-unsup-min-component-area", type=float, default=12.0)
+    parser.add_argument(
+        "--frame-unsup-expected-components",
+        type=int,
+        default=None,
+        help=(
+            "Expected number of visible rendered components. Defaults to "
+            "--n-active; set this separately when static obstacles are visible "
+            "but are not dynamic latent targets."
+        ),
+    )
     parser.add_argument(
         "--frame-unsup-no-components",
         action="store_true",
@@ -133,6 +173,14 @@ def parse_args():
     )
     parser.add_argument("--no-save-arrays", action="store_true")
     parser.add_argument(
+        "--merge-root-summary",
+        action="store_true",
+        help=(
+            "Merge evaluated cells into an existing all_rollout_eval_summaries.json "
+            "instead of replacing that root-level index."
+        ),
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=Path(
@@ -147,6 +195,77 @@ def _write_json(path, payload):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w") as handle:
         json.dump(payload, handle, indent=2, allow_nan=True)
+
+
+def _load_episode_ids(path, total_episodes):
+    path = Path(path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Episode-ID file not found: {path}")
+    if path.suffix.lower() == ".json":
+        with path.open() as handle:
+            payload = json.load(handle)
+        if isinstance(payload, list):
+            values = payload
+        elif isinstance(payload, dict):
+            values = payload.get("episode_ids")
+            if values is None:
+                values = payload.get("retained_episode_ids")
+            if values is None and "removed_episode_ids" in payload:
+                manifest_total = int(
+                    payload.get("total_samples", total_episodes)
+                )
+                if manifest_total != int(total_episodes):
+                    raise ValueError(
+                        "Episode manifest total does not match the dataset: "
+                        f"{manifest_total} != {total_episodes}"
+                    )
+                removed = {
+                    int(value) for value in payload["removed_episode_ids"]
+                }
+                values = [
+                    index
+                    for index in range(manifest_total)
+                    if index not in removed
+                ]
+            if values is None:
+                raise ValueError(
+                    "Episode JSON must contain episode_ids, "
+                    "retained_episode_ids, or removed_episode_ids"
+                )
+        else:
+            raise ValueError(
+                f"Unsupported episode-ID JSON payload in {path}"
+            )
+    else:
+        values = [
+            token
+            for token in re.split(r"[\s,]+", path.read_text().strip())
+            if token
+        ]
+    episode_ids = np.asarray([int(value) for value in values], dtype=np.int64)
+    if episode_ids.ndim != 1 or episode_ids.size == 0:
+        raise ValueError("Episode-ID cohort must be a non-empty 1D list")
+    if np.unique(episode_ids).size != episode_ids.size:
+        raise ValueError("Episode-ID cohort contains duplicates")
+    bad = episode_ids[
+        (episode_ids < 0) | (episode_ids >= int(total_episodes))
+    ]
+    if bad.size:
+        raise ValueError(
+            f"Episode-ID cohort contains out-of-range IDs: {bad.tolist()}"
+        )
+    return episode_ids
+
+
+def _batch_episode_ids(selected_episode_ids, offset, batch_size):
+    batch_ids = selected_episode_ids[offset : offset + batch_size]
+    if batch_ids.size != batch_size:
+        raise RuntimeError(
+            "Episode-ID cohort became misaligned with the evaluation loader: "
+            f"offset={offset}, batch_size={batch_size}, "
+            f"available={batch_ids.size}"
+        )
+    return batch_ids
 
 
 def _write_csv(path, rows):
@@ -588,8 +707,24 @@ def _collect_cell_rollout(
         image_size=config["image_size"],
         dataset_kwargs=config.get("dataset_kwargs"),
     )
+    selected_episode_ids = np.arange(len(dataset), dtype=np.int64)
+    if args.episode_ids_file is not None:
+        selected_episode_ids = _load_episode_ids(
+            args.episode_ids_file,
+            len(dataset),
+        )
     if args.max_episodes is not None:
-        dataset = Subset(dataset, range(min(int(args.max_episodes), len(dataset))))
+        selected_episode_ids = selected_episode_ids[
+            : min(int(args.max_episodes), selected_episode_ids.size)
+        ]
+    if (
+        selected_episode_ids.size != len(dataset)
+        or not np.array_equal(
+            selected_episode_ids,
+            np.arange(len(dataset), dtype=np.int64),
+        )
+    ):
+        dataset = Subset(dataset, selected_episode_ids.tolist())
     dataloader = DataLoader(
         dataset,
         batch_size=int(args.batch_size),
@@ -652,16 +787,35 @@ def _collect_cell_rollout(
     render_frames = not (args.unsupervised_only and args.no_rendered_frame_metrics)
     frame_unsupervised_accumulator = None
     frame_episode_rows = []
-    if args.unsupervised_only and render_frames:
+    frame_episode_metric_arrays = {}
+    compute_frame_unsupervised = bool(
+        render_frames
+        and (
+            args.unsupervised_only
+            or args.compute_unsupervised_frame_metrics
+        )
+    )
+    frame_unsup_expected_components = (
+        int(args.n_active)
+        if args.frame_unsup_expected_components is None
+        else int(args.frame_unsup_expected_components)
+    )
+    if frame_unsup_expected_components <= 0:
+        raise ValueError(
+            "--frame-unsup-expected-components must be positive; got "
+            f"{frame_unsup_expected_components}"
+        )
+    if compute_frame_unsupervised:
         from eval.metrics.frame_unsupervised import UnsupervisedFrameMetricsAccumulator
 
         frame_unsupervised_accumulator = UnsupervisedFrameMetricsAccumulator(
             horizon=int(horizon),
             cond_steps=int(cond_steps),
-            n_expected_objects=int(args.n_active),
+            n_expected_objects=frame_unsup_expected_components,
             background_threshold=float(args.frame_unsup_bg_threshold),
             min_component_area=float(args.frame_unsup_min_component_area),
             compute_components=not bool(args.frame_unsup_no_components),
+            background_mode=str(args.frame_unsup_background_mode),
         )
 
     episode_offset = 0
@@ -731,10 +885,10 @@ def _collect_cell_rollout(
             )
             if rollout is not None:
                 rollout = rollout.clamp(0.0, 1.0)
-            batch_episode_indices = np.arange(
+            batch_episode_indices = _batch_episode_ids(
+                selected_episode_ids,
                 episode_offset,
-                episode_offset + int(video.shape[0]),
-                dtype=np.int64,
+                int(video.shape[0]),
             )
             episode_offset += int(video.shape[0])
             q_latent = z_out["z_pos"].detach().cpu().numpy().astype(np.float32)
@@ -769,26 +923,34 @@ def _collect_cell_rollout(
                 posterior_q_all_px.append(posterior_q_px)
                 del posterior_out
 
-            if args.unsupervised_only:
-                if frame_unsupervised_accumulator is not None:
-                    rollout_np = rollout.detach().cpu().numpy().astype(np.float32, copy=False)
-                    batch_frame_metrics = frame_unsupervised_accumulator.update(rollout_np)
-                    if args.save_episode_diagnostics:
-                        from eval.metrics.frame_unsupervised import (
-                            summarize_frame_metric_arrays_by_episode,
-                        )
+            if frame_unsupervised_accumulator is not None:
+                rollout_np = rollout.detach().cpu().numpy().astype(
+                    np.float32,
+                    copy=False,
+                )
+                batch_frame_metrics = frame_unsupervised_accumulator.update(
+                    rollout_np
+                )
+                if args.save_episode_diagnostics:
+                    from eval.metrics.frame_unsupervised import (
+                        summarize_frame_metric_arrays_by_episode,
+                    )
 
-                        frame_episode_rows.extend(
-                            summarize_frame_metric_arrays_by_episode(
-                                batch_frame_metrics,
-                                horizon=int(horizon),
-                                cond_steps=int(cond_steps),
-                                episode_indices=batch_episode_indices,
-                                late_start=int(horizon) // 2,
-                                late_end=int(horizon),
-                            )
+                    for metric, values in batch_frame_metrics.items():
+                        frame_episode_metric_arrays.setdefault(metric, []).append(
+                            np.asarray(values)
                         )
-            else:
+                    frame_episode_rows.extend(
+                        summarize_frame_metric_arrays_by_episode(
+                            batch_frame_metrics,
+                            horizon=int(horizon),
+                            cond_steps=int(cond_steps),
+                            episode_indices=batch_episode_indices,
+                            late_start=int(horizon) // 2,
+                            late_end=int(horizon),
+                        )
+                    )
+            if not args.unsupervised_only:
                 pred_frames.append(rollout.detach().cpu().numpy().astype(np.float16))
                 gt_frames.append(video.detach().cpu().numpy().astype(np.float16))
             pred_q_all_latent.append(q_latent)
@@ -844,6 +1006,11 @@ def _collect_cell_rollout(
         precomputed["frame_unsupervised_summary"] = summary
     if frame_episode_rows:
         precomputed["frame_episode_rows"] = frame_episode_rows
+    if frame_episode_metric_arrays:
+        precomputed["frame_episode_metric_arrays"] = {
+            metric: np.concatenate(chunks, axis=0)
+            for metric, chunks in frame_episode_metric_arrays.items()
+        }
     metadata = {
         "cell": cell,
         "run_dir": str(run_dir),
@@ -852,10 +1019,24 @@ def _collect_cell_rollout(
         "split": args.split,
         "split_path": str(split_path),
         "num_episodes": int(arrays["pred_q_all_px_xy"].shape[0]),
+        "episode_ids_file": (
+            str(args.episode_ids_file.expanduser().resolve())
+            if args.episode_ids_file is not None
+            else None
+        ),
         "horizon": int(horizon),
         "available_horizon": int(available_horizon),
         "dataset_horizon": int(dataset_horizon),
         "unsupervised_only": bool(args.unsupervised_only),
+        "compute_unsupervised_frame_metrics": bool(
+            compute_frame_unsupervised
+        ),
+        "frame_unsupervised_expected_components": int(
+            frame_unsup_expected_components
+        ),
+        "frame_unsupervised_background_mode": str(
+            args.frame_unsup_background_mode
+        ),
         "rendered_frame_metrics": bool(render_frames),
         "cond_steps": int(cond_steps),
         "n_active": int(args.n_active),
@@ -1016,6 +1197,27 @@ def _compute_and_write_metrics(cell_dir, arrays, metadata, args, precomputed=Non
             merged["cell"] = metadata["cell"]
             episode_rows.append(merged)
         _write_csv(cell_dir / "episode_diagnostics.csv", episode_rows)
+        frame_episode_metric_arrays = precomputed.get(
+            "frame_episode_metric_arrays",
+            {},
+        )
+        if frame_episode_metric_arrays:
+            frame_payload = {
+                "episode_indices": np.asarray(episode_indices, dtype=np.int64),
+            }
+            for metric, values in frame_episode_metric_arrays.items():
+                values = np.asarray(values)
+                if values.shape[0] != frame_payload["episode_indices"].shape[0]:
+                    raise ValueError(
+                        f"per-episode frame metric {metric!r} has shape "
+                        f"{values.shape}, expected first dimension "
+                        f"{frame_payload['episode_indices'].shape[0]}"
+                    )
+                frame_payload[metric] = values
+            np.savez_compressed(
+                cell_dir / "frame_unsupervised_episode_metrics.npz",
+                **frame_payload,
+            )
     _write_json(cell_dir / "slot_selection_summary.json", slot_summary)
 
     combined = {
@@ -1110,7 +1312,18 @@ def main():
                 f"physics off-contact impulse={summary['physics_unsupervised']['off_contact_impulse_ratio']:.3f}"
             )
 
-    _write_json(args.output_dir / "all_rollout_eval_summaries.json", all_summaries)
+    root_summary_path = args.output_dir / "all_rollout_eval_summaries.json"
+    if args.merge_root_summary and root_summary_path.is_file():
+        with root_summary_path.open() as handle:
+            existing_summaries = json.load(handle)
+        if not isinstance(existing_summaries, dict):
+            raise ValueError(
+                f"Expected a JSON object in {root_summary_path}, "
+                f"got {type(existing_summaries).__name__}"
+            )
+        existing_summaries.update(all_summaries)
+        all_summaries = existing_summaries
+    _write_json(root_summary_path, all_summaries)
     print(f"\nWrote evaluation outputs to: {args.output_dir}")
 
 

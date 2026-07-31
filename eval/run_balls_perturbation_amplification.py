@@ -40,9 +40,11 @@ DEFAULT_OUTPUT_DIR = Path(
 )
 DEFAULT_CELLS = ["A", "B", "G_v4_warmstart"]
 DEFAULT_ANCHORS = "11,15,20,25,30"
+DEFAULT_RESIDUAL_SCALES = "1"
 DEFAULT_MODES = [
     "oracle_replay",
     "position_only",
+    "momentum_only",
     "position_velocity",
     "norm_matched_random",
 ]
@@ -54,6 +56,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--cells", nargs="+", default=DEFAULT_CELLS)
     parser.add_argument("--anchors", default=DEFAULT_ANCHORS)
+    parser.add_argument(
+        "--residual-scales",
+        default=DEFAULT_RESIDUAL_SCALES,
+        help=(
+            "Comma-separated multipliers applied to the selected residual. "
+            "Multiple values activate the scale-aware output layout."
+        ),
+    )
     parser.add_argument("--modes", nargs="+", default=DEFAULT_MODES)
     parser.add_argument(
         "--comparison-steps",
@@ -78,6 +88,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-episodes", type=int, default=None)
     parser.add_argument("--random-seed", type=int, default=0)
     parser.add_argument("--gswm-root", type=Path, default=DEFAULT_GSWM_ROOT)
+    parser.add_argument(
+        "--fd-endpoint-tolerance",
+        type=float,
+        default=1.0e-6,
+        help=(
+            "Pixel/frame tolerance used to compare the finite-difference "
+            "event proxy against exact simulator event labels."
+        ),
+    )
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument(
         "--no-save-frames",
@@ -103,6 +122,31 @@ def _parse_int_list(value: str | None) -> list[int] | None:
     if not out:
         raise ValueError(f"Expected comma-separated integers, got {value!r}")
     return out
+
+
+def _parse_float_list(value: str | None) -> list[float]:
+    if value is None:
+        raise ValueError("Expected comma-separated residual scales")
+    out = []
+    for piece in str(value).split(","):
+        piece = piece.strip()
+        if piece:
+            scale = float(piece)
+            if not np.isfinite(scale) or scale < 0.0:
+                raise ValueError(
+                    "Residual scales must be finite and nonnegative; "
+                    f"got {piece!r}"
+                )
+            out.append(scale)
+    if not out:
+        raise ValueError(f"Expected comma-separated floats, got {value!r}")
+    if len(set(out)) != len(out):
+        raise ValueError(f"Residual scales contain duplicates: {out}")
+    return out
+
+
+def _scale_token(scale: float) -> str:
+    return f"{float(scale):.8f}".rstrip("0").rstrip(".").replace(".", "p")
 
 
 def _write_json(path: Path, payload: dict[str, object]) -> None:
@@ -151,6 +195,135 @@ def _select_episode_rows(
     if rows.size == 0:
         raise ValueError("No episodes selected")
     return rows
+
+
+def _classify_anchor_states(
+    *,
+    simulator: BallsInteractionSimulator,
+    residuals: dict[str, np.ndarray],
+    cell: str,
+    anchor: int,
+    episode_rows: np.ndarray,
+    fd_endpoint_tolerance: float,
+) -> list[dict[str, object]]:
+    """Classify incoming and future transitions using exact simulator events."""
+    tolerance = float(fd_endpoint_tolerance)
+    if tolerance < 0.0:
+        raise ValueError(
+            f"fd_endpoint_tolerance must be nonnegative, got {tolerance}"
+        )
+    episode_indices = residuals["episode_indices"]
+    strata = []
+    for episode_row_value in episode_rows:
+        episode_row = int(episode_row_value)
+        episode_index = int(episode_indices[episode_row])
+        sl = slice(anchor - 1, None)
+        num_replay_steps = int(
+            residuals["gt_q_px_xy"][episode_row, sl].shape[0]
+        )
+        replay = simulator.simulate_from_state(
+            residuals["gt_q_px_xy"][episode_row, anchor - 1],
+            residuals["gt_v_px_xy"][episode_row, anchor - 1],
+            residuals["gt_sizes"][episode_row, sl],
+            residuals["gt_masses"][episode_row, sl],
+            residuals["gt_colors"][episode_row, sl],
+            residuals["gt_shapes"][episode_row, sl],
+            num_steps=num_replay_steps,
+            layers=residuals["gt_layers"][episode_row, sl],
+            present=residuals["gt_present"][episode_row, sl],
+            render=False,
+            return_events=True,
+        )
+        gt_positions = residuals["gt_q_px_xy"][episode_row, sl]
+        gt_velocities = residuals["gt_v_px_xy"][episode_row, sl]
+        if not np.array_equal(replay["positions"], gt_positions):
+            raise RuntimeError(
+                "Incoming-transition position replay was not bit exact for "
+                f"cell={cell}, episode={episode_index}, anchor={anchor}"
+            )
+        if not np.array_equal(replay["velocities"], gt_velocities):
+            raise RuntimeError(
+                "Incoming-transition velocity replay was not bit exact for "
+                f"cell={cell}, episode={episode_index}, anchor={anchor}"
+            )
+
+        wall_by_transition = replay["wall_bounce_by_transition"].astype(bool)
+        collision_by_transition = replay[
+            "object_collision_by_transition"
+        ].astype(bool)
+        event_by_transition = (
+            wall_by_transition | collision_by_transition
+        )
+        wall_affected = wall_by_transition[0]
+        collision_affected = replay[
+            "object_collision_by_transition"
+        ][0].astype(bool)
+        event_affected = wall_affected | collision_affected
+        future_event_any = event_by_transition[1:].any(axis=1)
+        future_indices = np.flatnonzero(future_event_any)
+        first_future_event_transition = (
+            int(future_indices[0] + 1) if future_indices.size else -1
+        )
+        if first_future_event_transition < 0:
+            future_contact_stratum = "no_future_contact"
+        elif first_future_event_transition <= 5:
+            future_contact_stratum = "future_contact_1_5"
+        elif first_future_event_transition <= 20:
+            future_contact_stratum = "future_contact_6_20"
+        else:
+            future_contact_stratum = "future_contact_after_20"
+        fd_velocity = (
+            residuals["gt_q_px_xy"][episode_row, anchor]
+            - residuals["gt_q_px_xy"][episode_row, anchor - 1]
+        )
+        endpoint_velocity = residuals["gt_v_px_xy"][episode_row, anchor]
+        fd_endpoint_error = np.linalg.norm(
+            fd_velocity - endpoint_velocity,
+            axis=-1,
+        )
+        fd_affected = fd_endpoint_error > tolerance
+        event_any = bool(event_affected.any())
+        fd_any = bool(fd_affected.any())
+        row = {
+            "cell": cell,
+            "episode_row": episode_row,
+            "episode_index": episode_index,
+            "anchor": int(anchor),
+            "incoming_object_collision": int(collision_affected.any()),
+            "incoming_wall_bounce": int(wall_affected.any()),
+            "incoming_velocity_change": int(event_any),
+            "first_future_event_transition": first_future_event_transition,
+            "future_contact_stratum": future_contact_stratum,
+            "future_object_collision": int(collision_by_transition[1:].any()),
+            "future_wall_bounce": int(wall_by_transition[1:].any()),
+            "affected_object_count": int(event_affected.sum()),
+            "affected_object_ids": ",".join(
+                str(index) for index in np.flatnonzero(event_affected)
+            ),
+            "fd_affected_object_count": int(fd_affected.sum()),
+            "fd_affected_object_ids": ",".join(
+                str(index) for index in np.flatnonzero(fd_affected)
+            ),
+            "fd_endpoint_tolerance_px_per_frame": tolerance,
+            "fd_endpoint_rmse_px_per_frame": float(
+                np.sqrt(np.mean(fd_endpoint_error**2))
+            ),
+            "fd_endpoint_max_px_per_frame": float(fd_endpoint_error.max()),
+            "fd_proxy_affected": int(fd_any),
+            "event_proxy_agree": int(event_any == fd_any),
+            "state_stratum": (
+                "collision_conditioned" if event_any else "free_flight"
+            ),
+        }
+        for object_index, value in enumerate(fd_endpoint_error):
+            row[
+                f"fd_endpoint_error_object_{object_index}_px_per_frame"
+            ] = float(value)
+            row[f"event_affected_object_{object_index}"] = int(
+                event_affected[object_index]
+            )
+        strata.append(row)
+    return strata
 
 
 def _normalized_frame_mse(a: np.ndarray, b: np.ndarray) -> float:
@@ -278,6 +451,7 @@ def _initial_state_for_mode(
     mode: str,
     perturbation_source: str,
     rng: np.random.Generator,
+    residual_scale: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     q_gt = residuals["gt_q_px_xy"][episode_row, anchor].astype(np.float64)
     v_gt = residuals["gt_v_px_xy"][episode_row, anchor].astype(np.float64)
@@ -311,8 +485,27 @@ def _initial_state_for_mode(
         )
     else:
         raise ValueError(f"Unknown perturbation source: {perturbation_source}")
+    residual_scale = float(residual_scale)
+    if not np.isfinite(residual_scale) or residual_scale < 0.0:
+        raise ValueError(
+            "residual_scale must be finite and nonnegative; "
+            f"got {residual_scale}"
+        )
+    delta_q = residual_scale * delta_q
+    delta_v = residual_scale * delta_v
     if mode == "position_only":
         return q_gt + delta_q, v_gt
+    if mode == "momentum_only":
+        mass = residuals["gt_masses"][episode_row, anchor].astype(
+            np.float64
+        )[:, None]
+        if np.any(mass <= 0.0):
+            raise ValueError(
+                "momentum_only requires strictly positive object masses"
+            )
+        momentum_gt = mass * v_gt
+        delta_momentum = mass * delta_v
+        return q_gt, (momentum_gt + delta_momentum) / mass
     if mode == "position_velocity":
         return q_gt + delta_q, v_gt + delta_v
     if mode == "norm_matched_random":
@@ -385,6 +578,9 @@ def _simulate_mode_anchor(
     save_frames: bool,
     overwrite: bool,
     comparison_steps: int,
+    strata_by_episode_row: dict[int, dict[str, object]],
+    residual_scale: float = 1.0,
+    scale_aware_layout: bool = False,
 ) -> list[dict[str, object]]:
     horizon = int(residuals["gt_q_px_xy"].shape[1])
     if anchor <= 0 or anchor >= horizon:
@@ -402,6 +598,8 @@ def _simulate_mode_anchor(
         / f"anchor_{anchor:03d}"
         / mode
     )
+    if scale_aware_layout:
+        mode_dir = mode_dir / f"scale={_scale_token(residual_scale)}"
     states_path = mode_dir / "simulated_states.npz"
     frames_path = mode_dir / "simulated_frames.npz"
     if states_path.exists() and not overwrite:
@@ -415,6 +613,8 @@ def _simulate_mode_anchor(
     frames = []
     initial_positions = []
     initial_velocities = []
+    initial_masses = []
+    initial_momenta = []
     rows = []
     episode_indices = residuals["episode_indices"]
 
@@ -431,6 +631,7 @@ def _simulate_mode_anchor(
             mode=mode,
             perturbation_source=perturbation_source,
             rng=rng,
+            residual_scale=residual_scale,
         )
         sl = slice(anchor, anchor + num_steps)
         sim = simulator.simulate_from_state(
@@ -465,10 +666,29 @@ def _simulate_mode_anchor(
             "perturbation_source": perturbation_source,
             "anchor": int(anchor),
             "mode": mode,
+            "residual_scale": float(residual_scale),
+            "error_reduction_factor": (
+                math.inf
+                if float(residual_scale) == 0.0
+                else 1.0 / float(residual_scale)
+            ),
             "episode_row": episode_row,
             "episode_index": episode_index,
             "num_steps": int(num_steps),
         }
+        if episode_row not in strata_by_episode_row:
+            raise KeyError(
+                f"Missing state stratum for episode_row={episode_row}, "
+                f"anchor={anchor}"
+            )
+        stratum = strata_by_episode_row[episode_row]
+        row.update(
+            {
+                key: value
+                for key, value in stratum.items()
+                if key not in {"cell", "episode_row", "episode_index", "anchor"}
+            }
+        )
         row.update(
             _metric_bundle(
                 prefix="learned",
@@ -522,6 +742,12 @@ def _simulate_mode_anchor(
         velocities.append(sim_velocities)
         initial_positions.append(q0.astype(np.float64, copy=False))
         initial_velocities.append(v0.astype(np.float64, copy=False))
+        mass0 = residuals["gt_masses"][episode_row, anchor].astype(
+            np.float64,
+            copy=False,
+        )
+        initial_masses.append(mass0)
+        initial_momenta.append(mass0[:, None] * v0)
         if save_frames and sim_frames is not None:
             frames.append(sim_frames.astype(np.uint8, copy=False))
 
@@ -530,11 +756,14 @@ def _simulate_mode_anchor(
         cell=np.asarray(cell),
         perturbation_source=np.asarray(perturbation_source),
         mode=np.asarray(mode),
+        residual_scale=np.asarray(residual_scale, dtype=np.float64),
         anchor=np.asarray(anchor, dtype=np.int64),
         episode_rows=episode_rows.astype(np.int64, copy=False),
         episode_indices=episode_indices[episode_rows].astype(np.int64, copy=False),
         initial_positions=np.stack(initial_positions, axis=0),
         initial_velocities=np.stack(initial_velocities, axis=0),
+        initial_masses=np.stack(initial_masses, axis=0),
+        initial_momenta=np.stack(initial_momenta, axis=0),
         positions=np.stack(positions, axis=0),
         velocities=np.stack(velocities, axis=0),
     )
@@ -544,6 +773,7 @@ def _simulate_mode_anchor(
             cell=np.asarray(cell),
             perturbation_source=np.asarray(perturbation_source),
             mode=np.asarray(mode),
+            residual_scale=np.asarray(residual_scale, dtype=np.float64),
             anchor=np.asarray(anchor, dtype=np.int64),
             episode_rows=episode_rows.astype(np.int64, copy=False),
             episode_indices=episode_indices[episode_rows].astype(np.int64, copy=False),
@@ -559,8 +789,9 @@ def _run_cell(
     cell: str,
     anchors: list[int],
     modes: list[str],
+    residual_scales: list[float],
     simulator: BallsInteractionSimulator,
-) -> list[dict[str, object]]:
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     residual_path = args.inputs_dir / f"{cell}_residuals.npz"
     residuals = _load_npz(residual_path)
     horizon = int(residuals["gt_q_px_xy"].shape[1])
@@ -581,43 +812,76 @@ def _run_cell(
         max_episodes=args.max_episodes,
     )
     cell_rows = []
+    cell_strata = []
     for anchor in anchors:
+        anchor_strata = _classify_anchor_states(
+            simulator=simulator,
+            residuals=residuals,
+            cell=cell,
+            anchor=int(anchor),
+            episode_rows=episode_rows,
+            fd_endpoint_tolerance=float(args.fd_endpoint_tolerance),
+        )
+        strata_by_episode_row = {
+            int(row["episode_row"]): row for row in anchor_strata
+        }
+        cell_strata.extend(anchor_strata)
         anchor_rows = []
+        scale_aware_layout = (
+            len(residual_scales) != 1
+            or float(residual_scales[0]) != 1.0
+        )
+        num_variants = 1 + sum(
+            len(residual_scales) for mode in modes if mode != "oracle_replay"
+        )
         print(
             f"cell={cell} anchor={anchor:03d}: "
-            f"{len(episode_rows)} episodes x {len(modes)} modes",
+            f"{len(episode_rows)} episodes x {num_variants} variants; "
+            f"free_flight="
+            f"{sum(row['state_stratum'] == 'free_flight' for row in anchor_strata)}, "
+            f"collision_conditioned="
+            f"{sum(row['state_stratum'] == 'collision_conditioned' for row in anchor_strata)}",
             flush=True,
         )
         for mode in modes:
-            mode_rows = _simulate_mode_anchor(
-                simulator=simulator,
-                residuals=residuals,
-                cell=cell,
-                anchor=int(anchor),
-                mode=mode,
-                episode_rows=episode_rows,
-                output_dir=args.output_dir,
-                random_seed=int(args.random_seed),
-                perturbation_source=str(args.perturbation_source),
-                render_frames=not bool(args.no_render_frames),
-                save_frames=not bool(args.no_save_frames)
-                and not bool(args.no_render_frames),
-                overwrite=bool(args.overwrite),
-                comparison_steps=comparison_steps,
-            )
-            if mode == "oracle_replay":
-                _assert_exact_oracle_rows(
-                    mode_rows,
+            mode_scales = [0.0] if mode == "oracle_replay" else residual_scales
+            for residual_scale in mode_scales:
+                mode_rows = _simulate_mode_anchor(
+                    simulator=simulator,
+                    residuals=residuals,
                     cell=cell,
                     anchor=int(anchor),
-                    require_frames=not bool(args.no_render_frames),
+                    mode=mode,
+                    episode_rows=episode_rows,
+                    output_dir=args.output_dir,
+                    random_seed=int(args.random_seed),
+                    perturbation_source=str(args.perturbation_source),
+                    render_frames=not bool(args.no_render_frames),
+                    save_frames=not bool(args.no_save_frames)
+                    and not bool(args.no_render_frames),
+                    overwrite=bool(args.overwrite),
+                    comparison_steps=comparison_steps,
+                    strata_by_episode_row=strata_by_episode_row,
+                    residual_scale=float(residual_scale),
+                    scale_aware_layout=scale_aware_layout,
                 )
-                print("  exact oracle replay gate: passed", flush=True)
-            anchor_rows.extend(mode_rows)
-            print(
-                f"  mode={mode}: wrote {len(mode_rows)} episode rows",
-                flush=True,
-            )
+                if mode == "oracle_replay" or float(residual_scale) == 0.0:
+                    _assert_exact_oracle_rows(
+                        mode_rows,
+                        cell=cell,
+                        anchor=int(anchor),
+                        require_frames=not bool(args.no_render_frames),
+                    )
+                    print(
+                        "  exact zero-residual replay gate: passed",
+                        flush=True,
+                    )
+                anchor_rows.extend(mode_rows)
+                print(
+                    f"  mode={mode}, scale={residual_scale:g}: "
+                    f"wrote {len(mode_rows)} episode rows",
+                    flush=True,
+                )
         anchor_dir = (
             args.output_dir
             / f"model={cell}"
@@ -628,7 +892,8 @@ def _run_cell(
         cell_rows.extend(anchor_rows)
     cell_dir = args.output_dir / f"model={cell}" / f"source={args.perturbation_source}"
     _write_csv(cell_dir / "metrics.csv", cell_rows)
-    return cell_rows
+    _write_csv(cell_dir / "anchor_state_strata.csv", cell_strata)
+    return cell_rows, cell_strata
 
 
 def main() -> None:
@@ -636,6 +901,7 @@ def main() -> None:
     args.inputs_dir = args.inputs_dir.resolve()
     args.output_dir = args.output_dir.resolve()
     anchors = _parse_int_list(args.anchors)
+    residual_scales = _parse_float_list(args.residual_scales)
     modes = list(args.modes)
     unknown_modes = sorted(set(modes) - set(DEFAULT_MODES))
     if unknown_modes:
@@ -654,6 +920,11 @@ def main() -> None:
         "cells": list(args.cells),
         "anchors": anchors,
         "modes": modes,
+        "residual_scales": residual_scales,
+        "scale_aware_layout": (
+            len(residual_scales) != 1
+            or float(residual_scales[0]) != 1.0
+        ),
         "comparison_steps": args.comparison_steps,
         "comparison_steps_policy": (
             "explicit" if args.comparison_steps is not None else "largest_common_window"
@@ -669,6 +940,15 @@ def main() -> None:
         "episodes": args.episodes,
         "max_episodes": args.max_episodes,
         "random_seed": int(args.random_seed),
+        "fd_endpoint_tolerance_px_per_frame": float(
+            args.fd_endpoint_tolerance
+        ),
+        "state_strata": [
+            "all",
+            "free_flight",
+            "collision_conditioned",
+        ],
+        "state_stratum_source": "exact_simulator_incoming_transition_events",
         "gswm_root": str(args.gswm_root),
         "render_frames": not bool(args.no_render_frames),
         "save_frames": not bool(args.no_save_frames)
@@ -680,16 +960,21 @@ def main() -> None:
         shape_dir=args.gswm_root / "scripts" / "dataset_balls" / "shapes",
     )
     all_rows = []
+    all_strata = []
     for cell in args.cells:
-        rows = _run_cell(
+        rows, strata = _run_cell(
             args=args,
             cell=cell,
             anchors=anchors,
             modes=modes,
+            residual_scales=residual_scales,
             simulator=simulator,
         )
         all_rows.extend(rows)
+        all_strata.extend(strata)
+    _write_csv(args.output_dir / "anchor_state_strata.csv", all_strata)
     _write_csv(args.output_dir / "perturbation_amplification_metrics_raw.csv", all_rows)
+    print(f"Wrote {args.output_dir / 'anchor_state_strata.csv'}")
     print(f"Wrote {args.output_dir / 'perturbation_amplification_metrics_raw.csv'}")
 
 

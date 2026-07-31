@@ -4,6 +4,7 @@ def stage6_position_model_kwargs(config):
         "dynamics_prior_type": config.get("dynamics_prior_type", "legacy"),
         "position_prior_type": config.get("position_prior_type"),
         "dataset_name": config.get("ds"),
+        "num_static_frames": config.get("num_static_frames", 4),
         "dynamics_temporal_relative_bias": config.get(
             "dynamics_temporal_relative_bias", True
         ),
@@ -12,6 +13,24 @@ def stage6_position_model_kwargs(config):
         ),
         "dynamics_relation_dim": config.get("dynamics_relation_dim", 64),
         "dynamics_max_delta": config.get("dynamics_max_delta", 1.0),
+        "dynamics_pair_bias_hidden_dim": config.get(
+            "dynamics_pair_bias_hidden_dim", 64
+        ),
+        "dynamics_pair_bias_symmetric": config.get(
+            "dynamics_pair_bias_symmetric", True
+        ),
+        "dynamics_pair_bias_max_abs": config.get(
+            "dynamics_pair_bias_max_abs", 1.0
+        ),
+        "dynamics_pair_bias_num_layers": config.get(
+            "dynamics_pair_bias_num_layers", 2
+        ),
+        "dynamics_pair_bias_detach_static": config.get(
+            "dynamics_pair_bias_detach_static", True
+        ),
+        "dynamics_pair_bias_content_norm": config.get(
+            "dynamics_pair_bias_content_norm", "layernorm"
+        ),
         "dynamics_dt": config.get("dynamics_dt", 1.0),
         "dynamics_relation_aggregation": config.get(
             "dynamics_relation_aggregation",

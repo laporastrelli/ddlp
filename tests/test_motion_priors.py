@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 
+import pytest
 import torch
 
 from modules.motion_priors.base import (
@@ -8,7 +9,14 @@ from modules.motion_priors.base import (
     normalized_to_pixel_coordinates,
     pixel_to_normalized_coordinates,
 )
-from modules.motion_priors.absolute import PositionOnlyNativeDeltaPrior
+from modules.motion_priors.absolute import (
+    PositionOnlyNativeDeltaPrior,
+    ScaleContentPairBiasNativeDeltaPrior,
+    ScaleContentConditionedNativeDeltaPrior,
+    ScaleConditionedNativeDeltaPrior,
+    ScalePairBiasNativeDeltaPrior,
+    StaticPairAttentionBias,
+)
 from modules.motion_priors.collision import FreeCollisionPositionPrior
 from modules.motion_priors.factory import (
     build_position_prior,
@@ -122,6 +130,16 @@ def test_dataset_factory_resolution():
         resolve_position_prior_type("native_delta_position", "balls")
         == "position_only_native_delta"
     )
+    assert (
+        resolve_position_prior_type("native_delta_scale", "stage2_balls")
+        == "scale_conditioned_native_delta"
+    )
+    assert (
+        resolve_position_prior_type(
+            "native_delta_scale_content", "stage2_balls"
+        )
+        == "scale_content_conditioned_native_delta"
+    )
 
 
 def test_position_only_native_delta_prior_is_q_only_residual():
@@ -152,6 +170,692 @@ def test_factory_builds_position_only_native_delta_prior():
     )
     assert resolved == "position_only_native_delta"
     assert isinstance(prior, PositionOnlyNativeDeltaPrior)
+
+
+def _scale_conditioned_native_delta(**kwargs):
+    defaults = dict(
+        block_size=5,
+        image_size=64,
+        hidden_dim=32,
+        n_head=4,
+        n_layer=1,
+        scale_min=0.1,
+        scale_max=0.35,
+    )
+    defaults.update(kwargs)
+    return ScaleConditionedNativeDeltaPrior(**defaults)
+
+
+def test_scale_conditioned_native_delta_requires_static_xy_scale():
+    prior = _scale_conditioned_native_delta()
+    q = torch.randn(2, 5, 3, 2).tanh()
+    with pytest.raises(ValueError, match="requires static scale logits"):
+        prior(q)
+    with pytest.raises(ValueError, match=r"\[B,K,2\]"):
+        prior(q, scale=torch.zeros(2, 5, 3, 2))
+    with pytest.raises(ValueError, match=r"\[B,K,2\]"):
+        prior(q, scale=torch.zeros(2, 3, 1))
+
+
+def test_scale_conditioned_native_delta_uses_bounded_xy_scale():
+    prior = _scale_conditioned_native_delta()
+    q = torch.randn(2, 5, 3, 2).tanh()
+    scale_logits = torch.tensor(
+        [
+            [[-1.0, 0.0], [0.5, 1.0], [2.0, -2.0]],
+            [[0.2, -0.2], [0.7, -0.7], [1.5, -1.5]],
+        ]
+    )
+    output = prior(q, scale=scale_logits)
+    expected = 0.1 + 0.25 * torch.sigmoid(scale_logits)
+    assert torch.allclose(
+        output["diagnostics"]["scale_norm"], expected
+    )
+    assert output["mu"].shape == q.shape
+    assert output["logvar"].shape == q.shape
+
+
+def test_scale_conditioned_native_delta_migrates_q_only_checkpoint_exactly():
+    old_prior = PositionOnlyNativeDeltaPrior(
+        block_size=5,
+        image_size=64,
+        hidden_dim=32,
+        n_head=4,
+        n_layer=1,
+    ).eval()
+    new_prior = _scale_conditioned_native_delta().eval()
+    incompatible = new_prior.load_state_dict(
+        old_prior.state_dict(), strict=False
+    )
+    assert set(incompatible.missing_keys) == {
+        "scale_projection.0.weight",
+        "scale_projection.0.bias",
+        "scale_projection.2.weight",
+        "scale_projection.2.bias",
+    }
+    assert not incompatible.unexpected_keys
+
+    q = torch.randn(2, 5, 3, 2).tanh()
+    scale = torch.randn(2, 3, 2)
+    old_output = old_prior(q)
+    new_output = new_prior(q, scale=scale)
+    assert torch.equal(old_output["mu"], new_output["mu"])
+    assert torch.equal(old_output["logvar"], new_output["logvar"])
+
+
+def test_scale_conditioned_native_delta_can_learn_scale_dependence():
+    torch.manual_seed(23)
+    prior = _scale_conditioned_native_delta().eval()
+    with torch.no_grad():
+        prior.scale_projection[-1].weight.normal_(std=0.2)
+        prior.output[-1].weight.normal_(std=0.2)
+
+    q = torch.randn(2, 5, 3, 2).tanh()
+    scale_a = torch.zeros(2, 3, 2)
+    scale_b = scale_a.clone()
+    scale_b[:, 0, 0] = 2.0
+    output_a = prior(q, scale=scale_a)["mu"]
+    output_b = prior(q, scale=scale_b)["mu"]
+    assert not torch.allclose(output_a, output_b)
+
+    prior.zero_grad(set_to_none=True)
+    output_b.square().mean().backward()
+    scale_grad = sum(
+        parameter.grad.abs().sum()
+        for parameter in prior.scale_projection.parameters()
+        if parameter.grad is not None
+    )
+    assert scale_grad > 0
+
+
+def test_scale_conditioned_native_delta_is_jointly_slot_permutation_equivariant():
+    torch.manual_seed(29)
+    prior = _scale_conditioned_native_delta().eval()
+    with torch.no_grad():
+        prior.scale_projection[-1].weight.normal_(std=0.2)
+        prior.output[-1].weight.normal_(std=0.2)
+
+    q = torch.randn(2, 5, 3, 2).tanh()
+    scale = torch.randn(2, 3, 2)
+    permutation = torch.tensor([2, 0, 1])
+    output = prior(q, scale=scale)["mu"]
+    permuted_output = prior(
+        q[:, :, permutation],
+        scale=scale[:, permutation],
+    )["mu"]
+    assert torch.allclose(
+        permuted_output,
+        output[:, :, permutation],
+        atol=1e-6,
+        rtol=1e-6,
+    )
+
+
+def test_factory_builds_scale_conditioned_native_delta_prior():
+    prior, resolved = build_position_prior(
+        "scale_conditioned_native_delta",
+        dataset_name="stage2_balls",
+        block_size=5,
+        image_size=64,
+        hidden_dim=32,
+        n_head=4,
+        n_layer=1,
+        scale_min=0.1,
+        scale_max=0.35,
+    )
+    assert resolved == "scale_conditioned_native_delta"
+    assert isinstance(prior, ScaleConditionedNativeDeltaPrior)
+    assert prior.scale_min == 0.1
+    assert prior.scale_max == 0.35
+
+
+def _scale_content_conditioned_native_delta(**kwargs):
+    defaults = dict(
+        block_size=5,
+        image_size=64,
+        hidden_dim=32,
+        n_head=4,
+        n_layer=1,
+        scale_min=0.1,
+        scale_max=0.35,
+        content_dim=3,
+    )
+    defaults.update(kwargs)
+    return ScaleContentConditionedNativeDeltaPrior(**defaults)
+
+
+def test_scale_content_native_delta_requires_static_slot_content():
+    prior = _scale_content_conditioned_native_delta()
+    q = torch.randn(2, 5, 3, 2).tanh()
+    scale = torch.randn(2, 3, 2)
+    with pytest.raises(ValueError, match="requires static content"):
+        prior(q, scale=scale)
+    with pytest.raises(
+        ValueError, match=r"\[B,K,content_dim\]"
+    ):
+        prior(
+            q,
+            scale=scale,
+            content=torch.zeros(2, 5, 3, 3),
+        )
+    with pytest.raises(
+        ValueError, match=r"\[B,K,content_dim\]"
+    ):
+        prior(
+            q,
+            scale=scale,
+            content=torch.zeros(2, 3, 2),
+        )
+
+
+def test_scale_content_native_delta_migrates_scale_checkpoint_exactly():
+    scale_prior = _scale_conditioned_native_delta().eval()
+    content_prior = _scale_content_conditioned_native_delta().eval()
+    incompatible = content_prior.load_state_dict(
+        scale_prior.state_dict(), strict=False
+    )
+    assert set(incompatible.missing_keys) == {
+        "content_projection.0.weight",
+        "content_projection.0.bias",
+        "content_projection.2.weight",
+        "content_projection.2.bias",
+    }
+    assert not incompatible.unexpected_keys
+
+    q = torch.randn(2, 5, 3, 2).tanh()
+    scale = torch.randn(2, 3, 2)
+    content = torch.randn(2, 3, 3)
+    scale_output = scale_prior(q, scale=scale)
+    content_output = content_prior(
+        q,
+        scale=scale,
+        content=content,
+    )
+    assert torch.equal(scale_output["mu"], content_output["mu"])
+    assert torch.equal(
+        scale_output["logvar"], content_output["logvar"]
+    )
+
+
+def test_scale_content_native_delta_can_learn_content_dependence():
+    torch.manual_seed(41)
+    prior = _scale_content_conditioned_native_delta().eval()
+    with torch.no_grad():
+        prior.content_projection[-1].weight.normal_(std=0.2)
+        prior.output[-1].weight.normal_(std=0.2)
+
+    q = torch.randn(2, 5, 3, 2).tanh()
+    scale = torch.randn(2, 3, 2)
+    content_a = torch.zeros(2, 3, 3)
+    content_b = content_a.clone()
+    content_b[:, 0, 0] = 2.0
+    output_a = prior(
+        q, scale=scale, content=content_a
+    )["mu"]
+    output_b = prior(
+        q, scale=scale, content=content_b
+    )["mu"]
+    assert not torch.allclose(output_a, output_b)
+
+    prior.zero_grad(set_to_none=True)
+    output_b.square().mean().backward()
+    content_grad = sum(
+        parameter.grad.abs().sum()
+        for parameter in prior.content_projection.parameters()
+        if parameter.grad is not None
+    )
+    assert content_grad > 0
+
+
+def test_scale_content_native_delta_is_jointly_slot_permutation_equivariant():
+    torch.manual_seed(43)
+    prior = _scale_content_conditioned_native_delta().eval()
+    with torch.no_grad():
+        prior.scale_projection[-1].weight.normal_(std=0.2)
+        prior.content_projection[-1].weight.normal_(std=0.2)
+        prior.output[-1].weight.normal_(std=0.2)
+
+    q = torch.randn(2, 5, 3, 2).tanh()
+    scale = torch.randn(2, 3, 2)
+    content = torch.randn(2, 3, 3)
+    permutation = torch.tensor([2, 0, 1])
+    output = prior(q, scale=scale, content=content)["mu"]
+    permuted_output = prior(
+        q[:, :, permutation],
+        scale=scale[:, permutation],
+        content=content[:, permutation],
+    )["mu"]
+    assert torch.allclose(
+        permuted_output,
+        output[:, :, permutation],
+        atol=1e-6,
+        rtol=1e-6,
+    )
+
+
+def test_factory_builds_scale_content_conditioned_native_delta_prior():
+    prior, resolved = build_position_prior(
+        "scale_content_conditioned_native_delta",
+        dataset_name="stage2_balls",
+        block_size=5,
+        image_size=64,
+        hidden_dim=32,
+        n_head=4,
+        n_layer=1,
+        scale_min=0.1,
+        scale_max=0.35,
+        content_dim=3,
+    )
+    assert resolved == "scale_content_conditioned_native_delta"
+    assert isinstance(
+        prior, ScaleContentConditionedNativeDeltaPrior
+    )
+    assert prior.content_dim == 3
+
+
+def _scale_pair_bias_native_delta(**kwargs):
+    defaults = dict(
+        block_size=5,
+        image_size=64,
+        hidden_dim=32,
+        n_head=4,
+        n_layer=2,
+        scale_min=0.1,
+        scale_max=0.35,
+        pair_bias_hidden_dim=16,
+    )
+    defaults.update(kwargs)
+    return ScalePairBiasNativeDeltaPrior(**defaults)
+
+
+def _scale_content_pair_bias_native_delta(**kwargs):
+    defaults = dict(
+        block_size=5,
+        image_size=64,
+        hidden_dim=32,
+        n_head=4,
+        n_layer=2,
+        scale_min=0.1,
+        scale_max=0.35,
+        content_dim=3,
+        pair_bias_hidden_dim=16,
+    )
+    defaults.update(kwargs)
+    return ScaleContentPairBiasNativeDeltaPrior(**defaults)
+
+
+def _activate_pair_bias_prior(prior):
+    with torch.no_grad():
+        prior.pair_bias_encoder.network[-1].weight.normal_(std=0.2)
+        prior.output[-1].weight.normal_(std=0.2)
+
+
+def test_static_pair_attention_bias_is_symmetric_bounded_and_off_diagonal():
+    torch.manual_seed(47)
+    encoder = StaticPairAttentionBias(
+        attribute_dim=3,
+        hidden_dim=16,
+        n_head=4,
+        symmetric=True,
+        max_abs=1.25,
+    )
+    with torch.no_grad():
+        encoder.network[-1].weight.normal_(std=0.5)
+        encoder.network[-1].bias.normal_(std=0.5)
+    bias = encoder(torch.randn(2, 3, 3))
+    assert bias.shape == (2, 4, 3, 3)
+    assert torch.allclose(bias, bias.transpose(-2, -1))
+    assert bias.abs().max() <= 1.250001
+    assert torch.equal(
+        bias.diagonal(dim1=-2, dim2=-1),
+        torch.zeros(2, 4, 3),
+    )
+
+
+@pytest.mark.parametrize(
+    "constructor,extra_kwargs",
+    [
+        (_scale_pair_bias_native_delta, {}),
+        (
+            _scale_content_pair_bias_native_delta,
+            {"content": torch.randn(2, 3, 3)},
+        ),
+    ],
+)
+def test_pair_bias_native_delta_migrates_q_only_checkpoint_exactly(
+    constructor,
+    extra_kwargs,
+):
+    old_prior = PositionOnlyNativeDeltaPrior(
+        block_size=5,
+        image_size=64,
+        hidden_dim=32,
+        n_head=4,
+        n_layer=2,
+    ).eval()
+    new_prior = constructor().eval()
+    incompatible = new_prior.load_state_dict(
+        old_prior.state_dict(),
+        strict=False,
+    )
+    assert set(incompatible.missing_keys) == {
+        "pair_bias_encoder.network.0.weight",
+        "pair_bias_encoder.network.0.bias",
+        "pair_bias_encoder.network.2.weight",
+        "pair_bias_encoder.network.2.bias",
+    }
+    assert not incompatible.unexpected_keys
+
+    q = torch.randn(2, 5, 3, 2).tanh()
+    scale = torch.randn(2, 3, 2)
+    old_output = old_prior(q)
+    new_output = new_prior(
+        q,
+        scale=scale,
+        **extra_kwargs,
+    )
+    assert torch.equal(old_output["mu"], new_output["mu"])
+    assert torch.equal(old_output["logvar"], new_output["logvar"])
+    assert torch.count_nonzero(
+        new_output["diagnostics"]["pair_attention_bias"]
+    ) == 0
+
+
+def test_pair_bias_defaults_to_last_two_or_all_available_layers():
+    three_layer = _scale_pair_bias_native_delta(n_layer=3)
+    assert three_layer.pair_bias_encoder.max_abs == 1.0
+    assert three_layer.pair_bias_num_layers == 2
+    assert three_layer.pair_bias_start_layer == 1
+
+    one_layer = _scale_pair_bias_native_delta(n_layer=1)
+    assert one_layer.pair_bias_num_layers == 1
+    assert one_layer.pair_bias_start_layer == 0
+
+
+def test_pair_bias_is_injected_only_into_configured_final_layers():
+    prior = _scale_pair_bias_native_delta(n_layer=3).eval()
+    seen_bias = []
+    for block in prior.transformer.blocks:
+        original_forward = block.attn.forward
+
+        def record_forward(
+            x,
+            particle_attention_bias=None,
+            *,
+            _original_forward=original_forward,
+        ):
+            seen_bias.append(particle_attention_bias is not None)
+            return _original_forward(
+                x,
+                particle_attention_bias=particle_attention_bias,
+            )
+
+        block.attn.forward = record_forward
+
+    prior(
+        torch.randn(1, 5, 3, 2).tanh(),
+        scale=torch.randn(1, 3, 2),
+    )
+    assert seen_bias == [False, True, True]
+
+
+def test_scale_pair_bias_can_change_attention_without_changing_q_tokens():
+    torch.manual_seed(53)
+    prior = _scale_pair_bias_native_delta().eval()
+    _activate_pair_bias_prior(prior)
+    q = torch.randn(2, 5, 3, 2).tanh()
+    scale_a = torch.zeros(2, 3, 2)
+    scale_b = scale_a.clone()
+    scale_b[:, 0] = torch.tensor([2.0, -1.0])
+
+    output_a = prior(q, scale=scale_a)
+    output_b = prior(q, scale=scale_b)
+    assert not torch.allclose(output_a["mu"], output_b["mu"])
+    assert prior.input_projection[0].in_features == 2
+    assert not hasattr(prior, "scale_projection")
+    assert output_b["diagnostics"]["pair_attention_bias"].shape == (
+        2,
+        4,
+        3,
+        3,
+    )
+
+
+def test_scale_content_pair_bias_requires_static_slot_attributes():
+    prior = _scale_content_pair_bias_native_delta()
+    q = torch.randn(2, 5, 3, 2).tanh()
+    scale = torch.randn(2, 3, 2)
+    content = torch.randn(2, 3, 3)
+    with pytest.raises(ValueError, match="static scale logits"):
+        prior(q, content=content)
+    with pytest.raises(ValueError, match="static content"):
+        prior(q, scale=scale)
+    with pytest.raises(ValueError, match=r"\[B,K,3\]"):
+        prior(
+            q,
+            scale=scale,
+            content=torch.randn(2, 5, 3, 3),
+        )
+
+
+def test_scale_content_pair_bias_can_learn_content_dependence():
+    torch.manual_seed(59)
+    prior = _scale_content_pair_bias_native_delta().eval()
+    _activate_pair_bias_prior(prior)
+    q = torch.randn(2, 5, 3, 2).tanh()
+    scale = torch.randn(2, 3, 2)
+    content_a = torch.randn(2, 3, 3)
+    content_b = content_a.clone()
+    content_b[:, 0] = torch.tensor([3.0, -2.0, 1.0])
+    output_a = prior(
+        q,
+        scale=scale,
+        content=content_a,
+    )["mu"]
+    output_b = prior(
+        q,
+        scale=scale,
+        content=content_b,
+    )["mu"]
+    assert not torch.allclose(output_a, output_b)
+
+
+@pytest.mark.parametrize(
+    "constructor,extra_kwargs",
+    [
+        (_scale_pair_bias_native_delta, {}),
+        (
+            _scale_content_pair_bias_native_delta,
+            {"content": torch.randn(2, 3, 3)},
+        ),
+    ],
+)
+def test_pair_bias_native_delta_is_jointly_slot_permutation_equivariant(
+    constructor,
+    extra_kwargs,
+):
+    torch.manual_seed(61)
+    prior = constructor().eval()
+    _activate_pair_bias_prior(prior)
+    q = torch.randn(2, 5, 3, 2).tanh()
+    scale = torch.randn(2, 3, 2)
+    permutation = torch.tensor([2, 0, 1])
+    output = prior(q, scale=scale, **extra_kwargs)["mu"]
+    permuted_kwargs = {
+        key: value[:, permutation]
+        for key, value in extra_kwargs.items()
+    }
+    permuted_output = prior(
+        q[:, :, permutation],
+        scale=scale[:, permutation],
+        **permuted_kwargs,
+    )["mu"]
+    assert torch.allclose(
+        permuted_output,
+        output[:, :, permutation],
+        atol=1e-6,
+        rtol=1e-6,
+    )
+
+
+def test_pair_bias_static_attributes_are_detached_by_default():
+    torch.manual_seed(67)
+    prior = _scale_content_pair_bias_native_delta().eval()
+    _activate_pair_bias_prior(prior)
+    q = torch.randn(2, 5, 3, 2).tanh()
+    scale = torch.randn(2, 3, 2, requires_grad=True)
+    content = torch.randn(2, 3, 3, requires_grad=True)
+    output = prior(q, scale=scale, content=content)
+    output["mu"].square().mean().backward()
+    assert scale.grad is None
+    assert content.grad is None
+    adapter_grad = sum(
+        parameter.grad.abs().sum()
+        for parameter in prior.pair_bias_encoder.parameters()
+        if parameter.grad is not None
+    )
+    assert adapter_grad > 0
+
+
+def test_pair_bias_can_optionally_train_static_encoders_end_to_end():
+    torch.manual_seed(71)
+    prior = _scale_content_pair_bias_native_delta(
+        pair_bias_detach_static=False,
+        pair_bias_content_norm="none",
+    ).eval()
+    _activate_pair_bias_prior(prior)
+    q = torch.randn(2, 5, 3, 2).tanh()
+    scale = torch.randn(2, 3, 2, requires_grad=True)
+    content = torch.randn(2, 3, 3, requires_grad=True)
+    prior(q, scale=scale, content=content)["mu"].square().mean().backward()
+    assert scale.grad is not None and scale.grad.abs().sum() > 0
+    assert content.grad is not None and content.grad.abs().sum() > 0
+
+
+def test_pair_bias_native_delta_remains_causal():
+    torch.manual_seed(73)
+    prior = _scale_pair_bias_native_delta().eval()
+    _activate_pair_bias_prior(prior)
+    q_a = torch.randn(2, 5, 3, 2).tanh()
+    q_b = q_a.clone()
+    q_b[:, -1] = torch.randn_like(q_b[:, -1]).tanh()
+    scale = torch.randn(2, 3, 2)
+    output_a = prior(q_a, scale=scale)["mu"]
+    output_b = prior(q_b, scale=scale)["mu"]
+    assert torch.allclose(
+        output_a[:, :-1],
+        output_b[:, :-1],
+        atol=1e-6,
+        rtol=1e-6,
+    )
+
+
+@pytest.mark.parametrize(
+    "requested,resolved_type,expected_class",
+    [
+        (
+            "scale_attention_bias_native_delta",
+            "scale_pair_bias_native_delta",
+            ScalePairBiasNativeDeltaPrior,
+        ),
+        (
+            "scale_content_attention_bias_native_delta",
+            "scale_content_pair_bias_native_delta",
+            ScaleContentPairBiasNativeDeltaPrior,
+        ),
+    ],
+)
+def test_factory_builds_pair_bias_native_delta_priors(
+    requested,
+    resolved_type,
+    expected_class,
+):
+    prior, resolved = build_position_prior(
+        requested,
+        dataset_name="stage2_balls",
+        block_size=5,
+        image_size=64,
+        hidden_dim=32,
+        n_head=4,
+        n_layer=1,
+        scale_min=0.1,
+        scale_max=0.35,
+        content_dim=3,
+    )
+    assert resolved == resolved_type
+    assert isinstance(prior, expected_class)
+
+
+@pytest.mark.parametrize(
+    "variant,prior_type",
+    [
+        (
+            "G_v4_warmstart_scale_pair_bias_native_delta_prior",
+            "scale_pair_bias_native_delta",
+        ),
+        (
+            "G_v4_warmstart_scale_content_pair_bias_native_delta_prior",
+            "scale_content_pair_bias_native_delta",
+        ),
+    ],
+)
+def test_stage2_pair_bias_configs_preserve_q_only_training_recipe(
+    variant,
+    prior_type,
+):
+    root = (
+        Path(__file__).parents[1]
+        / "configs"
+        / "experiments"
+        / "matrix_a_g_stage2_balls_size1p5_vel1p5_dyn3"
+        / "stage2_balls_size1p5_vel1p5_dyn3"
+    )
+    q_only = json.loads(
+        (
+            root
+            / "G_v4_warmstart_position_only_native_delta_prior"
+            / "seed_0.json"
+        ).read_text()
+    )
+    pair_bias = json.loads(
+        (root / variant / "seed_0.json").read_text()
+    )
+    variant_keys = {
+        "run_prefix",
+        "experiment_cell",
+        "output_dir",
+        "stage2_output_dir",
+        "position_prior_type",
+        "dynamics_prior_type",
+        "resolved_position_prior_type",
+        "dynamics_environment_enabled",
+        "dynamics_pair_bias_hidden_dim",
+        "dynamics_pair_bias_symmetric",
+        "dynamics_pair_bias_max_abs",
+        "dynamics_pair_bias_num_layers",
+        "dynamics_pair_bias_detach_static",
+        "dynamics_pair_bias_content_norm",
+    }
+    assert {
+        key: value
+        for key, value in q_only.items()
+        if key not in variant_keys
+    } == {
+        key: value
+        for key, value in pair_bias.items()
+        if key not in variant_keys
+    }
+    assert pair_bias["position_prior_type"] == prior_type
+    assert pair_bias["dynamics_prior_type"] == prior_type
+    assert pair_bias["resolved_position_prior_type"] == prior_type
+    assert pair_bias["dynamics_environment_enabled"] is False
+    assert pair_bias["dynamics_pair_bias_symmetric"] is True
+    assert pair_bias["dynamics_pair_bias_detach_static"] is True
+    assert pair_bias["dynamics_pair_bias_num_layers"] == 2
+    assert pair_bias["dynamics_pair_bias_max_abs"] == 1.0
+    assert (
+        "dynamics_pair_bias_content_norm" in pair_bias
+    ) is ("content_pair_bias" in variant)
 
 
 def test_generated_matrix_slot_counts_and_bound_default():
