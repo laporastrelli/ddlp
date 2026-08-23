@@ -58,7 +58,15 @@ def _validate_run(run_dir: Path, check_state_equality: bool):
     horizon = horizons[0]
     tag = f"h{horizon:03d}"
     saves = run_dir / "saves"
-    source = run_dir / "source" / "source_stage1.pth"
+    local_source = run_dir / "source" / "source_stage1.pth"
+    configured_source = hparams.get("stage2_source_checkpoint")
+    source = (
+        local_source
+        if local_source.is_file()
+        else Path(configured_source).expanduser().resolve()
+        if configured_source
+        else local_source
+    )
     source_manifest_path = run_dir / "source" / "source_manifest.json"
     expected_sha = hparams.get("stage2_source_checkpoint_sha256")
 
@@ -74,6 +82,24 @@ def _validate_run(run_dir: Path, check_state_equality: bool):
         errors.append("stage2_require_fresh_optimizer is false")
     if hparams.get("stage2_resume_checkpoint"):
         errors.append("unexpected Stage-2 resume checkpoint")
+    dataset_root = hparams.get("stage2_dataset_root")
+    dataset_manifest = hparams.get("stage2_dataset_manifest")
+    if dataset_root:
+        dataset_root_path = Path(dataset_root)
+        if not (dataset_root_path / "train.hdf5").is_file():
+            errors.append("Stage-2 dataset root is missing train.hdf5")
+        if not (dataset_root_path / "val.hdf5").is_file():
+            errors.append("Stage-2 dataset root is missing val.hdf5")
+        if not isinstance(dataset_manifest, dict):
+            errors.append("missing stage2_dataset_manifest")
+        elif dataset_manifest.get("root") != str(
+            dataset_root_path.expanduser().resolve()
+        ):
+            errors.append("Stage-2 dataset manifest root mismatch")
+        if int(hparams.get("stage2_trainable_parameter_count", 0)) <= 0:
+            errors.append("missing or invalid trainable parameter count")
+        if float(hparams.get("stage2_clip_grad_norm", 0.0)) <= 0:
+            errors.append("missing or invalid gradient clipping threshold")
     if (saves / "stage2_rollout_best.pth").exists():
         errors.append("unexpected cross-horizon stage2_rollout_best.pth")
     if (saves / "stage2_rollout_last.pth").exists():
@@ -138,6 +164,8 @@ def _validate_run(run_dir: Path, check_state_equality: bool):
     return errors, {
         "source_sha256": expected_sha,
         "horizon": horizon,
+        "loss_mode": hparams.get("stage2_loss_mode"),
+        "dataset_root": dataset_root,
         "initial_validation": (
             history[0].get("validation_rollout_loss")
             if history
@@ -154,21 +182,27 @@ def main():
         action="store_true",
         help="Load every source/init pair and require tensor-wise equality.",
     )
+    parser.add_argument(
+        "--expected-run-count",
+        type=int,
+        help="Require exactly this many recursively discovered Stage-2 runs.",
+    )
+    parser.add_argument(
+        "--expected-source-sha256",
+        help="Require every run to use this immutable Stage-1 source hash.",
+    )
     args = parser.parse_args()
 
     output_root = args.output_root.expanduser().resolve()
     run_dirs = sorted(
-        path.parent
-        for path in output_root.glob("**/hparams.json")
-        if "stage2_independent_ablation" in path.as_posix()
-        or output_root.name == "stage2_independent_ablation"
+        path.parent for path in output_root.glob("**/hparams.json")
     )
     if not run_dirs:
-        raise SystemExit(f"No independent Stage-2 runs found under {output_root}")
+        raise SystemExit(f"No Stage-2 runs found under {output_root}")
 
     failures = []
     source_hashes = set()
-    initial_validation_by_horizon = {}
+    initial_validation_by_group = {}
     for run_dir in run_dirs:
         errors, details = _validate_run(
             run_dir,
@@ -178,9 +212,12 @@ def main():
         if source_hash:
             source_hashes.add(source_hash)
         horizon = details.get("horizon")
+        loss_mode = details.get("loss_mode")
+        dataset_root = details.get("dataset_root")
         initial_validation = details.get("initial_validation")
         if horizon is not None and initial_validation is not None:
-            initial_validation_by_horizon.setdefault(horizon, []).append(
+            group = (dataset_root, loss_mode, horizon)
+            initial_validation_by_group.setdefault(group, []).append(
                 (run_dir, float(initial_validation))
             )
         if errors:
@@ -192,11 +229,26 @@ def main():
             print(f"[ok] {run_dir}")
 
     suite_errors = []
+    if (
+        args.expected_run_count is not None
+        and len(run_dirs) != args.expected_run_count
+    ):
+        suite_errors.append(
+            f"expected {args.expected_run_count} runs, found {len(run_dirs)}"
+        )
     if len(source_hashes) != 1:
         suite_errors.append(
             f"expected one shared source hash, found {len(source_hashes)}"
         )
-    for horizon, values in initial_validation_by_horizon.items():
+    if (
+        args.expected_source_sha256
+        and source_hashes != {args.expected_source_sha256}
+    ):
+        suite_errors.append(
+            "source hash does not match --expected-source-sha256: "
+            f"{sorted(source_hashes)}"
+        )
+    for group, values in initial_validation_by_group.items():
         reference = values[0][1]
         mismatches = [
             (run_dir, value)
@@ -211,7 +263,7 @@ def main():
         if mismatches:
             suite_errors.append(
                 "initial validation differs across learning-rate "
-                f"runs for horizon {horizon}: "
+                f"runs for dataset/loss/horizon {group}: "
                 f"reference={reference}, mismatches={mismatches}"
             )
     if suite_errors:

@@ -36,6 +36,8 @@ BATCH_SIZE=4
 NUM_WORKERS=4
 MAX_TRAIN_BATCHES=250
 MAX_VALIDATION_BATCHES=20
+LOSS_MODE="latent_position"
+TRANSITION_POSITION_WEIGHT="0.1"
 DRY_RUN=0
 
 usage() {
@@ -65,6 +67,8 @@ Options:
   --num-workers N                Default: 4
   --max-train-batches N          Default: 250
   --max-validation-batches N     Default: 20
+  --loss-mode MODE               Default: latent_position
+  --transition-position-weight X Default: 0.1
   --cell NAME
   --config PATH
   --stage1-checkpoint PATH
@@ -121,6 +125,11 @@ while [[ $# -gt 0 ]]; do
     --num-workers) NUM_WORKERS="$2"; shift 2 ;;
     --max-train-batches) MAX_TRAIN_BATCHES="$2"; shift 2 ;;
     --max-validation-batches) MAX_VALIDATION_BATCHES="$2"; shift 2 ;;
+    --loss-mode) LOSS_MODE="$2"; shift 2 ;;
+    --transition-position-weight)
+      TRANSITION_POSITION_WEIGHT="$2"
+      shift 2
+      ;;
     --cell) CELL="$2"; shift 2 ;;
     --config) CONFIG="$2"; CONFIG_EXPLICIT=1; shift 2 ;;
     --stage1-checkpoint)
@@ -166,6 +175,14 @@ if [[ ! -f "${STAGE1_CHECKPOINT}" ]]; then
 fi
 if [[ "${PHASE}" == "lr-expand" && "${LRS_SET}" -ne 1 ]]; then
   echo "error: lr-expand requires the selected rates via --lrs" >&2
+  exit 2
+fi
+if [[ "${LOSS_MODE}" != "latent_position" \
+      && "${LOSS_MODE}" != "native_delta_norm" \
+      && "${LOSS_MODE}" != "native_delta_squared_norm" \
+      && "${LOSS_MODE}" != "free_collision_velocity_norm" \
+      && "${LOSS_MODE}" != "free_collision_velocity_squared_norm" ]]; then
+  echo "error: unsupported independent-ablation loss mode ${LOSS_MODE}" >&2
   exit 2
 fi
 
@@ -249,7 +266,7 @@ launch_one() {
   local horizon_tag
   horizon_tag="$(printf '%03d' "${horizon}")"
   local label="${phase_name}__h${horizon_tag}__lr_${lr}__run_seed${run_seed}"
-  local output="${OUTPUT_ROOT}/${phase_name}/latent_position/h${horizon_tag}/lr_${lr}/run_seed${run_seed}"
+  local output="${OUTPUT_ROOT}/${phase_name}/${LOSS_MODE}/h${horizon_tag}/lr_${lr}/run_seed${run_seed}"
   local log="${LOG_DIR}/${label}.log"
   local cmd=(
     "${PYTHON_BIN}" train_prior_rollout.py
@@ -257,7 +274,8 @@ launch_one() {
     --stage1-checkpoint "${SUITE_SOURCE}"
     --source-origin "${STAGE1_CHECKPOINT}"
     --output-dir "${output}"
-    --loss-mode latent_position
+    --loss-mode "${LOSS_MODE}"
+    --transition-position-weight "${TRANSITION_POSITION_WEIGHT}"
     --train-modules position_only
     --require-factorized-position-prior
     --require-single-horizon

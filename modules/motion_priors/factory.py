@@ -37,6 +37,16 @@ def resolve_position_prior_type(prior_type, dataset_name=None):
         "generic_long_range_acceleration": "generic_long_range_acceleration",
         "free_collision": "free_collision",
         "collision": "free_collision",
+        "free_collision_no_scale_content": (
+            "free_collision_no_scale_content"
+        ),
+        "free_collision_no_static": "free_collision_no_scale_content",
+        "relative_position_native_delta_no_scale_content": (
+            "relative_position_native_delta_no_scale_content"
+        ),
+        "relative_position_native_delta_no_static": (
+            "relative_position_native_delta_no_scale_content"
+        ),
         "absolute_position": "absolute_position",
         "legacy_position_only": "absolute_position",
         "position_only_native_delta": "position_only_native_delta",
@@ -307,7 +317,11 @@ def build_position_prior(prior_type, *, dataset_name=None, **kwargs):
             ),
             resolved,
         )
-    if resolved == "free_collision":
+    if resolved in {
+        "free_collision",
+        "free_collision_no_scale_content",
+        "relative_position_native_delta_no_scale_content",
+    }:
         collision_keys = {
             "block_size",
             "image_size",
@@ -340,15 +354,36 @@ def build_position_prior(prior_type, *, dataset_name=None, **kwargs):
             "collision_bounded_residual_eta_min_px",
             "collision_bounded_residual_eta_max_px",
             "collision_bounded_residual_eta_init_px",
+            "collision_use_scale_features",
+            "collision_use_content_features",
+            "collision_use_velocity_features",
+            "max_delta",
         }
-        return (
-            FreeCollisionPositionPrior(
-                **{
-                    key: value
-                    for key, value in kwargs.items()
-                    if key in collision_keys
+        collision_kwargs = {
+            key: value
+            for key, value in kwargs.items()
+            if key in collision_keys
+        }
+        if resolved == "free_collision_no_scale_content":
+            collision_kwargs.update(
+                {
+                    "collision_use_scale_features": False,
+                    "collision_use_content_features": False,
+                    "collision_use_velocity_features": True,
+                    "collision_transition_mode": "velocity_increment",
                 }
-            ),
+            )
+        elif resolved == "relative_position_native_delta_no_scale_content":
+            collision_kwargs.update(
+                {
+                    "collision_use_scale_features": False,
+                    "collision_use_content_features": False,
+                    "collision_use_velocity_features": False,
+                    "collision_transition_mode": "position_delta",
+                }
+            )
+        return (
+            FreeCollisionPositionPrior(**collision_kwargs),
             resolved,
         )
     raise AssertionError(f"Unhandled resolved prior type: {resolved}")

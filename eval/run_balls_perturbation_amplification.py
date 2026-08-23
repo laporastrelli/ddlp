@@ -48,6 +48,7 @@ DEFAULT_MODES = [
     "position_velocity",
     "norm_matched_random",
 ]
+SUPPORTED_MODES = [*DEFAULT_MODES, "pre_anchor_momentum"]
 
 
 def parse_args() -> argparse.Namespace:
@@ -85,6 +86,14 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument("--episodes", default=None)
+    parser.add_argument(
+        "--exclude-episode-ids",
+        default="",
+        help=(
+            "Comma-separated dataset episode IDs excluded after --episodes "
+            "selection and before --max-episodes truncation."
+        ),
+    )
     parser.add_argument("--max-episodes", type=int, default=None)
     parser.add_argument("--random-seed", type=int, default=0)
     parser.add_argument("--gswm-root", type=Path, default=DEFAULT_GSWM_ROOT)
@@ -112,7 +121,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def _parse_int_list(value: str | None) -> list[int] | None:
-    if value is None:
+    if value is None or not str(value).strip():
         return None
     out = []
     for piece in str(value).split(","):
@@ -178,7 +187,8 @@ def _select_episode_rows(
     residuals: dict[str, np.ndarray],
     *,
     episodes: str | None,
-    max_episodes: int | None,
+    exclude_episode_ids: str | None = None,
+    max_episodes: int | None = None,
 ) -> np.ndarray:
     episode_indices = np.asarray(residuals["episode_indices"], dtype=np.int64)
     if episodes is None:
@@ -190,6 +200,14 @@ def _select_episode_rows(
         if missing:
             raise ValueError(f"Requested episodes not present in residual bundle: {missing}")
         rows = np.asarray([lookup[int(ep)] for ep in requested], dtype=np.int64)
+    excluded = set(_parse_int_list(exclude_episode_ids) or [])
+    if excluded:
+        rows = rows[
+            np.asarray(
+                [int(episode_indices[row]) not in excluded for row in rows],
+                dtype=bool,
+            )
+        ]
     if max_episodes is not None:
         rows = rows[: int(max_episodes)]
     if rows.size == 0:
@@ -506,6 +524,25 @@ def _initial_state_for_mode(
         momentum_gt = mass * v_gt
         delta_momentum = mass * delta_v
         return q_gt, (momentum_gt + delta_momentum) / mass
+    if mode == "pre_anchor_momentum":
+        if anchor <= 0:
+            raise ValueError("pre_anchor_momentum requires anchor >= 1")
+        q_previous = residuals["gt_q_px_xy"][episode_row, anchor - 1].astype(
+            np.float64
+        )
+        v_previous = residuals["gt_v_px_xy"][episode_row, anchor - 1].astype(
+            np.float64
+        )
+        mass = residuals["gt_masses"][episode_row, anchor - 1].astype(
+            np.float64
+        )[:, None]
+        if np.any(mass <= 0.0):
+            raise ValueError(
+                "pre_anchor_momentum requires strictly positive object masses"
+            )
+        momentum_previous = mass * v_previous
+        delta_momentum = mass * delta_v
+        return q_previous, (momentum_previous + delta_momentum) / mass
     if mode == "position_velocity":
         return q_gt + delta_q, v_gt + delta_v
     if mode == "norm_matched_random":
@@ -514,6 +551,18 @@ def _initial_state_for_mode(
             v_gt + _norm_matched_noise(delta_v, rng),
         )
     raise ValueError(f"Unknown perturbation mode: {mode}")
+
+
+def _simulation_window(
+    *,
+    mode: str,
+    anchor: int,
+    comparison_steps: int,
+) -> tuple[int, int, int]:
+    """Return simulator start, simulator states, and leading states to discard."""
+    if mode == "pre_anchor_momentum":
+        return anchor - 1, comparison_steps + 1, 1
+    return anchor, comparison_steps, 0
 
 
 def _ratio(numerator: float, denominator: float, eps: float = 1.0e-12) -> float:
@@ -617,6 +666,13 @@ def _simulate_mode_anchor(
     initial_momenta = []
     rows = []
     episode_indices = residuals["episode_indices"]
+    simulation_start, simulation_num_steps, leading_states_to_discard = (
+        _simulation_window(
+            mode=mode,
+            anchor=anchor,
+            comparison_steps=num_steps,
+        )
+    )
 
     for episode_row in episode_rows:
         episode_row = int(episode_row)
@@ -634,22 +690,34 @@ def _simulate_mode_anchor(
             residual_scale=residual_scale,
         )
         sl = slice(anchor, anchor + num_steps)
+        simulation_sl = slice(
+            simulation_start,
+            simulation_start + simulation_num_steps,
+        )
         sim = simulator.simulate_from_state(
             q0,
             v0,
-            residuals["gt_sizes"][episode_row, sl],
-            residuals["gt_masses"][episode_row, sl],
-            residuals["gt_colors"][episode_row, sl],
-            residuals["gt_shapes"][episode_row, sl],
-            num_steps=num_steps,
-            layers=residuals["gt_layers"][episode_row, sl],
-            present=residuals["gt_present"][episode_row, sl],
+            residuals["gt_sizes"][episode_row, simulation_sl],
+            residuals["gt_masses"][episode_row, simulation_sl],
+            residuals["gt_colors"][episode_row, simulation_sl],
+            residuals["gt_shapes"][episode_row, simulation_sl],
+            num_steps=simulation_num_steps,
+            layers=residuals["gt_layers"][episode_row, simulation_sl],
+            present=residuals["gt_present"][episode_row, simulation_sl],
             render=render_frames,
         )
 
-        sim_positions = sim["positions"].astype(np.float64, copy=False)
-        sim_velocities = sim["velocities"].astype(np.float64, copy=False)
+        sim_positions = sim["positions"][leading_states_to_discard:].astype(
+            np.float64,
+            copy=False,
+        )
+        sim_velocities = sim["velocities"][leading_states_to_discard:].astype(
+            np.float64,
+            copy=False,
+        )
         sim_frames = sim.get("frames")
+        if sim_frames is not None:
+            sim_frames = sim_frames[leading_states_to_discard:]
         gt_positions = residuals["gt_q_px_xy"][episode_row, sl]
         gt_velocities = residuals["gt_v_px_xy"][episode_row, sl]
         gt_frames = residuals["gt_frames_hwc_uint8"][episode_row, sl]
@@ -675,6 +743,8 @@ def _simulate_mode_anchor(
             "episode_row": episode_row,
             "episode_index": episode_index,
             "num_steps": int(num_steps),
+            "injection_state_index": int(simulation_start),
+            "evaluation_start_index": int(anchor),
         }
         if episode_row not in strata_by_episode_row:
             raise KeyError(
@@ -742,7 +812,7 @@ def _simulate_mode_anchor(
         velocities.append(sim_velocities)
         initial_positions.append(q0.astype(np.float64, copy=False))
         initial_velocities.append(v0.astype(np.float64, copy=False))
-        mass0 = residuals["gt_masses"][episode_row, anchor].astype(
+        mass0 = residuals["gt_masses"][episode_row, simulation_start].astype(
             np.float64,
             copy=False,
         )
@@ -758,6 +828,8 @@ def _simulate_mode_anchor(
         mode=np.asarray(mode),
         residual_scale=np.asarray(residual_scale, dtype=np.float64),
         anchor=np.asarray(anchor, dtype=np.int64),
+        injection_state_index=np.asarray(simulation_start, dtype=np.int64),
+        evaluation_start_index=np.asarray(anchor, dtype=np.int64),
         episode_rows=episode_rows.astype(np.int64, copy=False),
         episode_indices=episode_indices[episode_rows].astype(np.int64, copy=False),
         initial_positions=np.stack(initial_positions, axis=0),
@@ -775,6 +847,8 @@ def _simulate_mode_anchor(
             mode=np.asarray(mode),
             residual_scale=np.asarray(residual_scale, dtype=np.float64),
             anchor=np.asarray(anchor, dtype=np.int64),
+            injection_state_index=np.asarray(simulation_start, dtype=np.int64),
+            evaluation_start_index=np.asarray(anchor, dtype=np.int64),
             episode_rows=episode_rows.astype(np.int64, copy=False),
             episode_indices=episode_indices[episode_rows].astype(np.int64, copy=False),
             frames=np.stack(frames, axis=0),
@@ -809,6 +883,7 @@ def _run_cell(
     episode_rows = _select_episode_rows(
         residuals,
         episodes=args.episodes,
+        exclude_episode_ids=args.exclude_episode_ids,
         max_episodes=args.max_episodes,
     )
     cell_rows = []
@@ -903,7 +978,7 @@ def main() -> None:
     anchors = _parse_int_list(args.anchors)
     residual_scales = _parse_float_list(args.residual_scales)
     modes = list(args.modes)
-    unknown_modes = sorted(set(modes) - set(DEFAULT_MODES))
+    unknown_modes = sorted(set(modes) - set(SUPPORTED_MODES))
     if unknown_modes:
         raise ValueError(f"Unknown modes: {unknown_modes}")
     if "oracle_replay" not in modes:
@@ -920,6 +995,12 @@ def main() -> None:
         "cells": list(args.cells),
         "anchors": anchors,
         "modes": modes,
+        "mode_semantics": {
+            "pre_anchor_momentum": (
+                "Compute delta_v at anchor h, inject the corresponding momentum "
+                "at h-1, simulate h-1 onward, and evaluate only states h onward."
+            ),
+        },
         "residual_scales": residual_scales,
         "scale_aware_layout": (
             len(residual_scales) != 1
@@ -938,6 +1019,9 @@ def main() -> None:
         "exact_oracle_replay_required": True,
         "perturbation_source": str(args.perturbation_source),
         "episodes": args.episodes,
+        "excluded_episode_ids": (
+            _parse_int_list(args.exclude_episode_ids) or []
+        ),
         "max_episodes": args.max_episodes,
         "random_seed": int(args.random_seed),
         "fd_endpoint_tolerance_px_per_frame": float(

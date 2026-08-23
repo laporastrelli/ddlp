@@ -1876,6 +1876,9 @@ class ObjectDynamicsDLP(nn.Module):
                  collision_bounded_residual_eta_min_px=0.0,
                  collision_bounded_residual_eta_max_px=3.0,
                  collision_bounded_residual_eta_init_px=1.0,
+                 collision_use_scale_features=True,
+                 collision_use_content_features=True,
+                 collision_use_velocity_features=True,
                  position_bound_loss_weight=0.0,
                  attribute_prior_type="static_broadcast"):
         super(ObjectDynamicsDLP, self).__init__()
@@ -2275,6 +2278,15 @@ class ObjectDynamicsDLP(nn.Module):
             ),
             collision_bounded_residual_eta_init_px=(
                 collision_bounded_residual_eta_init_px
+            ),
+            collision_use_scale_features=(
+                collision_use_scale_features
+            ),
+            collision_use_content_features=(
+                collision_use_content_features
+            ),
+            collision_use_velocity_features=(
+                collision_use_velocity_features
             ),
         )
         self.dynamics_prior_type = resolved_prior_type
@@ -3220,6 +3232,15 @@ class ObjectDynamicsDLP(nn.Module):
                 log_str += (
                     "collision transition mode: "
                     f"{self.position_dyn_module.collision_transition_mode}\n"
+                )
+                log_str += (
+                    "collision input features: "
+                    "velocity="
+                    f"{self.position_dyn_module.collision_use_velocity_features}, "
+                    "scale="
+                    f"{self.position_dyn_module.collision_use_scale_features}, "
+                    "content="
+                    f"{self.position_dyn_module.collision_use_content_features}\n"
                 )
                 transition = getattr(
                     self.position_dyn_module,
@@ -4611,6 +4632,7 @@ class ObjectDynamicsDLP(nn.Module):
         output_dict['mu_features'] = mu_features
         output_dict['logvar_features'] = logvar_features
         output_dict['z_features'] = z_features
+        output_dict['z_features_static'] = z_features_static
         output_dict['bg'] = bg
         output_dict['mu_bg'] = mu_bg
         output_dict['logvar_bg'] = logvar_bg

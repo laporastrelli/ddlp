@@ -6,7 +6,7 @@ REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 PYTHON_BIN="${PYTHON_BIN:-/vol/bitbucket/lr4617/anaconda3/envs/ddlp/bin/python}"
 
 RUN_ROOT="${REPO_DIR}/outputs/matrix_a_g_stage2_balls_size1p5_vel1p5_dyn3/stage2_balls_size1p5_vel1p5_dyn3"
-CELL="G_v4_warmstart"
+CELLS=(G_v4_warmstart)
 STAGE="stage1"
 CHECKPOINTS=(last best_lpips)
 DEVICES=(cuda:0 cuda:2)
@@ -15,6 +15,9 @@ HORIZON=100
 COND_STEPS=30
 BATCH_SIZE=1
 SPLIT="valid"
+DATASET_ROOT=""
+DATASET_MANIFEST=""
+EXPECTED_EPISODES=""
 N_ACTIVE=3
 SLOT_SELECTION_MODE="nms"
 SLOT_NMS_DISTANCE_PX=8.0
@@ -31,6 +34,7 @@ COMPARISON_NAME=""
 MAX_EPISODES=""
 OVERWRITE=0
 DRY_RUN=0
+FLAT_OUTPUT=0
 
 usage() {
   cat <<'EOF'
@@ -48,9 +52,13 @@ Options:
   --devices DEVICE ...          Default: cuda:0 cuda:2
   --jobs N                      Maximum concurrent evaluations. Default: 2
   --run-root DIR                Parent containing CELL/seed_0/STAGE
-  --cell CELL                   Default: G_v4_warmstart
+  --cell CELL                   Evaluate one cell. Default: G_v4_warmstart
+  --cells CELL ...              Evaluate a cell x checkpoint matrix.
   --stage STAGE                 Default: stage1
   --split valid|val|test|train  Default: valid
+  --dataset-root DIR            Optional dataset-root override.
+  --dataset-manifest PATH       Optional provenance manifest for the dataset.
+  --expected-episodes N         Require exactly N episodes.
   --batch-size N                Default: 1
   --n-active N                  Dynamic slots retained for state metrics. Default: 3
   --slot-selection-mode MODE    nms or direct. Default: nms
@@ -64,6 +72,8 @@ Options:
   --output-dir DIR              Defaults under RUN_ROOT using the horizon
   --comparison-name NAME        Plot/report filename prefix
   --overwrite                   Recompute existing checkpoint outputs
+  --flat-output                Write CELL directly beneath OUTPUT_DIR. This
+                               requires exactly one checkpoint.
   --dry-run                     Print commands without inference
   -h, --help                    Show this help
 EOF
@@ -85,9 +95,17 @@ while [[ $# -gt 0 ]]; do
       ;;
     --jobs) JOBS="$2"; shift 2 ;;
     --run-root) RUN_ROOT="$2"; shift 2 ;;
-    --cell) CELL="$2"; shift 2 ;;
+    --cell) CELLS=("$2"); shift 2 ;;
+    --cells)
+      shift
+      CELLS=()
+      while [[ $# -gt 0 && "$1" != --* ]]; do CELLS+=("$1"); shift; done
+      ;;
     --stage) STAGE="$2"; shift 2 ;;
     --split) SPLIT="$2"; shift 2 ;;
+    --dataset-root) DATASET_ROOT="$2"; shift 2 ;;
+    --dataset-manifest) DATASET_MANIFEST="$2"; shift 2 ;;
+    --expected-episodes) EXPECTED_EPISODES="$2"; shift 2 ;;
     --batch-size) BATCH_SIZE="$2"; shift 2 ;;
     --n-active) N_ACTIVE="$2"; shift 2 ;;
     --slot-selection-mode) SLOT_SELECTION_MODE="$2"; shift 2 ;;
@@ -103,14 +121,15 @@ while [[ $# -gt 0 ]]; do
     --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
     --comparison-name) COMPARISON_NAME="$2"; shift 2 ;;
     --overwrite) OVERWRITE=1; shift ;;
+    --flat-output) FLAT_OUTPUT=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
-if [[ ${#CHECKPOINTS[@]} -eq 0 || ${#DEVICES[@]} -eq 0 ]]; then
-  echo "error: --checkpoints and --devices must be non-empty" >&2
+if [[ ${#CELLS[@]} -eq 0 || ${#CHECKPOINTS[@]} -eq 0 || ${#DEVICES[@]} -eq 0 ]]; then
+  echo "error: --cells, --checkpoints, and --devices must be non-empty" >&2
   exit 2
 fi
 if [[ "${JOBS}" -lt 1 || "${HORIZON}" -le "${COND_STEPS}" ]]; then
@@ -121,10 +140,21 @@ if [[ "${SLOT_SELECTION_MODE}" != "nms" && "${SLOT_SELECTION_MODE}" != "direct" 
   echo "error: --slot-selection-mode must be nms or direct" >&2
   exit 2
 fi
+if [[ "${FLAT_OUTPUT}" -eq 1 && ${#CHECKPOINTS[@]} -ne 1 ]]; then
+  echo "error: --flat-output requires exactly one checkpoint" >&2
+  exit 2
+fi
 
 RUN_ROOT="$(realpath "${RUN_ROOT}")"
+if [[ -n "${DATASET_ROOT}" ]]; then DATASET_ROOT="$(realpath "${DATASET_ROOT}")"; fi
+if [[ -n "${DATASET_MANIFEST}" ]]; then DATASET_MANIFEST="$(realpath "${DATASET_MANIFEST}")"; fi
 if [[ -z "${OUTPUT_DIR}" ]]; then
-  OUTPUT_DIR="${RUN_ROOT}/rollout_eval_${CELL}_${STAGE}_h${HORIZON}"
+  if [[ ${#CELLS[@]} -eq 1 ]]; then
+    output_label="${CELLS[0]}"
+  else
+    output_label="stage2_pair"
+  fi
+  OUTPUT_DIR="${RUN_ROOT}/rollout_eval_${output_label}_${STAGE}_h${HORIZON}"
 fi
 mkdir -p "${OUTPUT_DIR}/logs"
 OUTPUT_DIR="$(realpath "${OUTPUT_DIR}")"
@@ -163,13 +193,15 @@ wait_for_device() {
 }
 
 run_checkpoint() {
-  local checkpoint="$1"
-  local device="$2"
+  local cell="$1"
+  local checkpoint="$2"
+  local device="$3"
   local checkpoint_name
   checkpoint_name="$(safe_name "${checkpoint}")"
   local checkpoint_dir="${OUTPUT_DIR}/${checkpoint_name}"
-  local summary="${checkpoint_dir}/${CELL}/rollout_eval_summary.json"
-  local log="${LOG_DIR}/${checkpoint_name}.log"
+  if [[ "${FLAT_OUTPUT}" -eq 1 ]]; then checkpoint_dir="${OUTPUT_DIR}"; fi
+  local summary="${checkpoint_dir}/${cell}/rollout_eval_summary.json"
+  local log="${LOG_DIR}/${cell}__${checkpoint_name}.log"
   if [[ "${OVERWRITE}" -ne 1 && -f "${summary}" ]]; then
     echo "[skip] ${checkpoint}: ${summary}"
     return 0
@@ -179,7 +211,7 @@ run_checkpoint() {
     "${PYTHON_BIN}" eval/eval_ab_prior_rollout.py
     --repo-dir "${REPO_DIR}"
     --run-root "${RUN_ROOT}"
-    --cells "${CELL}"
+    --cells "${cell}"
     --stage "${STAGE}"
     --checkpoint "${checkpoint}"
     --split "${SPLIT}"
@@ -200,16 +232,22 @@ run_checkpoint() {
     --frame-unsup-background-mode "${FRAME_BACKGROUND_MODE}"
     --frame-unsup-min-component-area "${FRAME_MIN_COMPONENT_AREA}"
     --save-lite-arrays
+    --save-supervised-episode-metrics
+    --stream-supervised-frame-metrics
     --save-episode-diagnostics
     --no-save-arrays
+    --skip-root-summary
   )
+  if [[ -n "${DATASET_ROOT}" ]]; then cmd+=(--dataset-root "${DATASET_ROOT}"); fi
+  if [[ -n "${DATASET_MANIFEST}" ]]; then cmd+=(--dataset-manifest "${DATASET_MANIFEST}"); fi
+  if [[ -n "${EXPECTED_EPISODES}" ]]; then cmd+=(--expected-episodes "${EXPECTED_EPISODES}"); fi
   if [[ -n "${MAX_EPISODES}" ]]; then
     cmd+=(--max-episodes "${MAX_EPISODES}")
   fi
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     cmd+=(--dry-run)
   fi
-  echo "[eval] checkpoint=${checkpoint} device=${device}"
+  echo "[eval] cell=${cell} checkpoint=${checkpoint} device=${device}"
   echo "[log] ${log}"
   echo "[command] ${cmd[*]}"
   if [[ "${DRY_RUN}" -eq 0 ]]; then
@@ -217,13 +255,17 @@ run_checkpoint() {
   fi
 }
 
-for index in "${!CHECKPOINTS[@]}"; do
-  device="${DEVICES[$((index % ${#DEVICES[@]}))]}"
-  wait_for_slot
-  wait_for_device "${device}"
-  run_checkpoint "${CHECKPOINTS[$index]}" "${device}" &
-  DEVICE_PIDS["${device}"]="$!"
-  DEVICE_LABELS["${device}"]="${CHECKPOINTS[$index]}"
+task_index=0
+for cell in "${CELLS[@]}"; do
+  for checkpoint in "${CHECKPOINTS[@]}"; do
+    device="${DEVICES[$((task_index % ${#DEVICES[@]}))]}"
+    wait_for_slot
+    wait_for_device "${device}"
+    run_checkpoint "${cell}" "${checkpoint}" "${device}" &
+    DEVICE_PIDS["${device}"]="$!"
+    DEVICE_LABELS["${device}"]="${cell}/${checkpoint}"
+    task_index=$((task_index + 1))
+  done
 done
 for device in "${!DEVICE_PIDS[@]}"; do
   wait_for_device "${device}"
@@ -239,16 +281,25 @@ fi
 ALIASES=()
 CELL_DIR_ARGS=()
 CELL_LABEL_ARGS=()
+for cell in "${CELLS[@]}"; do
 for checkpoint in "${CHECKPOINTS[@]}"; do
   checkpoint_name="$(safe_name "${checkpoint}")"
-  alias_name="${CELL}_${checkpoint_name}"
+  alias_name="${cell}_${checkpoint_name}"
+  checkpoint_dir="${OUTPUT_DIR}/${checkpoint_name}"
+  if [[ "${FLAT_OUTPUT}" -eq 1 ]]; then checkpoint_dir="${OUTPUT_DIR}"; fi
   ALIASES+=("${alias_name}")
-  CELL_DIR_ARGS+=(--cell-dir "${alias_name}=${OUTPUT_DIR}/${checkpoint_name}/${CELL}")
-  CELL_LABEL_ARGS+=(--cell-label "${alias_name}=${CELL} ${checkpoint}")
+  CELL_DIR_ARGS+=(--cell-dir "${alias_name}=${checkpoint_dir}/${cell}")
+  CELL_LABEL_ARGS+=(--cell-label "${alias_name}=${cell} ${checkpoint}")
+done
 done
 if [[ -z "${COMPARISON_NAME}" ]]; then
   joined="$(IFS=_; echo "${CHECKPOINTS[*]}")"
-  COMPARISON_NAME="${CELL}_${STAGE}_h${HORIZON}_${joined}"
+  if [[ ${#CELLS[@]} -eq 1 ]]; then
+    comparison_cells="${CELLS[0]}"
+  else
+    comparison_cells="stage2_pair"
+  fi
+  COMPARISON_NAME="${comparison_cells}_${STAGE}_h${HORIZON}_${joined}"
 fi
 
 "${PYTHON_BIN}" eval/summarize_ab_rollout.py \

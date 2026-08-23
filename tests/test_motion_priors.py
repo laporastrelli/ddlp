@@ -117,6 +117,143 @@ def test_collision_zero_messages_preserve_constant_velocity():
     )
 
 
+def _build_no_static_collision(prior_type, *, environment_enabled=False):
+    prior, resolved = build_position_prior(
+        prior_type,
+        dataset_name="balls",
+        block_size=5,
+        image_size=64,
+        edge_dim=16,
+        hidden_dim=32,
+        n_head=4,
+        n_layer=1,
+        content_dim=3,
+        environment_enabled=environment_enabled,
+        max_delta=0.25,
+    )
+    assert resolved == prior_type
+    return prior
+
+
+def test_no_static_collision_removes_scale_and_content_dimensions():
+    prior = _build_no_static_collision(
+        "free_collision_no_scale_content",
+        environment_enabled=True,
+    )
+    assert prior.geometry_adapter is None
+    assert prior.object_interactor.content_projection is None
+    assert prior.object_interactor.pair_input_dim == 6
+    assert prior.environment_interactor.object_state.in_features == 34
+    assert prior.environment_interactor.edge_bias[0].in_features == 3
+    assert prior.environment_interactor.edge_value[0].in_features == 3
+
+
+def test_no_static_collision_is_invariant_to_scale_and_content():
+    torch.manual_seed(79)
+    prior = _build_no_static_collision(
+        "free_collision_no_scale_content"
+    ).eval()
+    with torch.no_grad():
+        prior.object_interactor.velocity_message[-1].weight.normal_(std=0.2)
+        prior.object_interactor.velocity_message[-1].bias.normal_(std=0.2)
+    q = 0.2 * torch.randn(2, 5, 3, 2)
+    output_a = prior(
+        q,
+        scale=torch.randn(2, 3, 2),
+        content=torch.randn(2, 3, 3),
+    )["mu"]
+    output_b = prior(
+        q,
+        scale=10.0 * torch.randn(2, 3, 2),
+        content=10.0 * torch.randn(2, 3, 3),
+    )["mu"]
+    assert torch.equal(output_a, output_b)
+
+
+def test_relative_native_delta_has_only_relative_position_edges():
+    prior = _build_no_static_collision(
+        "relative_position_native_delta_no_scale_content",
+        environment_enabled=True,
+    )
+    assert prior.collision_transition_mode == "position_delta"
+    assert prior.geometry_adapter is None
+    assert prior.object_interactor.content_projection is None
+    assert prior.object_interactor.pair_input_dim == 3
+    assert prior.environment_interactor.object_state.in_features == 32
+    assert prior.environment_interactor.edge_bias[0].in_features == 3
+    assert prior.environment_interactor.edge_value[0].in_features == 3
+
+
+def test_relative_native_delta_is_identity_at_initialization():
+    prior = _build_no_static_collision(
+        "relative_position_native_delta_no_scale_content"
+    ).eval()
+    q = 0.2 * torch.randn(2, 5, 3, 2)
+    output = prior(
+        q,
+        scale=torch.randn(2, 3, 2),
+        content=torch.randn(2, 3, 3),
+    )
+    assert torch.equal(output["mu"], q)
+    assert torch.count_nonzero(output["diagnostics"]["delta_q"]) == 0
+
+
+def test_relative_native_delta_ignores_static_attributes_and_common_boost():
+    torch.manual_seed(83)
+    prior = _build_no_static_collision(
+        "relative_position_native_delta_no_scale_content"
+    ).eval()
+    with torch.no_grad():
+        prior.object_interactor.velocity_message[-1].weight.normal_(std=0.2)
+        prior.object_interactor.velocity_message[-1].bias.normal_(std=0.2)
+    q = 0.1 * torch.randn(2, 5, 3, 2)
+    time = torch.arange(5, dtype=q.dtype).view(1, 5, 1, 1)
+    common_boost = time * torch.tensor([0.01, -0.02]).view(1, 1, 1, 2)
+    output = prior(
+        q,
+        scale=torch.randn(2, 3, 2),
+        content=torch.randn(2, 3, 3),
+    )
+    boosted = prior(
+        q + common_boost,
+        scale=10.0 * torch.randn(2, 3, 2),
+        content=10.0 * torch.randn(2, 3, 3),
+    )
+    assert torch.allclose(
+        output["diagnostics"]["delta_q"],
+        boosted["diagnostics"]["delta_q"],
+        atol=1e-6,
+        rtol=1e-6,
+    )
+    assert output["diagnostics"]["delta_q"].abs().max() <= 0.250001
+
+
+@pytest.mark.parametrize(
+    "prior_type",
+    [
+        "free_collision_no_scale_content",
+        "relative_position_native_delta_no_scale_content",
+    ],
+)
+def test_no_static_collision_priors_are_slot_permutation_equivariant(
+    prior_type,
+):
+    torch.manual_seed(89)
+    prior = _build_no_static_collision(prior_type).eval()
+    with torch.no_grad():
+        prior.object_interactor.velocity_message[-1].weight.normal_(std=0.2)
+    q = 0.1 * torch.randn(2, 5, 3, 2)
+    permutation = torch.tensor([2, 0, 1])
+    output = prior(q)["mu"]
+    permuted_output = prior(q[:, :, permutation])["mu"]
+    assert torch.allclose(
+        permuted_output,
+        output[:, :, permutation],
+        atol=1e-6,
+        rtol=1e-6,
+    )
+
+
 def test_dataset_factory_resolution():
     assert (
         resolve_position_prior_type("dataset_default", "twobody")
@@ -139,6 +276,18 @@ def test_dataset_factory_resolution():
             "native_delta_scale_content", "stage2_balls"
         )
         == "scale_content_conditioned_native_delta"
+    )
+    assert (
+        resolve_position_prior_type(
+            "free_collision_no_static", "balls"
+        )
+        == "free_collision_no_scale_content"
+    )
+    assert (
+        resolve_position_prior_type(
+            "relative_position_native_delta_no_static", "balls"
+        )
+        == "relative_position_native_delta_no_scale_content"
     )
 
 
@@ -856,6 +1005,76 @@ def test_stage2_pair_bias_configs_preserve_q_only_training_recipe(
     assert (
         "dynamics_pair_bias_content_norm" in pair_bias
     ) is ("content_pair_bias" in variant)
+
+
+@pytest.mark.parametrize(
+    "variant,prior_type,use_velocity,transition",
+    [
+        (
+            "G_v4_warmstart_free_collision_no_scale_content",
+            "free_collision_no_scale_content",
+            True,
+            "velocity_increment",
+        ),
+        (
+            "G_v4_warmstart_relative_position_native_delta_no_scale_content_prior",
+            "relative_position_native_delta_no_scale_content",
+            False,
+            "position_delta",
+        ),
+    ],
+)
+def test_balls_no_static_collision_configs_preserve_g_training_recipe(
+    variant,
+    prior_type,
+    use_velocity,
+    transition,
+):
+    root = (
+        Path(__file__).parents[1]
+        / "configs"
+        / "experiments"
+        / "matrix_a_g_row_g_v4_warmstart"
+        / "balls"
+    )
+    baseline = json.loads(
+        (root / "G_v4_warmstart" / "seed_0.json").read_text()
+    )
+    candidate = json.loads(
+        (root / variant / "seed_0.json").read_text()
+    )
+    allowed_differences = {
+        "run_prefix",
+        "experiment_cell",
+        "output_dir",
+        "stage2_output_dir",
+        "position_prior_type",
+        "dynamics_prior_type",
+        "resolved_position_prior_type",
+        "collision_use_scale_features",
+        "collision_use_content_features",
+        "collision_use_velocity_features",
+        "collision_transition_mode",
+    }
+    assert {
+        key: value
+        for key, value in baseline.items()
+        if key not in allowed_differences
+    } == {
+        key: value
+        for key, value in candidate.items()
+        if key not in allowed_differences
+    }
+    assert candidate["position_prior_type"] == prior_type
+    assert candidate["dynamics_prior_type"] == prior_type
+    assert candidate["resolved_position_prior_type"] == prior_type
+    assert candidate["collision_use_scale_features"] is False
+    assert candidate["collision_use_content_features"] is False
+    assert candidate["collision_use_velocity_features"] is use_velocity
+    assert candidate["collision_transition_mode"] == transition
+    assert candidate["dynamics_environment_enabled"] is True
+    assert candidate["use_scale"] is True
+    assert candidate["content_mode"] == "burnin_mean"
 
 
 def test_generated_matrix_slot_counts_and_bound_default():

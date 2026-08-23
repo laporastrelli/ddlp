@@ -434,7 +434,12 @@ def _plot_curves(
             rows = _read_csv(csv_path)
             timesteps = [int(float(row["timestep"])) for row in rows]
             values = [_float_or_nan(row.get(metric, "")) for row in rows]
-            axis.plot(timesteps, values, label=label)
+            axis.plot(
+                timesteps,
+                values,
+                label=label,
+                linestyle="--" if "finetuned" in label.casefold() else "-",
+            )
         axis.set_ylabel(DISPLAY_LABELS.get(metric, metric.replace("_", " ")), fontsize=12)
         axis.tick_params(axis="both", labelsize=11)
         axis.grid(True, alpha=0.3)

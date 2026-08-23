@@ -75,6 +75,17 @@ def parse_args():
         ),
     )
     parser.add_argument(
+        "--oob-filter-cells",
+        nargs="+",
+        default=None,
+        metavar="CELL",
+        help=(
+            "Also create paired-cohort plots after removing the union of "
+            "episodes that go out of bounds for any listed CELL. Cannot be "
+            "combined with --oob-filter-cell."
+        ),
+    )
+    parser.add_argument(
         "--oob-filter-input-dir",
         type=Path,
         default=None,
@@ -297,15 +308,20 @@ def _recompute_oob_filtered_rows(
     comparison_name,
     cells,
     summaries,
-    filter_cell,
+    filter_cells,
     input_dir,
     penetration_margin_px,
     metric_device,
     metric_batch_size,
 ):
-    if filter_cell not in cells:
+    filter_cells = list(filter_cells)
+    if not filter_cells:
+        raise ValueError("At least one OOB filter cell is required")
+    unknown_filter_cells = [cell for cell in filter_cells if cell not in cells]
+    if unknown_filter_cells:
         raise ValueError(
-            f"--oob-filter-cell {filter_cell!r} must be one of --cells {cells}"
+            "OOB filter cells must be included in --cells; got "
+            f"{unknown_filter_cells} for --cells {cells}"
         )
     input_dir = Path(input_dir).resolve()
     residual_paths = {
@@ -320,17 +336,38 @@ def _recompute_oob_filtered_rows(
             + "\nRe-run supervised evaluation with --save-perturbation-inputs."
         )
 
-    anchor_summary = summaries[filter_cell]
-    metadata = anchor_summary["metadata"]
-    with np.load(residual_paths[filter_cell], allow_pickle=False) as anchor:
-        expected_ids = np.asarray(anchor["episode_indices"], dtype=np.int64)
-        removed_ids = _oob_episode_ids(
-            anchor["pred_q_active_px_xy"],
-            expected_ids,
-            radius_px=float(metadata.get("radius_px", 4.0)),
-            image_size=int(metadata["image_size"]),
-            penetration_margin_px=float(penetration_margin_px),
-        )
+    anchor_cell = filter_cells[0]
+    metadata = summaries[anchor_cell]["metadata"]
+    expected_ids = None
+    removed_ids_by_filter_cell = {}
+    criterion_by_filter_cell = {}
+    removed_id_union = set()
+    for filter_cell in filter_cells:
+        filter_metadata = summaries[filter_cell]["metadata"]
+        criterion_by_filter_cell[filter_cell] = {
+            "radius_px": float(filter_metadata.get("radius_px", 4.0)),
+            "image_size": int(filter_metadata["image_size"]),
+        }
+        with np.load(residual_paths[filter_cell], allow_pickle=False) as anchor:
+            episode_ids = np.asarray(anchor["episode_indices"], dtype=np.int64)
+            if expected_ids is None:
+                expected_ids = episode_ids
+            elif set(episode_ids.tolist()) != set(expected_ids.tolist()):
+                raise ValueError(
+                    "OOB filter residual bundles do not contain the same "
+                    f"episode-ID cohort: {anchor_cell} vs {filter_cell}"
+                )
+            cell_removed_ids = _oob_episode_ids(
+                anchor["pred_q_active_px_xy"],
+                episode_ids,
+                radius_px=float(filter_metadata.get("radius_px", 4.0)),
+                image_size=int(filter_metadata["image_size"]),
+                penetration_margin_px=float(penetration_margin_px),
+            )
+        cell_removed = sorted(int(value) for value in cell_removed_ids)
+        removed_ids_by_filter_cell[filter_cell] = cell_removed
+        removed_id_union.update(cell_removed)
+    removed_ids = np.asarray(sorted(removed_id_union), dtype=np.int64)
 
     total = int(expected_ids.shape[0])
     retained = total - int(removed_ids.shape[0])
@@ -411,15 +448,21 @@ def _recompute_oob_filtered_rows(
         gc.collect()
 
     manifest = {
-        "filter": "paired_out_of_bounds_episode_exclusion",
-        "filter_cell": filter_cell,
+        "filter": (
+            "paired_out_of_bounds_episode_exclusion"
+            if len(filter_cells) == 1
+            else "paired_union_out_of_bounds_episode_exclusion"
+        ),
+        "filter_cells": filter_cells,
+        "filter_cell": filter_cells[0] if len(filter_cells) == 1 else None,
+        "removed_episode_ids_by_filter_cell": removed_ids_by_filter_cell,
+        "criterion_by_filter_cell": criterion_by_filter_cell,
         "criterion": {
-            "radius_px": float(metadata.get("radius_px", 4.0)),
-            "image_size": int(metadata["image_size"]),
             "penetration_margin_px": float(penetration_margin_px),
             "description": (
-                "Remove an episode if any selected object center from the filter "
-                "cell leaves the radius-adjusted image bounds at any timestep."
+                "Remove an episode if any selected object center from any filter "
+                "cell leaves that cell's radius-adjusted image bounds at any "
+                "timestep."
             ),
         },
         "split": metadata["split"],
@@ -459,6 +502,15 @@ def _markdown_table(headers, rows):
 
 def main():
     args = parse_args()
+    if args.oob_filter_cell and args.oob_filter_cells:
+        raise ValueError(
+            "--oob-filter-cell and --oob-filter-cells cannot be combined"
+        )
+    oob_filter_cells = (
+        list(args.oob_filter_cells)
+        if args.oob_filter_cells
+        else ([args.oob_filter_cell] if args.oob_filter_cell else [])
+    )
     eval_dir = args.eval_dir.resolve()
     if args.comparison_name:
         comparison_name = _safe_name(args.comparison_name)
@@ -553,7 +605,7 @@ def main():
     ]
     filtered_manifest = None
     filtered_manifest_path = None
-    if args.oob_filter_cell:
+    if oob_filter_cells:
         filter_input_dir = (
             args.oob_filter_input_dir
             if args.oob_filter_input_dir is not None
@@ -570,7 +622,7 @@ def main():
             comparison_name=comparison_name,
             cells=args.cells,
             summaries=summaries,
-            filter_cell=args.oob_filter_cell,
+            filter_cells=oob_filter_cells,
             input_dir=filter_input_dir,
             penetration_margin_px=args.oob_penetration_margin_px,
             metric_device=args.metric_device,

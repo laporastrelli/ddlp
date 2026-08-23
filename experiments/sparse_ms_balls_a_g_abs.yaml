@@ -1,0 +1,44 @@
+repository: /data2/users/lr4617/ddlp_minimal_equivariant
+config_root: /data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/sparse_ms_balls_a_g_abs
+output_root: /data2/users/lr4617/ddlp_minimal_equivariant/outputs/sparse_ms_balls_a_g_abs
+
+anchor_spacings: [2, 3, 4, 8, 16, 32]
+seeds: [0, 1, 2]
+generate_native_42_controls: true
+
+training_budget:
+  train_sequence_length: 42
+  train_steps_per_epoch: 3683
+  batch_size: 32
+  gradient_accumulation_steps: 1
+  effective_batch_size: 32
+
+refinement_budget:
+  num_epochs: 20
+  max_train_steps: 20000
+
+models:
+  A:
+    base_config: /data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g/balls/A/seed_0.json
+    training_num_epochs: 150
+    training_initialization: scratch
+    refinement_checkpoint: /data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/A/seed_0/stage1/saves/stage1_native_best_lpips.pth
+    refinement_lr: 5.0e-5
+    shooting_state_fields:
+      - position
+      - scale
+      - presence
+      - depth
+      - content
+      - background
+
+  G_absolute_position:
+    base_config: /data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g_row_g_v4_warmstart/balls/G_v4_warmstart_position_only_native_delta_prior/seed_0.json
+    training_num_epochs: 75
+    training_initialization: deterministic_autoencoder
+    refinement_checkpoint: /data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G_v4_warmstart_position_only_native_delta_prior/seed_0/stage1/saves/stage1_native_best_lpips.pth
+    refinement_lr: 2.0e-5
+    refinement_max_train_steps: null
+    refinement_output_subdir: refinement_20epochs
+    shooting_state_fields:
+      - position

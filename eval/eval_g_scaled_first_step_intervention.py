@@ -72,7 +72,45 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cell", default="G_v4_warmstart")
     parser.add_argument("--stage", default="stage1")
     parser.add_argument("--checkpoint", default="best_lpips")
+    parser.add_argument(
+        "--expected-loaded-checkpoint-epoch",
+        type=int,
+        default=None,
+        help="Fail unless the loaded checkpoint's epoch field has this value.",
+    )
+    parser.add_argument(
+        "--checkpoint-reference-epoch",
+        type=int,
+        default=None,
+        help="Scientific source epoch recorded in output metadata.",
+    )
+    parser.add_argument(
+        "--checkpoint-provenance",
+        default=None,
+        help="Optional checkpoint provenance note recorded in output metadata.",
+    )
     parser.add_argument("--split", default="valid")
+    parser.add_argument(
+        "--dataset-root",
+        type=Path,
+        default=None,
+        help=(
+            "Evaluation-only dataset root. The checkpoint architecture still "
+            "uses the training configuration."
+        ),
+    )
+    parser.add_argument(
+        "--dataset-manifest",
+        type=Path,
+        default=None,
+        help="Optional generated-dataset manifest recorded in metadata.",
+    )
+    parser.add_argument(
+        "--expected-episodes",
+        type=int,
+        default=None,
+        help="Fail unless the selected split has this many episodes.",
+    )
     parser.add_argument("--horizon", type=int, default=100)
     parser.add_argument("--cond-steps", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=1)
@@ -179,6 +217,12 @@ def main() -> None:
     args.run_root = args.run_root.resolve()
     args.residual_input = args.residual_input.resolve()
     args.output_dir = args.output_dir.resolve()
+    if args.dataset_root is not None:
+        args.dataset_root = args.dataset_root.expanduser().resolve()
+    if args.dataset_manifest is not None:
+        args.dataset_manifest = args.dataset_manifest.expanduser().resolve()
+        if not args.dataset_manifest.is_file():
+            raise FileNotFoundError(args.dataset_manifest)
     scales = parse_residual_scales(args.residual_scales)
     if 0.0 not in scales or 1.0 not in scales:
         raise ValueError(
@@ -200,25 +244,32 @@ def main() -> None:
     run_dir = args.run_root / args.cell / "seed_0" / args.stage
     config = _load_config(run_dir)
     checkpoint_path = _resolve_checkpoint(run_dir, args.checkpoint)
+    evaluation_dataset_root = (
+        Path(config["root"]).expanduser().resolve()
+        if args.dataset_root is None
+        else args.dataset_root
+    )
     horizon, available, total_episodes, split_path = _validation_horizon(
         config,
         args.split,
         args.horizon,
+        dataset_root=evaluation_dataset_root,
     )
+    if args.expected_episodes is not None and int(total_episodes) != int(
+        args.expected_episodes
+    ):
+        raise ValueError(
+            f"Expected {args.expected_episodes} episodes in {split_path}, "
+            f"found {total_episodes}"
+        )
     cond_steps = int(args.cond_steps)
     if not 0 < cond_steps < horizon:
         raise ValueError(
             f"cond_steps must lie in [1,{horizon - 1}], got {cond_steps}"
         )
-    if horizon != available:
-        raise ValueError(
-            "The direct intervention requires the complete supervised clip; "
-            f"got horizon={horizon}, available={available}"
-        )
-
     dataset = get_video_dataset(
         config["ds"],
-        config["root"],
+        str(evaluation_dataset_root),
         seq_len=horizon,
         mode=args.split,
         image_size=config["image_size"],
@@ -262,6 +313,19 @@ def main() -> None:
     device = _safe_device(args.device)
     model = build_model(config, device)
     checkpoint = load_checkpoint(model, checkpoint_path, device)
+    loaded_checkpoint_epoch = (
+        checkpoint.get("epoch") if isinstance(checkpoint, dict) else None
+    )
+    if (
+        args.expected_loaded_checkpoint_epoch is not None
+        and loaded_checkpoint_epoch
+        != int(args.expected_loaded_checkpoint_epoch)
+    ):
+        raise RuntimeError(
+            f"Expected checkpoint epoch "
+            f"{args.expected_loaded_checkpoint_epoch}, loaded "
+            f"{loaded_checkpoint_epoch} from {checkpoint_path}"
+        )
     model.eval()
     model.requires_grad_(False)
     if not getattr(model, "uses_factorized_position_prior", False):
@@ -667,11 +731,24 @@ def main() -> None:
         "cell": args.cell,
         "run_dir": str(run_dir),
         "checkpoint": str(checkpoint_path),
-        "checkpoint_epoch": (
-            checkpoint.get("epoch") if isinstance(checkpoint, dict) else None
+        "checkpoint_epoch": loaded_checkpoint_epoch,
+        "checkpoint_reference_epoch": (
+            int(args.checkpoint_reference_epoch)
+            if args.checkpoint_reference_epoch is not None
+            else loaded_checkpoint_epoch
         ),
+        "checkpoint_provenance": args.checkpoint_provenance,
         "split": args.split,
         "split_path": str(split_path),
+        "training_dataset_root": str(
+            Path(config["root"]).expanduser().resolve()
+        ),
+        "evaluation_dataset_root": str(evaluation_dataset_root),
+        "dataset_manifest": (
+            str(args.dataset_manifest)
+            if args.dataset_manifest is not None
+            else None
+        ),
         "dataset_total_episodes": int(total_episodes),
         "num_episodes": int(selected_episode_ids.size),
         "excluded_episode_ids": sorted(excluded_episode_ids),

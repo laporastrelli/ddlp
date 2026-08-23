@@ -90,6 +90,15 @@ def stage6_position_model_kwargs(config):
         "collision_bounded_residual_eta_init_px": config.get(
             "collision_bounded_residual_eta_init_px", 1.0
         ),
+        "collision_use_scale_features": config.get(
+            "collision_use_scale_features", True
+        ),
+        "collision_use_content_features": config.get(
+            "collision_use_content_features", True
+        ),
+        "collision_use_velocity_features": config.get(
+            "collision_use_velocity_features", True
+        ),
         "position_bound_loss_weight": config.get(
             "position_bound_loss_weight", 0.0
         ),

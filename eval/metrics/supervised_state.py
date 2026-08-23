@@ -160,3 +160,44 @@ def compute_supervised_state_metrics(
         )
     summary.update(duplicate_rate(pred))
     return per_timestep, summary
+
+
+def compute_supervised_state_episode_metrics(
+    pred_active_px,
+    gt_positions_px,
+    *,
+    cond_steps=10,
+):
+    """Return compact per-episode/per-timestep supervised state metrics."""
+    pred = np.asarray(pred_active_px, dtype=np.float32)
+    gt = np.asarray(gt_positions_px, dtype=np.float32)
+    if pred.shape != gt.shape or pred.ndim != 4 or pred.shape[-1] != 2:
+        raise ValueError(
+            "pred_active_px and gt_positions_px must match with shape "
+            f"[E,T,N,2], got {pred.shape} and {gt.shape}"
+        )
+
+    errors, _ = hungarian_errors(pred, gt)
+    ref = max(0, min(int(cond_steps) - 1, pred.shape[1] - 1))
+    assignment, assignment_errors = fixed_assignment_from_frame(pred, gt, ref)
+    pred_id = apply_assignment(pred, assignment)
+    identity_errors = np.linalg.norm(pred_id - gt, axis=-1)
+    velocity_sq = ((np.diff(pred_id, axis=1) - np.diff(gt, axis=1)) ** 2).sum(
+        axis=-1
+    )
+    velocity_mse = np.full(pred.shape[:2], np.nan, dtype=np.float32)
+    velocity_mse[:, :-1] = velocity_sq.mean(axis=-1)
+
+    return {
+        "position_de": errors.mean(axis=-1).astype(np.float32, copy=False),
+        "position_mse": (errors ** 2).mean(axis=-1).astype(np.float32, copy=False),
+        "identity_position_de": identity_errors.mean(axis=-1).astype(
+            np.float32, copy=False
+        ),
+        "frame_max_error": errors.max(axis=-1).astype(np.float32, copy=False),
+        "velocity_mse": velocity_mse,
+        "assignment_ref_error_px": assignment_errors.mean(axis=-1).astype(
+            np.float32, copy=False
+        ),
+        "assignment_active_col_by_gt": assignment.astype(np.int64, copy=False),
+    }

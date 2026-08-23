@@ -4,18 +4,22 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
 import torch
 
 from eval.eval_ab_prior_rollout import _batch_episode_ids, _load_episode_ids
 from eval.build_ab_finetune_checkpoint_manifest import build_manifest
 from train_prior_rollout import (
     _checkpoint_state,
+    _architecture_aligned_loss,
     _clone_parameters,
     _parameter_l2_norm,
     _set_prior_only_trainable,
     _sha256_file,
     _snapshot_checkpoint,
+    _transition_position_norm_loss,
     _update_l2_norm,
+    _vector_half_squared_norm_curve,
 )
 
 
@@ -99,6 +103,137 @@ def test_position_only_mode_freezes_every_other_module():
         parameter.requires_grad
         for parameter in model.attribute_dyn_module.parameters()
     )
+
+
+def test_native_delta_norm_penalizes_displacement_and_linear_position_gain():
+    target = torch.zeros(1, 5, 1, 2)
+    prediction = target.clone()
+    prediction[:, 2:, 0, 0] = torch.tensor([1.0, 2.0, 3.0])
+
+    loss, curve, components = _transition_position_norm_loss(
+        prediction,
+        target,
+        cond_steps=2,
+        horizon=3,
+        loss_mode="native_delta_norm",
+        position_weight=0.1,
+    )
+
+    assert torch.allclose(curve, torch.full((3,), 1.1))
+    assert torch.allclose(loss, torch.tensor(1.1))
+    assert torch.allclose(
+        components["native_delta_displacement_norm"],
+        torch.tensor(1.0),
+    )
+    assert torch.allclose(
+        components["normalized_position_norm"],
+        torch.tensor(1.0),
+    )
+
+
+def test_free_collision_norm_uses_velocity_and_quadratic_position_gain():
+    target = torch.zeros(1, 5, 1, 2)
+    prediction = target.clone()
+    prediction[:, 2:, 0, 0] = torch.tensor([1.0, 3.0, 6.0])
+
+    loss, curve, components = _transition_position_norm_loss(
+        prediction,
+        target,
+        cond_steps=2,
+        horizon=3,
+        loss_mode="free_collision_velocity_norm",
+        dt=1.0,
+        position_weight=0.1,
+    )
+
+    assert torch.allclose(curve, torch.tensor([1.1, 2.1, 3.1]))
+    assert torch.allclose(loss, torch.tensor(2.1))
+    assert torch.allclose(
+        components["free_collision_velocity_norm"],
+        torch.tensor(2.0),
+    )
+    assert torch.allclose(
+        components["normalized_position_norm"],
+        torch.tensor(1.0),
+    )
+
+
+def test_native_delta_squared_norm_prevents_transition_cancellation():
+    target = torch.zeros(1, 3, 1, 2)
+    prediction = target.clone()
+    prediction[:, 1, 0, 0] = 1.0
+
+    loss, curve, components = _transition_position_norm_loss(
+        prediction,
+        target,
+        cond_steps=1,
+        horizon=2,
+        loss_mode="native_delta_squared_norm",
+        position_weight=0.1,
+    )
+
+    assert torch.allclose(curve, torch.tensor([0.6, 0.5]))
+    assert torch.allclose(loss, torch.tensor(0.55))
+    assert torch.allclose(
+        components["native_delta_displacement_squared_norm"],
+        torch.tensor(0.5),
+    )
+    assert torch.allclose(
+        components["normalized_position_norm"],
+        torch.tensor(0.5),
+    )
+
+
+def test_free_collision_squared_norm_keeps_normalized_position_term():
+    target = torch.zeros(1, 5, 1, 2)
+    prediction = target.clone()
+    prediction[:, 2:, 0, 0] = torch.tensor([1.0, 3.0, 6.0])
+
+    loss, curve, components = _transition_position_norm_loss(
+        prediction,
+        target,
+        cond_steps=2,
+        horizon=3,
+        loss_mode="free_collision_velocity_squared_norm",
+        dt=1.0,
+        position_weight=0.1,
+    )
+
+    assert torch.allclose(curve, torch.tensor([0.6, 2.1, 4.6]))
+    assert torch.allclose(loss, torch.tensor(7.3 / 3.0))
+    assert torch.allclose(
+        components["free_collision_velocity_squared_norm"],
+        torch.tensor(7.0 / 3.0),
+    )
+    assert torch.allclose(
+        components["normalized_position_norm"],
+        torch.tensor(1.0),
+    )
+
+
+def test_squared_norm_gradient_scales_with_residual_magnitude():
+    residual = torch.tensor(
+        [[[[1.0, 0.0]], [[4.0, 0.0]]]],
+        requires_grad=True,
+    )
+
+    _vector_half_squared_norm_curve(residual).sum().backward()
+
+    assert torch.allclose(residual.grad[..., 0], torch.tensor([[[1.0], [4.0]]]))
+    assert torch.allclose(residual.grad[..., 1], torch.zeros(1, 2, 1))
+
+
+def test_squared_architecture_aligned_loss_rejects_wrong_prior():
+    with pytest.raises(ValueError, match="requires"):
+        _architecture_aligned_loss(
+            object(),
+            None,
+            None,
+            {"resolved_position_prior_type": "free_collision"},
+            cond_steps=1,
+            horizon=1,
+            loss_mode="native_delta_squared_norm",
+        )
 
 
 def test_manifest_discovers_nested_independent_checkpoints(tmp_path):
@@ -267,3 +402,103 @@ def test_paired_launcher_targets_only_the_two_g_formulations(tmp_path):
     )
     assert "--cell A " not in result.stdout
     assert "--cell B " not in result.stdout
+
+
+def test_paired_launcher_assigns_architecture_aligned_losses(tmp_path):
+    fake_launcher = tmp_path / "fake_single_cell_launcher.sh"
+    fake_launcher.write_text(
+        "#!/usr/bin/env bash\n"
+        "printf '%s\\n' \"$*\"\n"
+    )
+    fake_launcher.chmod(0o755)
+    repo_dir = Path(__file__).resolve().parents[1]
+    paired_launcher = (
+        repo_dir
+        / "experiments"
+        / "run_g_pair_stage2_independent_horizon_lr_ablation.sh"
+    )
+    environment = dict(os.environ)
+    environment["SINGLE_CELL_LAUNCHER"] = str(fake_launcher)
+
+    result = subprocess.run(
+        [
+            str(paired_launcher),
+            "--phase",
+            "lr-expand",
+            "--objective",
+            "architecture-aligned",
+            "--horizons",
+            "8",
+            "--standard-g-lrs",
+            "2.5e-5",
+            "--native-delta-g-lrs",
+            "1e-5",
+            "--devices",
+            "cuda:1",
+            "cuda:3",
+            "--jobs",
+            "2",
+            "--dry-run",
+        ],
+        cwd=str(repo_dir),
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    assert "--loss-mode free_collision_velocity_norm" in result.stdout
+    assert "--loss-mode native_delta_norm" in result.stdout
+    assert "--lrs 2.5e-5" in result.stdout
+    assert "--lrs 1e-5" in result.stdout
+    assert "stage2_architecture_aligned_ablation" in result.stdout
+
+
+def test_paired_launcher_assigns_squared_architecture_aligned_losses(tmp_path):
+    fake_launcher = tmp_path / "fake_single_cell_launcher.sh"
+    fake_launcher.write_text(
+        "#!/usr/bin/env bash\n"
+        "printf '%s\\n' \"$*\"\n"
+    )
+    fake_launcher.chmod(0o755)
+    repo_dir = Path(__file__).resolve().parents[1]
+    paired_launcher = (
+        repo_dir
+        / "experiments"
+        / "run_g_pair_stage2_independent_horizon_lr_ablation.sh"
+    )
+    environment = dict(os.environ)
+    environment["SINGLE_CELL_LAUNCHER"] = str(fake_launcher)
+
+    result = subprocess.run(
+        [
+            str(paired_launcher),
+            "--phase",
+            "learning-rate",
+            "--objective",
+            "architecture-aligned-squared",
+            "--horizons",
+            "5",
+            "--lrs",
+            "1e-5",
+            "--run-seeds",
+            "0",
+            "1",
+            "2",
+            "--devices",
+            "cuda:0",
+            "cuda:1",
+            "--jobs",
+            "2",
+            "--dry-run",
+        ],
+        cwd=str(repo_dir),
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    assert "--loss-mode free_collision_velocity_squared_norm" in result.stdout
+    assert "--loss-mode native_delta_squared_norm" in result.stdout
+    assert "stage2_architecture_aligned_squared_ablation" in result.stdout

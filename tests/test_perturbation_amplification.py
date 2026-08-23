@@ -6,6 +6,8 @@ from eval.run_balls_perturbation_amplification import (
     _assert_exact_oracle_rows,
     _initial_state_for_mode,
     _per_timestep_rmse,
+    _select_episode_rows,
+    _simulation_window,
     _vector_mse,
 )
 from eval.metrics.residual_scaling import (
@@ -79,6 +81,32 @@ def test_position_mse_per_timestep_uses_squared_euclidean_distance():
         _position_mse_per_timestep(predicted, target),
         [14.5, 50.0],
     )
+
+
+def test_episode_selection_excludes_dataset_episode_ids_before_truncation():
+    residuals = {"episode_indices": np.asarray([10, 20, 30, 40])}
+
+    rows = _select_episode_rows(
+        residuals,
+        episodes=None,
+        exclude_episode_ids="20,40",
+        max_episodes=1,
+    )
+
+    np.testing.assert_array_equal(rows, [0])
+
+
+def test_episode_selection_applies_exclusions_to_explicit_selection():
+    residuals = {"episode_indices": np.asarray([10, 20, 30, 40])}
+
+    rows = _select_episode_rows(
+        residuals,
+        episodes="40,30,20",
+        exclude_episode_ids="20,40",
+        max_episodes=None,
+    )
+
+    np.testing.assert_array_equal(rows, [2])
 
 
 def test_display_token_hyphenates_machine_names():
@@ -187,6 +215,57 @@ def test_momentum_only_changes_velocity_but_not_position():
         v0,
         residuals["gt_v_px_xy"][0, 1] + [[0.5, 0.5]],
     )
+
+
+def test_pre_anchor_momentum_injects_anchor_residual_at_previous_state():
+    residuals = {
+        "gt_q_px_xy": np.asarray(
+            [[[[1.0, 2.0]], [[3.0, 4.0]]]],
+            dtype=np.float64,
+        ),
+        "gt_v_px_xy": np.asarray(
+            [[[[0.5, 0.25]], [[0.75, 0.5]]]],
+            dtype=np.float64,
+        ),
+        "pred_q_px_xy": np.zeros((1, 2, 1, 2), dtype=np.float64),
+        "posterior_q_px_xy": np.zeros((1, 2, 1, 2), dtype=np.float64),
+        "pred_v_px_xy": np.asarray(
+            [[[[0.0, 0.0]], [[1.5, 0.25]]]],
+            dtype=np.float64,
+        ),
+        "posterior_v_px_xy": np.asarray(
+            [[[[0.0, 0.0]], [[1.0, -0.25]]]],
+            dtype=np.float64,
+        ),
+        "gt_masses": np.asarray([[[2.0], [2.0]]], dtype=np.float64),
+    }
+    q0, v0 = _initial_state_for_mode(
+        residuals=residuals,
+        episode_row=0,
+        anchor=1,
+        mode="pre_anchor_momentum",
+        perturbation_source="posterior_residual",
+        rng=np.random.default_rng(0),
+    )
+
+    np.testing.assert_allclose(q0, residuals["gt_q_px_xy"][0, 0])
+    np.testing.assert_allclose(
+        v0,
+        residuals["gt_v_px_xy"][0, 0] + [[0.5, 0.5]],
+    )
+
+
+def test_pre_anchor_momentum_simulates_one_extra_state_then_discards_it():
+    assert _simulation_window(
+        mode="momentum_only",
+        anchor=10,
+        comparison_steps=90,
+    ) == (10, 90, 0)
+    assert _simulation_window(
+        mode="pre_anchor_momentum",
+        anchor=10,
+        comparison_steps=90,
+    ) == (9, 91, 1)
 
 
 def test_scaled_position_velocity_residual_changes_both_channels():
