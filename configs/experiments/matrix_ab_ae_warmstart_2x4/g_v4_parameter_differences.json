@@ -1,0 +1,1011 @@
+{
+  "schema_version": 1,
+  "matrix_name": "matrix_ab_ae_warmstart_2x4",
+  "comparison_definition": "Exact top-level JSON parameter comparison against the dataset-matched originating G_v4_warmstart config.",
+  "configs": [
+    {
+      "column": "balls_k3_best",
+      "dataset": "balls",
+      "k": 3,
+      "cell": "A_warmstart",
+      "config": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_ab_ae_warmstart_2x4/balls/balls_k3_best/A_warmstart/seed_0.json",
+      "G_v4_warmstart_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g_row_g_v4_warmstart/balls/G_v4_warmstart/seed_0.json",
+      "resource_profile": {
+        "accelerate_num_processes": 2,
+        "effective_per_process_batch_size": 16,
+        "gradient_accumulation_steps": 1,
+        "effective_global_batch_size": 32
+      },
+      "difference_counts": {
+        "changed_values": 19,
+        "generated_only": 32,
+        "G_v4_warmstart_only": 2
+      },
+      "changed_values": {
+        "attribute_prior_type": {
+          "G_v4_warmstart": "static_broadcast",
+          "generated": "all_native"
+        },
+        "background_mode": {
+          "G_v4_warmstart": "burnin_mean",
+          "generated": "framewise_debug"
+        },
+        "content_mode": {
+          "G_v4_warmstart": "burnin_mean",
+          "generated": "framewise_debug"
+        },
+        "dynamics_prior_type": {
+          "G_v4_warmstart": "free_collision",
+          "generated": "legacy"
+        },
+        "experiment_cell": {
+          "G_v4_warmstart": "G_v4_warmstart",
+          "generated": "A_warmstart"
+        },
+        "ignore_incompatible_checkpoint_shapes": {
+          "G_v4_warmstart": true,
+          "generated": false
+        },
+        "learn_fixed_RGB_background": {
+          "G_v4_warmstart": true,
+          "generated": false
+        },
+        "learn_fixed_background": {
+          "G_v4_warmstart": false,
+          "generated": true
+        },
+        "n_proposal_candidates": {
+          "G_v4_warmstart": 12,
+          "generated": 16
+        },
+        "output_dir": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G_v4_warmstart/seed_0/stage1",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_ab_ae_warmstart_2x4/balls/balls_k3_best/A_warmstart/seed_0/stage1"
+        },
+        "position_prior_type": {
+          "G_v4_warmstart": "free_collision",
+          "generated": "legacy"
+        },
+        "pretrained_path": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20/seed_0/saves/stage1_native_best.pth",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/balls/ae_k3_framewise_attributes_controlled/seed_0/saves/stage1_native_best.pth"
+        },
+        "resolved_position_prior_type": {
+          "G_v4_warmstart": "free_collision",
+          "generated": "legacy"
+        },
+        "root": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp/data/BALLS_INTERACTION",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/data/BALLS_INTERACTION"
+        },
+        "run_prefix": {
+          "G_v4_warmstart": "_matrix_G_v4_warmstart_seed0",
+          "generated": "_matrix_ab_ae_warmstart_2x4_balls_k3_best_A_warmstart_seed0"
+        },
+        "scale_mode": {
+          "G_v4_warmstart": "proposal_local_head",
+          "generated": "proposal_local_head_framewise"
+        },
+        "stage2_output_dir": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G_v4_warmstart/seed_0/stage2",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_ab_ae_warmstart_2x4/balls/balls_k3_best/A_warmstart/seed_0/stage2"
+        },
+        "use_fixed_background": {
+          "G_v4_warmstart": true,
+          "generated": false
+        },
+        "warmstart_checkpoint": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20/seed_0/saves/stage1_native_best.pth",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/balls/ae_k3_framewise_attributes_controlled/seed_0/saves/stage1_native_best.pth"
+        }
+      },
+      "generated_only": {
+        "accelerate_num_processes": 2,
+        "accelerate_preserve_global_batch_size": true,
+        "ae_profile": "balls_k3",
+        "attribute_temporality": "framewise",
+        "checkpoint_exclude_prefixes": [
+          "dyn_module.",
+          "position_dyn_module.",
+          "attribute_dyn_module."
+        ],
+        "dataset_label": "balls",
+        "effective_global_batch_size": 32,
+        "effective_per_process_batch_size": 16,
+        "g_alignment_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G_v4_warmstart/seed_0/stage1/hparams.json",
+        "g_alignment_reference_sha256": "3bf67094feec75656576a7a68bd4fe731f2f088c6c648c3bbab1f538f913c33a",
+        "g_config_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g_row_g_v4_warmstart/balls/G_v4_warmstart/seed_0.json",
+        "g_config_reference_sha256": "0427e55588cf0a2449467e5a66ddda51fa1424b885538e013d07bfadf363aeaf",
+        "gradient_accumulation_steps": 1,
+        "matrix_column": "balls_k3_best",
+        "matrix_name": "matrix_ab_ae_warmstart_2x4",
+        "n_active": 3,
+        "num_dynamic_objects": 3,
+        "proposal_context_mode": "none",
+        "proposal_context_validation": "strict",
+        "proposal_scale_residual_init": 0.0,
+        "requested_global_batch_size": 32,
+        "stage2_n_active": 3,
+        "train_animation_horizon": 60,
+        "validation_cond_steps": 10,
+        "validation_horizon": 100,
+        "warmstart_ae_hparams": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/balls/ae_k3_framewise_attributes_controlled/seed_0/hparams.json",
+        "warmstart_ae_hparams_sha256": "1d09848f749af10600b7295fb5eda32844e8668a2eb12a90b1eed8bcaf8b72d9",
+        "warmstart_checkpoint_epoch": 28,
+        "warmstart_checkpoint_sha256": "068757b46c4ebbcc59842aa00d44967857810a73acce2938fb916e52096e4beb",
+        "warmstart_historical_source": true,
+        "warmstart_source_diff_sha256": "164fec516ba372d6018ed7e16bb21d77e91a5b31a913ec418df153420c1023db",
+        "warmstart_source_revision": "05935ff18dcd8b4aa7ace553310a07d93b8826e5"
+      },
+      "G_v4_warmstart_only": {
+        "warmstart_checkpoint_alias": "best",
+        "warmstart_source_run": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20/seed_0"
+      }
+    },
+    {
+      "column": "balls_k3_best",
+      "dataset": "balls",
+      "k": 3,
+      "cell": "B_warmstart",
+      "config": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_ab_ae_warmstart_2x4/balls/balls_k3_best/B_warmstart/seed_0.json",
+      "G_v4_warmstart_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g_row_g_v4_warmstart/balls/G_v4_warmstart/seed_0.json",
+      "resource_profile": {
+        "accelerate_num_processes": 1,
+        "effective_per_process_batch_size": 16,
+        "gradient_accumulation_steps": 2,
+        "effective_global_batch_size": 32
+      },
+      "difference_counts": {
+        "changed_values": 16,
+        "generated_only": 32,
+        "G_v4_warmstart_only": 2
+      },
+      "changed_values": {
+        "attribute_prior_type": {
+          "G_v4_warmstart": "static_broadcast",
+          "generated": "all_native"
+        },
+        "background_mode": {
+          "G_v4_warmstart": "burnin_mean",
+          "generated": "framewise_debug"
+        },
+        "content_mode": {
+          "G_v4_warmstart": "burnin_mean",
+          "generated": "framewise_debug"
+        },
+        "experiment_cell": {
+          "G_v4_warmstart": "G_v4_warmstart",
+          "generated": "B_warmstart"
+        },
+        "ignore_incompatible_checkpoint_shapes": {
+          "G_v4_warmstart": true,
+          "generated": false
+        },
+        "learn_fixed_RGB_background": {
+          "G_v4_warmstart": true,
+          "generated": false
+        },
+        "learn_fixed_background": {
+          "G_v4_warmstart": false,
+          "generated": true
+        },
+        "n_proposal_candidates": {
+          "G_v4_warmstart": 12,
+          "generated": 16
+        },
+        "output_dir": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G_v4_warmstart/seed_0/stage1",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_ab_ae_warmstart_2x4/balls/balls_k3_best/B_warmstart/seed_0/stage1"
+        },
+        "pretrained_path": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20/seed_0/saves/stage1_native_best.pth",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/balls/ae_k3_framewise_attributes_controlled/seed_0/saves/stage1_native_best.pth"
+        },
+        "root": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp/data/BALLS_INTERACTION",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/data/BALLS_INTERACTION"
+        },
+        "run_prefix": {
+          "G_v4_warmstart": "_matrix_G_v4_warmstart_seed0",
+          "generated": "_matrix_ab_ae_warmstart_2x4_balls_k3_best_B_warmstart_seed0"
+        },
+        "scale_mode": {
+          "G_v4_warmstart": "proposal_local_head",
+          "generated": "proposal_local_head_framewise"
+        },
+        "stage2_output_dir": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G_v4_warmstart/seed_0/stage2",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_ab_ae_warmstart_2x4/balls/balls_k3_best/B_warmstart/seed_0/stage2"
+        },
+        "use_fixed_background": {
+          "G_v4_warmstart": true,
+          "generated": false
+        },
+        "warmstart_checkpoint": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20/seed_0/saves/stage1_native_best.pth",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/balls/ae_k3_framewise_attributes_controlled/seed_0/saves/stage1_native_best.pth"
+        }
+      },
+      "generated_only": {
+        "accelerate_num_processes": 1,
+        "accelerate_preserve_global_batch_size": true,
+        "ae_profile": "balls_k3",
+        "attribute_temporality": "framewise",
+        "checkpoint_exclude_prefixes": [
+          "dyn_module.",
+          "position_dyn_module.",
+          "attribute_dyn_module."
+        ],
+        "dataset_label": "balls",
+        "effective_global_batch_size": 32,
+        "effective_per_process_batch_size": 16,
+        "g_alignment_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G_v4_warmstart/seed_0/stage1/hparams.json",
+        "g_alignment_reference_sha256": "3bf67094feec75656576a7a68bd4fe731f2f088c6c648c3bbab1f538f913c33a",
+        "g_config_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g_row_g_v4_warmstart/balls/G_v4_warmstart/seed_0.json",
+        "g_config_reference_sha256": "0427e55588cf0a2449467e5a66ddda51fa1424b885538e013d07bfadf363aeaf",
+        "gradient_accumulation_steps": 2,
+        "matrix_column": "balls_k3_best",
+        "matrix_name": "matrix_ab_ae_warmstart_2x4",
+        "n_active": 3,
+        "num_dynamic_objects": 3,
+        "proposal_context_mode": "none",
+        "proposal_context_validation": "strict",
+        "proposal_scale_residual_init": 0.0,
+        "requested_global_batch_size": 32,
+        "stage2_n_active": 3,
+        "train_animation_horizon": 60,
+        "validation_cond_steps": 10,
+        "validation_horizon": 100,
+        "warmstart_ae_hparams": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/balls/ae_k3_framewise_attributes_controlled/seed_0/hparams.json",
+        "warmstart_ae_hparams_sha256": "1d09848f749af10600b7295fb5eda32844e8668a2eb12a90b1eed8bcaf8b72d9",
+        "warmstart_checkpoint_epoch": 28,
+        "warmstart_checkpoint_sha256": "068757b46c4ebbcc59842aa00d44967857810a73acce2938fb916e52096e4beb",
+        "warmstart_historical_source": true,
+        "warmstart_source_diff_sha256": "164fec516ba372d6018ed7e16bb21d77e91a5b31a913ec418df153420c1023db",
+        "warmstart_source_revision": "05935ff18dcd8b4aa7ace553310a07d93b8826e5"
+      },
+      "G_v4_warmstart_only": {
+        "warmstart_checkpoint_alias": "best",
+        "warmstart_source_run": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20/seed_0"
+      }
+    },
+    {
+      "column": "balls_k6_best",
+      "dataset": "balls",
+      "k": 6,
+      "cell": "A_warmstart",
+      "config": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_ab_ae_warmstart_2x4/balls/balls_k6_best/A_warmstart/seed_0.json",
+      "G_v4_warmstart_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g_row_g_v4_warmstart/balls/G_v4_warmstart/seed_0.json",
+      "resource_profile": {
+        "accelerate_num_processes": 2,
+        "effective_per_process_batch_size": 16,
+        "gradient_accumulation_steps": 1,
+        "effective_global_batch_size": 32
+      },
+      "difference_counts": {
+        "changed_values": 20,
+        "generated_only": 32,
+        "G_v4_warmstart_only": 2
+      },
+      "changed_values": {
+        "attribute_prior_type": {
+          "G_v4_warmstart": "static_broadcast",
+          "generated": "all_native"
+        },
+        "background_mode": {
+          "G_v4_warmstart": "burnin_mean",
+          "generated": "framewise_debug"
+        },
+        "content_mode": {
+          "G_v4_warmstart": "burnin_mean",
+          "generated": "framewise_debug"
+        },
+        "dynamics_prior_type": {
+          "G_v4_warmstart": "free_collision",
+          "generated": "legacy"
+        },
+        "experiment_cell": {
+          "G_v4_warmstart": "G_v4_warmstart",
+          "generated": "A_warmstart"
+        },
+        "ignore_incompatible_checkpoint_shapes": {
+          "G_v4_warmstart": true,
+          "generated": false
+        },
+        "learn_fixed_RGB_background": {
+          "G_v4_warmstart": true,
+          "generated": false
+        },
+        "learn_fixed_background": {
+          "G_v4_warmstart": false,
+          "generated": true
+        },
+        "n_kp_enc": {
+          "G_v4_warmstart": 3,
+          "generated": 6
+        },
+        "n_proposal_candidates": {
+          "G_v4_warmstart": 12,
+          "generated": 16
+        },
+        "output_dir": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G_v4_warmstart/seed_0/stage1",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_ab_ae_warmstart_2x4/balls/balls_k6_best/A_warmstart/seed_0/stage1"
+        },
+        "position_prior_type": {
+          "G_v4_warmstart": "free_collision",
+          "generated": "legacy"
+        },
+        "pretrained_path": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20/seed_0/saves/stage1_native_best.pth",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/balls/ae_k6_framewise_attributes_controlled/seed_0/saves/stage1_native_best.pth"
+        },
+        "resolved_position_prior_type": {
+          "G_v4_warmstart": "free_collision",
+          "generated": "legacy"
+        },
+        "root": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp/data/BALLS_INTERACTION",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/data/BALLS_INTERACTION"
+        },
+        "run_prefix": {
+          "G_v4_warmstart": "_matrix_G_v4_warmstart_seed0",
+          "generated": "_matrix_ab_ae_warmstart_2x4_balls_k6_best_A_warmstart_seed0"
+        },
+        "scale_mode": {
+          "G_v4_warmstart": "proposal_local_head",
+          "generated": "proposal_local_head_framewise"
+        },
+        "stage2_output_dir": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G_v4_warmstart/seed_0/stage2",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_ab_ae_warmstart_2x4/balls/balls_k6_best/A_warmstart/seed_0/stage2"
+        },
+        "use_fixed_background": {
+          "G_v4_warmstart": true,
+          "generated": false
+        },
+        "warmstart_checkpoint": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20/seed_0/saves/stage1_native_best.pth",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/balls/ae_k6_framewise_attributes_controlled/seed_0/saves/stage1_native_best.pth"
+        }
+      },
+      "generated_only": {
+        "accelerate_num_processes": 2,
+        "accelerate_preserve_global_batch_size": true,
+        "ae_profile": "balls_k6",
+        "attribute_temporality": "framewise",
+        "checkpoint_exclude_prefixes": [
+          "dyn_module.",
+          "position_dyn_module.",
+          "attribute_dyn_module."
+        ],
+        "dataset_label": "balls",
+        "effective_global_batch_size": 32,
+        "effective_per_process_batch_size": 16,
+        "g_alignment_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G_v4_warmstart/seed_0/stage1/hparams.json",
+        "g_alignment_reference_sha256": "3bf67094feec75656576a7a68bd4fe731f2f088c6c648c3bbab1f538f913c33a",
+        "g_config_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g_row_g_v4_warmstart/balls/G_v4_warmstart/seed_0.json",
+        "g_config_reference_sha256": "0427e55588cf0a2449467e5a66ddda51fa1424b885538e013d07bfadf363aeaf",
+        "gradient_accumulation_steps": 1,
+        "matrix_column": "balls_k6_best",
+        "matrix_name": "matrix_ab_ae_warmstart_2x4",
+        "n_active": 3,
+        "num_dynamic_objects": 3,
+        "proposal_context_mode": "none",
+        "proposal_context_validation": "strict",
+        "proposal_scale_residual_init": 0.0,
+        "requested_global_batch_size": 32,
+        "stage2_n_active": 3,
+        "train_animation_horizon": 60,
+        "validation_cond_steps": 10,
+        "validation_horizon": 100,
+        "warmstart_ae_hparams": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/balls/ae_k6_framewise_attributes_controlled/seed_0/hparams.json",
+        "warmstart_ae_hparams_sha256": "2675ae6929a7436241f9a2f4887ff5c883f6d14f0b2246e991b0a32ee1b9f4f4",
+        "warmstart_checkpoint_epoch": 25,
+        "warmstart_checkpoint_sha256": "2e901e0efb6670194f303f9ae2a05c40b8714ff596088d16a03389a1240cd556",
+        "warmstart_historical_source": false,
+        "warmstart_source_diff_sha256": "7bc2e4d935af6a088dbf9c74ab9b5bbd6a4ba4dab285465a2581e3e54e96ad15",
+        "warmstart_source_revision": "7eec7eee1ef8f37bca77a3ab6e47611c6325165a"
+      },
+      "G_v4_warmstart_only": {
+        "warmstart_checkpoint_alias": "best",
+        "warmstart_source_run": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20/seed_0"
+      }
+    },
+    {
+      "column": "balls_k6_best",
+      "dataset": "balls",
+      "k": 6,
+      "cell": "B_warmstart",
+      "config": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_ab_ae_warmstart_2x4/balls/balls_k6_best/B_warmstart/seed_0.json",
+      "G_v4_warmstart_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g_row_g_v4_warmstart/balls/G_v4_warmstart/seed_0.json",
+      "resource_profile": {
+        "accelerate_num_processes": 1,
+        "effective_per_process_batch_size": 16,
+        "gradient_accumulation_steps": 2,
+        "effective_global_batch_size": 32
+      },
+      "difference_counts": {
+        "changed_values": 17,
+        "generated_only": 32,
+        "G_v4_warmstart_only": 2
+      },
+      "changed_values": {
+        "attribute_prior_type": {
+          "G_v4_warmstart": "static_broadcast",
+          "generated": "all_native"
+        },
+        "background_mode": {
+          "G_v4_warmstart": "burnin_mean",
+          "generated": "framewise_debug"
+        },
+        "content_mode": {
+          "G_v4_warmstart": "burnin_mean",
+          "generated": "framewise_debug"
+        },
+        "experiment_cell": {
+          "G_v4_warmstart": "G_v4_warmstart",
+          "generated": "B_warmstart"
+        },
+        "ignore_incompatible_checkpoint_shapes": {
+          "G_v4_warmstart": true,
+          "generated": false
+        },
+        "learn_fixed_RGB_background": {
+          "G_v4_warmstart": true,
+          "generated": false
+        },
+        "learn_fixed_background": {
+          "G_v4_warmstart": false,
+          "generated": true
+        },
+        "n_kp_enc": {
+          "G_v4_warmstart": 3,
+          "generated": 6
+        },
+        "n_proposal_candidates": {
+          "G_v4_warmstart": 12,
+          "generated": 16
+        },
+        "output_dir": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G_v4_warmstart/seed_0/stage1",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_ab_ae_warmstart_2x4/balls/balls_k6_best/B_warmstart/seed_0/stage1"
+        },
+        "pretrained_path": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20/seed_0/saves/stage1_native_best.pth",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/balls/ae_k6_framewise_attributes_controlled/seed_0/saves/stage1_native_best.pth"
+        },
+        "root": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp/data/BALLS_INTERACTION",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/data/BALLS_INTERACTION"
+        },
+        "run_prefix": {
+          "G_v4_warmstart": "_matrix_G_v4_warmstart_seed0",
+          "generated": "_matrix_ab_ae_warmstart_2x4_balls_k6_best_B_warmstart_seed0"
+        },
+        "scale_mode": {
+          "G_v4_warmstart": "proposal_local_head",
+          "generated": "proposal_local_head_framewise"
+        },
+        "stage2_output_dir": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G_v4_warmstart/seed_0/stage2",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_ab_ae_warmstart_2x4/balls/balls_k6_best/B_warmstart/seed_0/stage2"
+        },
+        "use_fixed_background": {
+          "G_v4_warmstart": true,
+          "generated": false
+        },
+        "warmstart_checkpoint": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20/seed_0/saves/stage1_native_best.pth",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/balls/ae_k6_framewise_attributes_controlled/seed_0/saves/stage1_native_best.pth"
+        }
+      },
+      "generated_only": {
+        "accelerate_num_processes": 1,
+        "accelerate_preserve_global_batch_size": true,
+        "ae_profile": "balls_k6",
+        "attribute_temporality": "framewise",
+        "checkpoint_exclude_prefixes": [
+          "dyn_module.",
+          "position_dyn_module.",
+          "attribute_dyn_module."
+        ],
+        "dataset_label": "balls",
+        "effective_global_batch_size": 32,
+        "effective_per_process_batch_size": 16,
+        "g_alignment_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G_v4_warmstart/seed_0/stage1/hparams.json",
+        "g_alignment_reference_sha256": "3bf67094feec75656576a7a68bd4fe731f2f088c6c648c3bbab1f538f913c33a",
+        "g_config_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g_row_g_v4_warmstart/balls/G_v4_warmstart/seed_0.json",
+        "g_config_reference_sha256": "0427e55588cf0a2449467e5a66ddda51fa1424b885538e013d07bfadf363aeaf",
+        "gradient_accumulation_steps": 2,
+        "matrix_column": "balls_k6_best",
+        "matrix_name": "matrix_ab_ae_warmstart_2x4",
+        "n_active": 3,
+        "num_dynamic_objects": 3,
+        "proposal_context_mode": "none",
+        "proposal_context_validation": "strict",
+        "proposal_scale_residual_init": 0.0,
+        "requested_global_batch_size": 32,
+        "stage2_n_active": 3,
+        "train_animation_horizon": 60,
+        "validation_cond_steps": 10,
+        "validation_horizon": 100,
+        "warmstart_ae_hparams": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/balls/ae_k6_framewise_attributes_controlled/seed_0/hparams.json",
+        "warmstart_ae_hparams_sha256": "2675ae6929a7436241f9a2f4887ff5c883f6d14f0b2246e991b0a32ee1b9f4f4",
+        "warmstart_checkpoint_epoch": 25,
+        "warmstart_checkpoint_sha256": "2e901e0efb6670194f303f9ae2a05c40b8714ff596088d16a03389a1240cd556",
+        "warmstart_historical_source": false,
+        "warmstart_source_diff_sha256": "7bc2e4d935af6a088dbf9c74ab9b5bbd6a4ba4dab285465a2581e3e54e96ad15",
+        "warmstart_source_revision": "7eec7eee1ef8f37bca77a3ab6e47611c6325165a"
+      },
+      "G_v4_warmstart_only": {
+        "warmstart_checkpoint_alias": "best",
+        "warmstart_source_run": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_deterministic_v4/balls/ae_k3_rgb_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20/seed_0"
+      }
+    },
+    {
+      "column": "stage2_k5_best",
+      "dataset": "stage2",
+      "k": 5,
+      "cell": "A_warmstart",
+      "config": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_ab_ae_warmstart_2x4/stage2_balls_size1p5_vel1p5_dyn3/stage2_k5_best/A_warmstart/seed_0.json",
+      "G_v4_warmstart_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/reference_g_v4_stage2/seed_0.json",
+      "resource_profile": {
+        "accelerate_num_processes": 2,
+        "effective_per_process_batch_size": 16,
+        "gradient_accumulation_steps": 1,
+        "effective_global_batch_size": 32
+      },
+      "difference_counts": {
+        "changed_values": 16,
+        "generated_only": 24,
+        "G_v4_warmstart_only": 3
+      },
+      "changed_values": {
+        "attribute_prior_type": {
+          "G_v4_warmstart": "static_broadcast",
+          "generated": "all_native"
+        },
+        "background_mode": {
+          "G_v4_warmstart": "burnin_mean",
+          "generated": "framewise_debug"
+        },
+        "batch_size": {
+          "G_v4_warmstart": 16,
+          "generated": 32
+        },
+        "content_mode": {
+          "G_v4_warmstart": "burnin_mean",
+          "generated": "framewise_debug"
+        },
+        "dynamics_prior_type": {
+          "G_v4_warmstart": "free_collision",
+          "generated": "legacy"
+        },
+        "experiment_cell": {
+          "G_v4_warmstart": "G_v4_warmstart",
+          "generated": "A_warmstart"
+        },
+        "ignore_incompatible_checkpoint_shapes": {
+          "G_v4_warmstart": true,
+          "generated": false
+        },
+        "output_dir": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_stage2_balls_size1p5_vel1p5_dyn3/stage2_balls_size1p5_vel1p5_dyn3/G_v4_warmstart/seed_0/stage1",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_ab_ae_warmstart_2x4/stage2_balls_size1p5_vel1p5_dyn3/stage2_k5_best/A_warmstart/seed_0/stage1"
+        },
+        "position_prior_type": {
+          "G_v4_warmstart": "free_collision",
+          "generated": "legacy"
+        },
+        "pretrained_path": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/stage2_deterministic_ae/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_stage2_rgb_burnin_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20_bs16_ddp2_sliding_ctx/seed_0/saves/stage1_native_best.pth",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_framewise_attributes_controlled/seed_0/saves/stage1_native_best.pth"
+        },
+        "resolved_position_prior_type": {
+          "G_v4_warmstart": "free_collision",
+          "generated": "legacy"
+        },
+        "root": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/data/stage2_balls_size1p5_vel1p5_dyn3_hdf5",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/data/stage2_balls_size1p5_vel1p5_dyn3_hdf5"
+        },
+        "run_prefix": {
+          "G_v4_warmstart": "_matrix_stage2_balls_size1p5_vel1p5_dyn3_G_v4_warmstart_seed0",
+          "generated": "_matrix_ab_ae_warmstart_2x4_stage2_k5_best_A_warmstart_seed0"
+        },
+        "scale_mode": {
+          "G_v4_warmstart": "proposal_local_head",
+          "generated": "proposal_local_head_framewise"
+        },
+        "stage2_output_dir": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_stage2_balls_size1p5_vel1p5_dyn3/stage2_balls_size1p5_vel1p5_dyn3/G_v4_warmstart/seed_0/stage2",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_ab_ae_warmstart_2x4/stage2_balls_size1p5_vel1p5_dyn3/stage2_k5_best/A_warmstart/seed_0/stage2"
+        },
+        "warmstart_checkpoint": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/stage2_deterministic_ae/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_stage2_rgb_burnin_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20_bs16_ddp2_sliding_ctx/seed_0/saves/stage1_native_best.pth",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_framewise_attributes_controlled/seed_0/saves/stage1_native_best.pth"
+        }
+      },
+      "generated_only": {
+        "accelerate_num_processes": 2,
+        "accelerate_preserve_global_batch_size": true,
+        "ae_profile": "stage2_k5",
+        "attribute_temporality": "framewise",
+        "checkpoint_exclude_prefixes": [
+          "dyn_module.",
+          "position_dyn_module.",
+          "attribute_dyn_module."
+        ],
+        "effective_global_batch_size": 32,
+        "effective_per_process_batch_size": 16,
+        "g_alignment_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/reference_g_v4_stage2/hparams.json",
+        "g_alignment_reference_sha256": "c58a36599fc259d713d997b7aa9e22c682bbe8f3e7ee9675da44170cd09e5a13",
+        "g_config_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/reference_g_v4_stage2/seed_0.json",
+        "g_config_reference_sha256": "ad76ba610bd09a54a090ca166633dbe696faa120a981050ab5f64329e25ada64",
+        "gradient_accumulation_steps": 1,
+        "matrix_column": "stage2_k5_best",
+        "matrix_name": "matrix_ab_ae_warmstart_2x4",
+        "proposal_context_validation": "strict",
+        "proposal_scale_residual_init": 0.0,
+        "requested_global_batch_size": 32,
+        "warmstart_ae_hparams": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_framewise_attributes_controlled/seed_0/hparams.json",
+        "warmstart_ae_hparams_sha256": "7c2accfa007dd54b9802fd0d189f9a0386072462b2637d0907fc4f4f427ae4a0",
+        "warmstart_checkpoint_epoch": 33,
+        "warmstart_checkpoint_sha256": "2e40999f8931c2072c6438611799c8fedffe6ea3d60db67b136e8c22250471ad",
+        "warmstart_historical_source": true,
+        "warmstart_source_diff_sha256": "164fec516ba372d6018ed7e16bb21d77e91a5b31a913ec418df153420c1023db",
+        "warmstart_source_revision": "05935ff18dcd8b4aa7ace553310a07d93b8826e5"
+      },
+      "G_v4_warmstart_only": {
+        "deterministic_ae_variant": "ae_k5_stage2_rgb_burnin_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20_bs16_ddp2_sliding_ctx",
+        "warmstart_checkpoint_alias": "best",
+        "warmstart_source_run": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/stage2_deterministic_ae/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_stage2_rgb_burnin_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20_bs16_ddp2_sliding_ctx/seed_0"
+      }
+    },
+    {
+      "column": "stage2_k5_best",
+      "dataset": "stage2",
+      "k": 5,
+      "cell": "B_warmstart",
+      "config": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_ab_ae_warmstart_2x4/stage2_balls_size1p5_vel1p5_dyn3/stage2_k5_best/B_warmstart/seed_0.json",
+      "G_v4_warmstart_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/reference_g_v4_stage2/seed_0.json",
+      "resource_profile": {
+        "accelerate_num_processes": 1,
+        "effective_per_process_batch_size": 16,
+        "gradient_accumulation_steps": 2,
+        "effective_global_batch_size": 32
+      },
+      "difference_counts": {
+        "changed_values": 13,
+        "generated_only": 24,
+        "G_v4_warmstart_only": 3
+      },
+      "changed_values": {
+        "attribute_prior_type": {
+          "G_v4_warmstart": "static_broadcast",
+          "generated": "all_native"
+        },
+        "background_mode": {
+          "G_v4_warmstart": "burnin_mean",
+          "generated": "framewise_debug"
+        },
+        "batch_size": {
+          "G_v4_warmstart": 16,
+          "generated": 32
+        },
+        "content_mode": {
+          "G_v4_warmstart": "burnin_mean",
+          "generated": "framewise_debug"
+        },
+        "experiment_cell": {
+          "G_v4_warmstart": "G_v4_warmstart",
+          "generated": "B_warmstart"
+        },
+        "ignore_incompatible_checkpoint_shapes": {
+          "G_v4_warmstart": true,
+          "generated": false
+        },
+        "output_dir": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_stage2_balls_size1p5_vel1p5_dyn3/stage2_balls_size1p5_vel1p5_dyn3/G_v4_warmstart/seed_0/stage1",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_ab_ae_warmstart_2x4/stage2_balls_size1p5_vel1p5_dyn3/stage2_k5_best/B_warmstart/seed_0/stage1"
+        },
+        "pretrained_path": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/stage2_deterministic_ae/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_stage2_rgb_burnin_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20_bs16_ddp2_sliding_ctx/seed_0/saves/stage1_native_best.pth",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_framewise_attributes_controlled/seed_0/saves/stage1_native_best.pth"
+        },
+        "root": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/data/stage2_balls_size1p5_vel1p5_dyn3_hdf5",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/data/stage2_balls_size1p5_vel1p5_dyn3_hdf5"
+        },
+        "run_prefix": {
+          "G_v4_warmstart": "_matrix_stage2_balls_size1p5_vel1p5_dyn3_G_v4_warmstart_seed0",
+          "generated": "_matrix_ab_ae_warmstart_2x4_stage2_k5_best_B_warmstart_seed0"
+        },
+        "scale_mode": {
+          "G_v4_warmstart": "proposal_local_head",
+          "generated": "proposal_local_head_framewise"
+        },
+        "stage2_output_dir": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_stage2_balls_size1p5_vel1p5_dyn3/stage2_balls_size1p5_vel1p5_dyn3/G_v4_warmstart/seed_0/stage2",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_ab_ae_warmstart_2x4/stage2_balls_size1p5_vel1p5_dyn3/stage2_k5_best/B_warmstart/seed_0/stage2"
+        },
+        "warmstart_checkpoint": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/stage2_deterministic_ae/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_stage2_rgb_burnin_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20_bs16_ddp2_sliding_ctx/seed_0/saves/stage1_native_best.pth",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_framewise_attributes_controlled/seed_0/saves/stage1_native_best.pth"
+        }
+      },
+      "generated_only": {
+        "accelerate_num_processes": 1,
+        "accelerate_preserve_global_batch_size": true,
+        "ae_profile": "stage2_k5",
+        "attribute_temporality": "framewise",
+        "checkpoint_exclude_prefixes": [
+          "dyn_module.",
+          "position_dyn_module.",
+          "attribute_dyn_module."
+        ],
+        "effective_global_batch_size": 32,
+        "effective_per_process_batch_size": 16,
+        "g_alignment_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/reference_g_v4_stage2/hparams.json",
+        "g_alignment_reference_sha256": "c58a36599fc259d713d997b7aa9e22c682bbe8f3e7ee9675da44170cd09e5a13",
+        "g_config_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/reference_g_v4_stage2/seed_0.json",
+        "g_config_reference_sha256": "ad76ba610bd09a54a090ca166633dbe696faa120a981050ab5f64329e25ada64",
+        "gradient_accumulation_steps": 2,
+        "matrix_column": "stage2_k5_best",
+        "matrix_name": "matrix_ab_ae_warmstart_2x4",
+        "proposal_context_validation": "strict",
+        "proposal_scale_residual_init": 0.0,
+        "requested_global_batch_size": 32,
+        "warmstart_ae_hparams": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_framewise_attributes_controlled/seed_0/hparams.json",
+        "warmstart_ae_hparams_sha256": "7c2accfa007dd54b9802fd0d189f9a0386072462b2637d0907fc4f4f427ae4a0",
+        "warmstart_checkpoint_epoch": 33,
+        "warmstart_checkpoint_sha256": "2e40999f8931c2072c6438611799c8fedffe6ea3d60db67b136e8c22250471ad",
+        "warmstart_historical_source": true,
+        "warmstart_source_diff_sha256": "164fec516ba372d6018ed7e16bb21d77e91a5b31a913ec418df153420c1023db",
+        "warmstart_source_revision": "05935ff18dcd8b4aa7ace553310a07d93b8826e5"
+      },
+      "G_v4_warmstart_only": {
+        "deterministic_ae_variant": "ae_k5_stage2_rgb_burnin_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20_bs16_ddp2_sliding_ctx",
+        "warmstart_checkpoint_alias": "best",
+        "warmstart_source_run": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/stage2_deterministic_ae/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_stage2_rgb_burnin_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20_bs16_ddp2_sliding_ctx/seed_0"
+      }
+    },
+    {
+      "column": "stage2_k8_best",
+      "dataset": "stage2",
+      "k": 8,
+      "cell": "A_warmstart",
+      "config": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_ab_ae_warmstart_2x4/stage2_balls_size1p5_vel1p5_dyn3/stage2_k8_best/A_warmstart/seed_0.json",
+      "G_v4_warmstart_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/reference_g_v4_stage2/seed_0.json",
+      "resource_profile": {
+        "accelerate_num_processes": 2,
+        "effective_per_process_batch_size": 16,
+        "gradient_accumulation_steps": 1,
+        "effective_global_batch_size": 32
+      },
+      "difference_counts": {
+        "changed_values": 17,
+        "generated_only": 24,
+        "G_v4_warmstart_only": 3
+      },
+      "changed_values": {
+        "attribute_prior_type": {
+          "G_v4_warmstart": "static_broadcast",
+          "generated": "all_native"
+        },
+        "background_mode": {
+          "G_v4_warmstart": "burnin_mean",
+          "generated": "framewise_debug"
+        },
+        "batch_size": {
+          "G_v4_warmstart": 16,
+          "generated": 32
+        },
+        "content_mode": {
+          "G_v4_warmstart": "burnin_mean",
+          "generated": "framewise_debug"
+        },
+        "dynamics_prior_type": {
+          "G_v4_warmstart": "free_collision",
+          "generated": "legacy"
+        },
+        "experiment_cell": {
+          "G_v4_warmstart": "G_v4_warmstart",
+          "generated": "A_warmstart"
+        },
+        "ignore_incompatible_checkpoint_shapes": {
+          "G_v4_warmstart": true,
+          "generated": false
+        },
+        "n_kp_enc": {
+          "G_v4_warmstart": 5,
+          "generated": 8
+        },
+        "output_dir": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_stage2_balls_size1p5_vel1p5_dyn3/stage2_balls_size1p5_vel1p5_dyn3/G_v4_warmstart/seed_0/stage1",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_ab_ae_warmstart_2x4/stage2_balls_size1p5_vel1p5_dyn3/stage2_k8_best/A_warmstart/seed_0/stage1"
+        },
+        "position_prior_type": {
+          "G_v4_warmstart": "free_collision",
+          "generated": "legacy"
+        },
+        "pretrained_path": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/stage2_deterministic_ae/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_stage2_rgb_burnin_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20_bs16_ddp2_sliding_ctx/seed_0/saves/stage1_native_best.pth",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/stage2_balls_size1p5_vel1p5_dyn3/ae_k8_framewise_attributes_controlled/seed_0/saves/stage1_native_best.pth"
+        },
+        "resolved_position_prior_type": {
+          "G_v4_warmstart": "free_collision",
+          "generated": "legacy"
+        },
+        "root": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/data/stage2_balls_size1p5_vel1p5_dyn3_hdf5",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/data/stage2_balls_size1p5_vel1p5_dyn3_hdf5"
+        },
+        "run_prefix": {
+          "G_v4_warmstart": "_matrix_stage2_balls_size1p5_vel1p5_dyn3_G_v4_warmstart_seed0",
+          "generated": "_matrix_ab_ae_warmstart_2x4_stage2_k8_best_A_warmstart_seed0"
+        },
+        "scale_mode": {
+          "G_v4_warmstart": "proposal_local_head",
+          "generated": "proposal_local_head_framewise"
+        },
+        "stage2_output_dir": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_stage2_balls_size1p5_vel1p5_dyn3/stage2_balls_size1p5_vel1p5_dyn3/G_v4_warmstart/seed_0/stage2",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_ab_ae_warmstart_2x4/stage2_balls_size1p5_vel1p5_dyn3/stage2_k8_best/A_warmstart/seed_0/stage2"
+        },
+        "warmstart_checkpoint": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/stage2_deterministic_ae/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_stage2_rgb_burnin_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20_bs16_ddp2_sliding_ctx/seed_0/saves/stage1_native_best.pth",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/stage2_balls_size1p5_vel1p5_dyn3/ae_k8_framewise_attributes_controlled/seed_0/saves/stage1_native_best.pth"
+        }
+      },
+      "generated_only": {
+        "accelerate_num_processes": 2,
+        "accelerate_preserve_global_batch_size": true,
+        "ae_profile": "stage2_k8",
+        "attribute_temporality": "framewise",
+        "checkpoint_exclude_prefixes": [
+          "dyn_module.",
+          "position_dyn_module.",
+          "attribute_dyn_module."
+        ],
+        "effective_global_batch_size": 32,
+        "effective_per_process_batch_size": 16,
+        "g_alignment_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/reference_g_v4_stage2/hparams.json",
+        "g_alignment_reference_sha256": "c58a36599fc259d713d997b7aa9e22c682bbe8f3e7ee9675da44170cd09e5a13",
+        "g_config_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/reference_g_v4_stage2/seed_0.json",
+        "g_config_reference_sha256": "ad76ba610bd09a54a090ca166633dbe696faa120a981050ab5f64329e25ada64",
+        "gradient_accumulation_steps": 1,
+        "matrix_column": "stage2_k8_best",
+        "matrix_name": "matrix_ab_ae_warmstart_2x4",
+        "proposal_context_validation": "strict",
+        "proposal_scale_residual_init": 0.0,
+        "requested_global_batch_size": 32,
+        "warmstart_ae_hparams": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/stage2_balls_size1p5_vel1p5_dyn3/ae_k8_framewise_attributes_controlled/seed_0/hparams.json",
+        "warmstart_ae_hparams_sha256": "c43674fdda19f4bcc1054ababdfe5f4a0f6d3f8a56da04837f4b06aeb1b86f88",
+        "warmstart_checkpoint_epoch": 24,
+        "warmstart_checkpoint_sha256": "a6977b3af7065944c3e9029f9e2a0162f752ad572c23d1f487f7bfa176230242",
+        "warmstart_historical_source": false,
+        "warmstart_source_diff_sha256": "7bc2e4d935af6a088dbf9c74ab9b5bbd6a4ba4dab285465a2581e3e54e96ad15",
+        "warmstart_source_revision": "7eec7eee1ef8f37bca77a3ab6e47611c6325165a"
+      },
+      "G_v4_warmstart_only": {
+        "deterministic_ae_variant": "ae_k5_stage2_rgb_burnin_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20_bs16_ddp2_sliding_ctx",
+        "warmstart_checkpoint_alias": "best",
+        "warmstart_source_run": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/stage2_deterministic_ae/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_stage2_rgb_burnin_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20_bs16_ddp2_sliding_ctx/seed_0"
+      }
+    },
+    {
+      "column": "stage2_k8_best",
+      "dataset": "stage2",
+      "k": 8,
+      "cell": "B_warmstart",
+      "config": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_ab_ae_warmstart_2x4/stage2_balls_size1p5_vel1p5_dyn3/stage2_k8_best/B_warmstart/seed_0.json",
+      "G_v4_warmstart_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/reference_g_v4_stage2/seed_0.json",
+      "resource_profile": {
+        "accelerate_num_processes": 1,
+        "effective_per_process_batch_size": 16,
+        "gradient_accumulation_steps": 2,
+        "effective_global_batch_size": 32
+      },
+      "difference_counts": {
+        "changed_values": 14,
+        "generated_only": 24,
+        "G_v4_warmstart_only": 3
+      },
+      "changed_values": {
+        "attribute_prior_type": {
+          "G_v4_warmstart": "static_broadcast",
+          "generated": "all_native"
+        },
+        "background_mode": {
+          "G_v4_warmstart": "burnin_mean",
+          "generated": "framewise_debug"
+        },
+        "batch_size": {
+          "G_v4_warmstart": 16,
+          "generated": 32
+        },
+        "content_mode": {
+          "G_v4_warmstart": "burnin_mean",
+          "generated": "framewise_debug"
+        },
+        "experiment_cell": {
+          "G_v4_warmstart": "G_v4_warmstart",
+          "generated": "B_warmstart"
+        },
+        "ignore_incompatible_checkpoint_shapes": {
+          "G_v4_warmstart": true,
+          "generated": false
+        },
+        "n_kp_enc": {
+          "G_v4_warmstart": 5,
+          "generated": 8
+        },
+        "output_dir": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_stage2_balls_size1p5_vel1p5_dyn3/stage2_balls_size1p5_vel1p5_dyn3/G_v4_warmstart/seed_0/stage1",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_ab_ae_warmstart_2x4/stage2_balls_size1p5_vel1p5_dyn3/stage2_k8_best/B_warmstart/seed_0/stage1"
+        },
+        "pretrained_path": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/stage2_deterministic_ae/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_stage2_rgb_burnin_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20_bs16_ddp2_sliding_ctx/seed_0/saves/stage1_native_best.pth",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/stage2_balls_size1p5_vel1p5_dyn3/ae_k8_framewise_attributes_controlled/seed_0/saves/stage1_native_best.pth"
+        },
+        "root": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/data/stage2_balls_size1p5_vel1p5_dyn3_hdf5",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/data/stage2_balls_size1p5_vel1p5_dyn3_hdf5"
+        },
+        "run_prefix": {
+          "G_v4_warmstart": "_matrix_stage2_balls_size1p5_vel1p5_dyn3_G_v4_warmstart_seed0",
+          "generated": "_matrix_ab_ae_warmstart_2x4_stage2_k8_best_B_warmstart_seed0"
+        },
+        "scale_mode": {
+          "G_v4_warmstart": "proposal_local_head",
+          "generated": "proposal_local_head_framewise"
+        },
+        "stage2_output_dir": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g_stage2_balls_size1p5_vel1p5_dyn3/stage2_balls_size1p5_vel1p5_dyn3/G_v4_warmstart/seed_0/stage2",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_ab_ae_warmstart_2x4/stage2_balls_size1p5_vel1p5_dyn3/stage2_k8_best/B_warmstart/seed_0/stage2"
+        },
+        "warmstart_checkpoint": {
+          "G_v4_warmstart": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/stage2_deterministic_ae/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_stage2_rgb_burnin_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20_bs16_ddp2_sliding_ctx/seed_0/saves/stage1_native_best.pth",
+          "generated": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/stage2_balls_size1p5_vel1p5_dyn3/ae_k8_framewise_attributes_controlled/seed_0/saves/stage1_native_best.pth"
+        }
+      },
+      "generated_only": {
+        "accelerate_num_processes": 1,
+        "accelerate_preserve_global_batch_size": true,
+        "ae_profile": "stage2_k8",
+        "attribute_temporality": "framewise",
+        "checkpoint_exclude_prefixes": [
+          "dyn_module.",
+          "position_dyn_module.",
+          "attribute_dyn_module."
+        ],
+        "effective_global_batch_size": 32,
+        "effective_per_process_batch_size": 16,
+        "g_alignment_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/reference_g_v4_stage2/hparams.json",
+        "g_alignment_reference_sha256": "c58a36599fc259d713d997b7aa9e22c682bbe8f3e7ee9675da44170cd09e5a13",
+        "g_config_reference": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/reference_g_v4_stage2/seed_0.json",
+        "g_config_reference_sha256": "ad76ba610bd09a54a090ca166633dbe696faa120a981050ab5f64329e25ada64",
+        "gradient_accumulation_steps": 2,
+        "matrix_column": "stage2_k8_best",
+        "matrix_name": "matrix_ab_ae_warmstart_2x4",
+        "proposal_context_validation": "strict",
+        "proposal_scale_residual_init": 0.0,
+        "requested_global_batch_size": 32,
+        "warmstart_ae_hparams": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/stage2_balls_size1p5_vel1p5_dyn3/ae_k8_framewise_attributes_controlled/seed_0/hparams.json",
+        "warmstart_ae_hparams_sha256": "c43674fdda19f4bcc1054ababdfe5f4a0f6d3f8a56da04837f4b06aeb1b86f88",
+        "warmstart_checkpoint_epoch": 24,
+        "warmstart_checkpoint_sha256": "a6977b3af7065944c3e9029f9e2a0162f752ad572c23d1f487f7bfa176230242",
+        "warmstart_historical_source": false,
+        "warmstart_source_diff_sha256": "7bc2e4d935af6a088dbf9c74ab9b5bbd6a4ba4dab285465a2581e3e54e96ad15",
+        "warmstart_source_revision": "7eec7eee1ef8f37bca77a3ab6e47611c6325165a"
+      },
+      "G_v4_warmstart_only": {
+        "deterministic_ae_variant": "ae_k5_stage2_rgb_burnin_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20_bs16_ddp2_sliding_ctx",
+        "warmstart_checkpoint_alias": "best",
+        "warmstart_source_run": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/stage2_deterministic_ae/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_stage2_rgb_burnin_bg_proposal_local_head_scale_tracking_ramp_warmup_freeze_heatmap_warmup20_bs16_ddp2_sliding_ctx/seed_0"
+      }
+    }
+  ]
+}

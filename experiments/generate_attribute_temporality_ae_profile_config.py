@@ -33,6 +33,8 @@ def generate_profile_config(
     resume_mode: str,
     source_revision: str | None,
     source_diff_sha256: str | None,
+    n_kp_enc_override: int | None = None,
+    profile_label: str | None = None,
 ) -> Path:
     repo_dir = Path(repo_dir).expanduser().resolve()
     profile = get_profile(profile_name)
@@ -42,7 +44,19 @@ def generate_profile_config(
         if data_root is None
         else Path(data_root).expanduser().resolve()
     )
-    variant = profile.variant_name(attribute_mode)
+    n_kp_enc = (
+        profile.n_kp_enc
+        if n_kp_enc_override is None
+        else int(n_kp_enc_override)
+    )
+    if n_kp_enc < 1:
+        raise ValueError("n_kp_enc_override must be positive")
+    effective_profile_name = (
+        profile.name if profile_label is None else str(profile_label).strip()
+    )
+    if not effective_profile_name:
+        raise ValueError("profile_label must not be empty")
+    variant = f"ae_k{n_kp_enc}_{attribute_mode}_attributes_controlled"
     run_dir = (
         Path(output_root).expanduser().resolve()
         / profile.dataset_label
@@ -68,7 +82,7 @@ def generate_profile_config(
         data_root=data_root,
         dataset_label=profile.dataset_label,
         ds_name=profile.ds_name,
-        n_kp_enc=profile.n_kp_enc,
+        n_kp_enc=n_kp_enc,
         num_dynamic_objects=profile.num_dynamic_objects,
         proposal_scale_head_init=profile.proposal_scale_head_init,
         scale_min=profile.scale_min,
@@ -87,7 +101,8 @@ def generate_profile_config(
         source_revision=source_revision,
         source_diff_sha256=source_diff_sha256,
         resume_checkpoint=resume_checkpoint,
-        profile_name=profile.name,
+        profile_name=effective_profile_name,
+        topk=profile.n_kp_enc,
     )
 
 
@@ -120,6 +135,15 @@ def main() -> None:
     )
     parser.add_argument("--source-revision")
     parser.add_argument("--source-diff-sha256")
+    parser.add_argument(
+        "--n-kp-enc",
+        type=int,
+        help="Override only the profile's encoder slot count",
+    )
+    parser.add_argument(
+        "--profile-label",
+        help="Run/config label used when applying a controlled override",
+    )
     args = parser.parse_args()
     generate_profile_config(
         repo_dir=args.repo_dir,
@@ -133,6 +157,8 @@ def main() -> None:
         resume_mode=args.resume,
         source_revision=args.source_revision,
         source_diff_sha256=args.source_diff_sha256,
+        n_kp_enc_override=args.n_kp_enc,
+        profile_label=args.profile_label,
     )
 
 

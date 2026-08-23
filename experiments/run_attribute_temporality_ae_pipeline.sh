@@ -5,6 +5,8 @@ REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON_BIN="${PYTHON_BIN:-/vol/bitbucket/lr4617/anaconda3/envs/ddlp/bin/python}"
 ACCELERATE_BIN="${ACCELERATE_BIN:-/vol/bitbucket/lr4617/anaconda3/envs/ddlp/bin/accelerate}"
 PROFILE=""
+N_KP_ENC=""
+PROFILE_LABEL=""
 ATTRIBUTE_MODE="framewise"
 TRAINER="accelerate"
 SEED=0
@@ -27,6 +29,8 @@ Required:
 
 Options:
   --attribute-mode fixed|framewise  Default: framewise
+  --n-kp-enc N                     Controlled override of profile slot count
+  --profile-label LABEL            Run/config label for an override
   --trainer accelerate|native       Default: accelerate
   --num-processes N                 Default: 1
   --seed N                          Default: 0
@@ -45,6 +49,8 @@ EOF
 while (($#)); do
   case "$1" in
     --profile) PROFILE="$2"; shift 2 ;;
+    --n-kp-enc) N_KP_ENC="$2"; shift 2 ;;
+    --profile-label) PROFILE_LABEL="$2"; shift 2 ;;
     --attribute-mode) ATTRIBUTE_MODE="$2"; shift 2 ;;
     --trainer) TRAINER="$2"; shift 2 ;;
     --num-processes) NUM_PROCESSES="$2"; shift 2 ;;
@@ -82,6 +88,18 @@ if [[ "${NUM_PROCESSES}" -lt 1 || "${NUM_EPOCHS}" -lt 1 ]]; then
   echo "--num-processes and --num-epochs must be positive" >&2
   exit 2
 fi
+if [[ -n "${N_KP_ENC}" && ( ! "${N_KP_ENC}" =~ ^[0-9]+$ || "${N_KP_ENC}" -lt 1 ) ]]; then
+  echo "--n-kp-enc must be positive" >&2
+  exit 2
+fi
+if [[ -n "${N_KP_ENC}" && -z "${PROFILE_LABEL}" ]]; then
+  echo "--profile-label is required with --n-kp-enc" >&2
+  exit 2
+fi
+if [[ -z "${N_KP_ENC}" && -n "${PROFILE_LABEL}" ]]; then
+  echo "--profile-label requires --n-kp-enc" >&2
+  exit 2
+fi
 if [[ "${TRAINER}" == "native" && "${NUM_PROCESSES}" -ne 1 ]]; then
   echo "the native trainer supports exactly one process" >&2
   exit 2
@@ -109,6 +127,17 @@ GENERATE_ARGS=(
   --source-revision "${SOURCE_REVISION}"
   --source-diff-sha256 "${SOURCE_DIFF_SHA256}"
 )
+VALIDATE_OVERRIDE_ARGS=()
+if [[ -n "${N_KP_ENC}" ]]; then
+  GENERATE_ARGS+=(
+    --n-kp-enc "${N_KP_ENC}"
+    --profile-label "${PROFILE_LABEL}"
+  )
+  VALIDATE_OVERRIDE_ARGS=(
+    --n-kp-enc "${N_KP_ENC}"
+    --profile-label "${PROFILE_LABEL}"
+  )
+fi
 VALIDATE_DATA_ARGS=()
 if [[ -n "${DATA_ROOT}" ]]; then
   GENERATE_ARGS+=(--data-root "${DATA_ROOT}")
@@ -122,12 +151,13 @@ CONFIG="$("${PYTHON_BIN}" \
   --config "${CONFIG}" \
   --profile "${PROFILE}" \
   --attribute-mode "${ATTRIBUTE_MODE}" \
+  "${VALIDATE_OVERRIDE_ARGS[@]}" \
   "${VALIDATE_DATA_ARGS[@]}" >&2
 
 RUN_DIR="$("${PYTHON_BIN}" -c \
   'import json,sys; print(json.load(open(sys.argv[1]))["output_dir"])' \
   "${CONFIG}")"
-echo "[profile] ${PROFILE}" >&2
+echo "[profile] ${PROFILE_LABEL:-${PROFILE}}" >&2
 echo "[config] ${CONFIG}" >&2
 echo "[output] ${RUN_DIR}" >&2
 if ((GENERATE_ONLY)); then

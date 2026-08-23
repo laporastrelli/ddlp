@@ -1,0 +1,98 @@
+{
+  "status": "passed",
+  "matrix_name": "matrix_ab_ae_warmstart_2x4",
+  "columns": 4,
+  "configs": 8,
+  "checkpoint_hashes_verified": true,
+  "checkpoint_tensor_audits": 8,
+  "runs": [
+    {
+      "column": "balls_k3_best",
+      "cell": "A_warmstart",
+      "checkpoint_epoch": 28,
+      "checkpoint_tensors": 338,
+      "loaded_tensors": 198,
+      "shape_mismatches": 0,
+      "source_only_tensors": 0,
+      "missing_non_dynamics_tensors": 0,
+      "native_accelerate_schema_match": true
+    },
+    {
+      "column": "balls_k3_best",
+      "cell": "B_warmstart",
+      "checkpoint_epoch": 28,
+      "checkpoint_tensors": 338,
+      "loaded_tensors": 198,
+      "shape_mismatches": 0,
+      "source_only_tensors": 0,
+      "missing_non_dynamics_tensors": 0,
+      "native_accelerate_schema_match": true
+    },
+    {
+      "column": "balls_k6_best",
+      "cell": "A_warmstart",
+      "checkpoint_epoch": 25,
+      "checkpoint_tensors": 338,
+      "loaded_tensors": 198,
+      "shape_mismatches": 0,
+      "source_only_tensors": 0,
+      "missing_non_dynamics_tensors": 0,
+      "native_accelerate_schema_match": true
+    },
+    {
+      "column": "balls_k6_best",
+      "cell": "B_warmstart",
+      "checkpoint_epoch": 25,
+      "checkpoint_tensors": 338,
+      "loaded_tensors": 198,
+      "shape_mismatches": 0,
+      "source_only_tensors": 0,
+      "missing_non_dynamics_tensors": 0,
+      "native_accelerate_schema_match": true
+    },
+    {
+      "column": "stage2_k5_best",
+      "cell": "A_warmstart",
+      "checkpoint_epoch": 33,
+      "checkpoint_tensors": 338,
+      "loaded_tensors": 198,
+      "shape_mismatches": 0,
+      "source_only_tensors": 0,
+      "missing_non_dynamics_tensors": 0,
+      "native_accelerate_schema_match": true
+    },
+    {
+      "column": "stage2_k5_best",
+      "cell": "B_warmstart",
+      "checkpoint_epoch": 33,
+      "checkpoint_tensors": 338,
+      "loaded_tensors": 198,
+      "shape_mismatches": 0,
+      "source_only_tensors": 0,
+      "missing_non_dynamics_tensors": 0,
+      "native_accelerate_schema_match": true
+    },
+    {
+      "column": "stage2_k8_best",
+      "cell": "A_warmstart",
+      "checkpoint_epoch": 24,
+      "checkpoint_tensors": 338,
+      "loaded_tensors": 198,
+      "shape_mismatches": 0,
+      "source_only_tensors": 0,
+      "missing_non_dynamics_tensors": 0,
+      "native_accelerate_schema_match": true
+    },
+    {
+      "column": "stage2_k8_best",
+      "cell": "B_warmstart",
+      "checkpoint_epoch": 24,
+      "checkpoint_tensors": 338,
+      "loaded_tensors": 198,
+      "shape_mismatches": 0,
+      "source_only_tensors": 0,
+      "missing_non_dynamics_tensors": 0,
+      "native_accelerate_schema_match": true
+    }
+  ]
+}

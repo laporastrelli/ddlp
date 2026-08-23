@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "matrix_name": "matrix_ab_ae_warmstart_2x4",
+  "repository_root": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant",
+  "config_root": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_ab_ae_warmstart_2x4",
+  "output_root": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_ab_ae_warmstart_2x4",
+  "effective_global_batch_size": 32,
+  "cell_resources": {
+    "A_warmstart": {
+      "accelerate_num_processes": 2,
+      "effective_per_process_batch_size": 16,
+      "gradient_accumulation_steps": 1
+    },
+    "B_warmstart": {
+      "accelerate_num_processes": 1,
+      "effective_per_process_batch_size": 16,
+      "gradient_accumulation_steps": 2
+    }
+  },
+  "g_references": {
+    "balls": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G_v4_warmstart/seed_0/stage1/hparams.json",
+    "stage2": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/reference_g_v4_stage2/hparams.json"
+  },
+  "g_config_references": {
+    "balls": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_a_g_row_g_v4_warmstart/balls/G_v4_warmstart/seed_0.json",
+    "stage2": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/reference_g_v4_stage2/seed_0.json"
+  },
+  "columns": [
+    {
+      "name": "balls_k3_best",
+      "dataset": "balls",
+      "dataset_label": "balls",
+      "dataset_root": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/data/BALLS_INTERACTION",
+      "required_splits": ["train", "val"],
+      "k": 3,
+      "n_kp_enc": 3,
+      "topk": 3,
+      "n_proposal_candidates": 16,
+      "checkpoint": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/balls/ae_k3_framewise_attributes_controlled/seed_0/saves/stage1_native_best.pth",
+      "checkpoint_sha256": "068757b46c4ebbcc59842aa00d44967857810a73acce2938fb916e52096e4beb",
+      "checkpoint_epoch": 28,
+      "ae_hparams": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/balls/ae_k3_framewise_attributes_controlled/seed_0/hparams.json",
+      "source_revision": "05935ff18dcd8b4aa7ace553310a07d93b8826e5",
+      "source_diff_sha256": "164fec516ba372d6018ed7e16bb21d77e91a5b31a913ec418df153420c1023db",
+      "historical_source": true
+    },
+    {
+      "name": "balls_k6_best",
+      "dataset": "balls",
+      "dataset_label": "balls",
+      "dataset_root": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/data/BALLS_INTERACTION",
+      "required_splits": ["train", "val"],
+      "k": 6,
+      "n_kp_enc": 6,
+      "topk": 3,
+      "n_proposal_candidates": 16,
+      "checkpoint": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/balls/ae_k6_framewise_attributes_controlled/seed_0/saves/stage1_native_best.pth",
+      "checkpoint_sha256": "2e901e0efb6670194f303f9ae2a05c40b8714ff596088d16a03389a1240cd556",
+      "checkpoint_epoch": 25,
+      "ae_hparams": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/balls/ae_k6_framewise_attributes_controlled/seed_0/hparams.json",
+      "source_revision": "7eec7eee1ef8f37bca77a3ab6e47611c6325165a",
+      "source_diff_sha256": "7bc2e4d935af6a088dbf9c74ab9b5bbd6a4ba4dab285465a2581e3e54e96ad15",
+      "historical_source": false
+    },
+    {
+      "name": "stage2_k5_best",
+      "dataset": "stage2",
+      "dataset_label": "stage2_balls_size1p5_vel1p5_dyn3",
+      "dataset_root": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/data/stage2_balls_size1p5_vel1p5_dyn3_hdf5",
+      "required_splits": ["train", "val"],
+      "k": 5,
+      "n_kp_enc": 5,
+      "topk": 5,
+      "n_proposal_candidates": 16,
+      "checkpoint": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_framewise_attributes_controlled/seed_0/saves/stage1_native_best.pth",
+      "checkpoint_sha256": "2e40999f8931c2072c6438611799c8fedffe6ea3d60db67b136e8c22250471ad",
+      "checkpoint_epoch": 33,
+      "ae_hparams": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/stage2_balls_size1p5_vel1p5_dyn3/ae_k5_framewise_attributes_controlled/seed_0/hparams.json",
+      "source_revision": "05935ff18dcd8b4aa7ace553310a07d93b8826e5",
+      "source_diff_sha256": "164fec516ba372d6018ed7e16bb21d77e91a5b31a913ec418df153420c1023db",
+      "historical_source": true
+    },
+    {
+      "name": "stage2_k8_best",
+      "dataset": "stage2",
+      "dataset_label": "stage2_balls_size1p5_vel1p5_dyn3",
+      "dataset_root": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/data/stage2_balls_size1p5_vel1p5_dyn3_hdf5",
+      "required_splits": ["train", "val"],
+      "k": 8,
+      "n_kp_enc": 8,
+      "topk": 5,
+      "n_proposal_candidates": 16,
+      "checkpoint": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/stage2_balls_size1p5_vel1p5_dyn3/ae_k8_framewise_attributes_controlled/seed_0/saves/stage1_native_best.pth",
+      "checkpoint_sha256": "a6977b3af7065944c3e9029f9e2a0162f752ad572c23d1f487f7bfa176230242",
+      "checkpoint_epoch": 24,
+      "ae_hparams": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/deterministic_ae_attribute_temporality/stage2_balls_size1p5_vel1p5_dyn3/ae_k8_framewise_attributes_controlled/seed_0/hparams.json",
+      "source_revision": "7eec7eee1ef8f37bca77a3ab6e47611c6325165a",
+      "source_diff_sha256": "7bc2e4d935af6a088dbf9c74ab9b5bbd6a4ba4dab285465a2581e3e54e96ad15",
+      "historical_source": false
+    }
+  ]
+}

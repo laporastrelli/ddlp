@@ -240,3 +240,68 @@ def test_profile_wrapper_auto_resumes_from_last_checkpoint(tmp_path: Path):
     assert config["load_model"] is True
     assert config["pretrained_path"] == str(checkpoint.resolve())
     assert config["checkpoint_load_mode"] == "resume"
+
+
+@pytest.mark.parametrize(
+    ("profile_name", "slot_count", "profile_label"),
+    [
+        ("stage2_k5", 8, "stage2_k8"),
+        ("balls_k3", 6, "balls_k6"),
+    ],
+)
+def test_slot_count_override_changes_only_slot_count_and_identity(
+    tmp_path: Path,
+    profile_name: str,
+    slot_count: int,
+    profile_label: str,
+):
+    profile = get_profile(profile_name)
+    data_root = tmp_path / "data"
+    _write_dataset(data_root, profile.required_splits, profile.input_frames)
+    repo_dir = Path(__file__).resolve().parents[1]
+    common = {
+        "repo_dir": repo_dir,
+        "profile_name": profile.name,
+        "attribute_mode": "framewise",
+        "config_root": tmp_path / "configs",
+        "output_root": tmp_path / "outputs",
+        "data_root": data_root,
+        "seed": 0,
+        "num_epochs": 150,
+        "resume_mode": "never",
+        "source_revision": "test-revision",
+        "source_diff_sha256": "test-diff",
+    }
+
+    k5_path = generate_profile_config(**common)
+    k8_path = generate_profile_config(
+        **common,
+        n_kp_enc_override=slot_count,
+        profile_label=profile_label,
+    )
+    k5 = json.loads(k5_path.read_text())
+    k8 = validate_profile_config(
+        k8_path,
+        profile.name,
+        "framewise",
+        data_root=data_root,
+        n_kp_enc_override=slot_count,
+        profile_label=profile_label,
+    )
+
+    assert k8["n_kp_enc"] == slot_count
+    assert k8["topk"] == k5["topk"] == profile.n_kp_enc
+    assert k8["n_active"] == k5["n_active"] == 3
+    assert k8["num_dynamic_objects"] == k5["num_dynamic_objects"] == 3
+    differences = {
+        key
+        for key in set(k5) | set(k8)
+        if k5.get(key) != k8.get(key)
+    }
+    assert differences == {
+        "ae_profile",
+        "deterministic_ae_variant",
+        "n_kp_enc",
+        "output_dir",
+        "run_prefix",
+    }

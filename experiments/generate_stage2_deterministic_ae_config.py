@@ -76,6 +76,7 @@ def generate(
     source_diff_sha256: str | None = None,
     resume_checkpoint: Path | None = None,
     profile_name: str | None = None,
+    topk: int | None = None,
 ) -> Path:
     base = _load_json(base_config)
     inferred_dynamic = _infer_num_dynamic_objects(data_root)
@@ -85,6 +86,9 @@ def generate(
         num_dynamic_objects = n_kp_enc
     num_dynamic_objects = int(num_dynamic_objects)
     n_kp_enc = int(n_kp_enc)
+    topk = n_kp_enc if topk is None else int(topk)
+    if topk < 1 or topk > n_kp_enc:
+        raise ValueError("topk must be between 1 and n_kp_enc")
     active_slots = max(1, min(n_kp_enc, num_dynamic_objects))
     if cond_steps is None:
         cond_steps = int(timestep_horizon)
@@ -148,7 +152,7 @@ def generate(
             # obstacles remain in the RGB frames and are handled through the
             # background/environment pathway rather than dynamic slots.
             "n_kp_enc": n_kp_enc,
-            "topk": n_kp_enc,
+            "topk": topk,
             "n_active": active_slots,
             "stage2_n_active": active_slots,
             "num_dynamic_objects": num_dynamic_objects,
@@ -324,6 +328,7 @@ def main() -> None:
         help="Dataset key passed to get_video_dataset().",
     )
     parser.add_argument("--n-kp-enc", type=int, default=4)
+    parser.add_argument("--topk", type=int)
     parser.add_argument(
         "--num-dynamic-objects",
         type=int,
@@ -387,6 +392,7 @@ def main() -> None:
         source_diff_sha256=args.source_diff_sha256,
         resume_checkpoint=args.resume_checkpoint,
         profile_name=args.profile_name,
+        topk=args.topk,
     )
 
 

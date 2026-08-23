@@ -77,15 +77,29 @@ def validate_profile_config(
     *,
     data_root: Path | None = None,
     check_dataset: bool = True,
+    n_kp_enc_override: int | None = None,
+    profile_label: str | None = None,
 ) -> dict:
     profile = get_profile(profile_name)
     attribute_mode = normalize_attribute_mode(attribute_mode)
+    n_kp_enc = (
+        profile.n_kp_enc
+        if n_kp_enc_override is None
+        else int(n_kp_enc_override)
+    )
+    if n_kp_enc < 1:
+        raise ValueError("n_kp_enc_override must be positive")
+    effective_profile_name = (
+        profile.name if profile_label is None else str(profile_label).strip()
+    )
+    if not effective_profile_name:
+        raise ValueError("profile_label must not be empty")
     config = _load(config_path)
     common = {
-        "ae_profile": profile.name,
+        "ae_profile": effective_profile_name,
         "ds": profile.ds_name,
         "dataset_label": profile.dataset_label,
-        "n_kp_enc": profile.n_kp_enc,
+        "n_kp_enc": n_kp_enc,
         "topk": profile.n_kp_enc,
         "n_active": profile.num_dynamic_objects,
         "stage2_n_active": profile.num_dynamic_objects,
@@ -377,6 +391,8 @@ def main() -> None:
     parser.add_argument("--profile", choices=["stage2_k5", "balls_k3"])
     parser.add_argument("--attribute-mode", choices=["fixed", "framewise"])
     parser.add_argument("--data-root", type=Path)
+    parser.add_argument("--n-kp-enc", type=int)
+    parser.add_argument("--profile-label")
     parser.add_argument("--skip-dataset-preflight", action="store_true")
     parser.add_argument("--fixed-config", type=Path)
     parser.add_argument("--framewise-config", type=Path)
@@ -400,9 +416,12 @@ def main() -> None:
             args.attribute_mode,
             data_root=args.data_root,
             check_dataset=not args.skip_dataset_preflight,
+            n_kp_enc_override=args.n_kp_enc,
+            profile_label=args.profile_label,
         )
         print(
-            f"{args.profile} {args.attribute_mode} AE validation passed"
+            f"{args.profile_label or args.profile} "
+            f"{args.attribute_mode} AE validation passed"
         )
         return
 

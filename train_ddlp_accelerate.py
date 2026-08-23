@@ -34,6 +34,12 @@ from utils.checkpoint_loading import (
     classify_weights_only_compatibility,
     filter_checkpoint_state_dict_for_weights_only as _filter_checkpoint_state_dict_for_weights_only,
 )
+from utils.distributed_batch import (
+    record_distributed_batch,
+    resolve_accumulation_group,
+    resolve_distributed_batch,
+)
+from utils.full_resume import validate_native_full_resume_checkpoint
 from utils.stage1_schedule import (
     dynamics_beta_for_epoch,
     offset_scale_for_epoch,
@@ -99,7 +105,27 @@ def train_ddlp(
         config.get('train_animation_horizon', animation_horizon)
     )
     validation_horizon = int(config.get('validation_horizon', animation_horizon))
-    batch_size = config['batch_size']
+    distributed_batch = resolve_distributed_batch(
+        config, accelerator.num_processes
+    )
+    record_distributed_batch(config, distributed_batch)
+    batch_size = distributed_batch.per_process
+    gradient_accumulation_steps = (
+        distributed_batch.gradient_accumulation_steps
+    )
+    if (
+        accelerator.is_main_process
+        and config.get('accelerate_preserve_global_batch_size', False)
+    ):
+        print(
+            "distributed batch: "
+            f"requested_global={distributed_batch.requested_global}, "
+            f"per_process={distributed_batch.per_process}, "
+            f"num_processes={distributed_batch.num_processes}, "
+            f"gradient_accumulation_steps="
+            f"{distributed_batch.gradient_accumulation_steps}, "
+            f"effective_global={distributed_batch.effective_global}"
+        )
     lr = config['lr']
     num_epochs = config['num_epochs']
     topk = min(config['topk'], config['n_kp_enc'])  # top-k particles to plot
@@ -460,26 +486,27 @@ def train_ddlp(
                         "skipped source-only checkpoint tensors: "
                         f"{skipped_missing_target}"
                     )
-            elif isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
-                unwrapped_model.load_state_dict(checkpoint['model_state_dict'])
-                if 'optimizer_state_dict' in checkpoint:
-                    optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-                if 'scheduler_state_dict' in checkpoint:
-                    scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
-                checkpoint_epoch = checkpoint.get('epoch', -1)
-                if checkpoint_epoch is None:
-                    checkpoint_epoch = -1
-                train_start_epoch = int(checkpoint_epoch) + 1
-                if checkpoint.get('iteration', None) is not None:
-                    resume_iteration = int(checkpoint['iteration'])
-                print(f"loaded complete checkpoint from epoch {checkpoint_epoch}")
-                if resume_iteration is not None:
-                    print(f"resumed iteration={resume_iteration}")
-                else:
-                    print("iteration not found in checkpoint, will infer from epoch count")
             else:
-                unwrapped_model.load_state_dict(checkpoint)
-                print("loaded model weights from checkpoint (legacy format)")
+                resume_metadata = validate_native_full_resume_checkpoint(
+                    checkpoint,
+                    path=pretrained_path,
+                )
+                unwrapped_model.load_state_dict(checkpoint['model_state_dict'])
+                optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+                scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+                checkpoint_epoch = resume_metadata['saved_epoch']
+                train_start_epoch = resume_metadata['resume_epoch']
+                resume_iteration = resume_metadata['iteration']
+                print(f"loaded complete checkpoint from epoch {checkpoint_epoch}")
+                print(
+                    "restored optimization state: "
+                    f"iteration={resume_iteration}, "
+                    f"optimizer_lrs={resume_metadata['optimizer_lrs']}, "
+                    f"scheduler_last_epoch="
+                    f"{resume_metadata['scheduler_last_epoch']}, "
+                    f"scheduler_step_count="
+                    f"{resume_metadata['scheduler_step_count']}"
+                )
         except Exception as exc:
             raise RuntimeError(
                 f"failed to load model checkpoint: {pretrained_path}"
@@ -513,7 +540,9 @@ def train_ddlp(
         val_lpips = best_val_lpips = 1e8
 
     # iteration counter for discounting, we warm-up the dynamics loss
-    iter_per_epoch = 1 * len(dataloader)
+    iter_per_epoch = (
+        len(dataloader) + gradient_accumulation_steps - 1
+    ) // gradient_accumulation_steps
     dynamics_warmup_iters = max(warmup_epoch, 1) * max(10_000, iter_per_epoch)
     iter_per_step = dynamics_warmup_iters // timestep_horizon
     max_iterations_per_step = [iter_per_step * (i + 1) for i in range(timestep_horizon)]
@@ -584,8 +613,17 @@ def train_ddlp(
         batch_losses_latent_overshooting_weight = []
         batch_psnrs = []
 
+        optimizer.zero_grad()
         pbar = tqdm(iterable=dataloader, disable=not accelerator.is_local_main_process)
-        for batch in pbar:
+        for batch_index, batch in enumerate(pbar):
+            (
+                accumulation_group_size,
+                is_accumulation_boundary,
+            ) = resolve_accumulation_group(
+                batch_index,
+                len(dataloader),
+                gradient_accumulation_steps,
+            )
             x_full = batch[0].to(accelerator.device)
             x = x_full[:, :timestep_horizon + 1].contiguous()
             x_prior = x  # the input image to the prior is the same as the posterior
@@ -631,7 +669,8 @@ def train_ddlp(
             if run_dynamics:
                 discount = iteration / torch.tensor(max_iterations_per_step, device=x.device)
                 discount = discount.clamp(0.0, 1.0)
-                iteration += 1
+                if is_accumulation_boundary:
+                    iteration += 1
                 all_losses = unwrapped_model.calc_elbo(
                     x, model_output, warmup=epoch_state.warmup_active,
                     beta_kl=beta_kl, beta_dyn=beta_dyn_epoch,
@@ -729,10 +768,11 @@ def train_ddlp(
                 )
 
             loss = all_losses['loss']
-            optimizer.zero_grad()
-            accelerator.backward(loss)
-            # torch.nn.utils.clip_grad_norm_(model.module.fg_module.prior.parameters(), 0.1)
-            optimizer.step()
+            accelerator.backward(loss / accumulation_group_size)
+            if is_accumulation_boundary:
+                # torch.nn.utils.clip_grad_norm_(model.module.fg_module.prior.parameters(), 0.1)
+                optimizer.step()
+                optimizer.zero_grad()
 
             # output for logging and plotting
             mu_p = model_output['kp_p']
