@@ -64,23 +64,33 @@ class EnvironmentCrossTransformer(nn.Module):
         environment_dim,
         hidden_dim,
         n_head,
+        use_velocity_features=True,
+        use_scale_features=True,
     ):
         super().__init__()
         if hidden_dim % n_head:
             raise ValueError("hidden_dim must be divisible by n_head")
         self.n_head = int(n_head)
         self.head_dim = hidden_dim // self.n_head
-        self.object_state = nn.Linear(object_dim + 3, hidden_dim)
+        self.use_velocity_features = bool(use_velocity_features)
+        self.use_scale_features = bool(use_scale_features)
+        object_state_dim = int(object_dim)
+        if self.use_velocity_features:
+            object_state_dim += 2
+        if self.use_scale_features:
+            object_state_dim += 1
+        edge_dim = 3 + int(self.use_scale_features)
+        self.object_state = nn.Linear(object_state_dim, hidden_dim)
         self.query = nn.Linear(hidden_dim, hidden_dim)
         self.key = nn.Linear(environment_dim, hidden_dim)
         self.value = nn.Linear(environment_dim, hidden_dim)
         self.edge_bias = nn.Sequential(
-            nn.Linear(4, hidden_dim),
+            nn.Linear(edge_dim, hidden_dim),
             nn.GELU(),
             nn.Linear(hidden_dim, n_head),
         )
         self.edge_value = nn.Sequential(
-            nn.Linear(4, hidden_dim),
+            nn.Linear(edge_dim, hidden_dim),
             nn.GELU(),
             nn.Linear(hidden_dim, hidden_dim),
         )
@@ -102,15 +112,29 @@ class EnvironmentCrossTransformer(nn.Module):
     ):
         if environment_tokens is None:
             return torch.zeros_like(position_px)
+        if self.use_velocity_features and velocity_px is None:
+            raise ValueError(
+                "velocity_px is required when environment velocity "
+                "features are enabled"
+            )
+        if self.use_scale_features and radius_px is None:
+            raise ValueError(
+                "radius_px is required when environment scale features "
+                "are enabled"
+            )
         env = environment_tokens["features"]
         coordinates = environment_tokens["coordinates_px"]
         batch, time, particles, _ = object_hidden.shape
         env_count = env.shape[1]
 
-        radius = radius_px[:, None].expand(-1, time, -1, -1)
-        object_state = torch.cat(
-            [object_hidden, velocity_px, radius], dim=-1
-        )
+        radius = None
+        object_state_features = [object_hidden]
+        if self.use_velocity_features:
+            object_state_features.append(velocity_px)
+        if self.use_scale_features:
+            radius = radius_px[:, None].expand(-1, time, -1, -1)
+            object_state_features.append(radius)
+        object_state = torch.cat(object_state_features, dim=-1)
         object_state = self.object_state(object_state)
         query = self.query(object_state).view(
             batch, time, particles, self.n_head, self.head_dim
@@ -127,10 +151,13 @@ class EnvironmentCrossTransformer(nn.Module):
             - position_px[:, :, :, None]
         )
         distance = relative.square().sum(-1, keepdim=True).add(1e-8).sqrt()
-        radius_edge = radius[:, :, :, None].expand(
-            -1, -1, -1, env_count, -1
-        )
-        edge = torch.cat([relative, distance, radius_edge], dim=-1)
+        edge_features = [relative, distance]
+        if self.use_scale_features:
+            radius_edge = radius[:, :, :, None].expand(
+                -1, -1, -1, env_count, -1
+            )
+            edge_features.append(radius_edge)
+        edge = torch.cat(edge_features, dim=-1)
         logits = torch.einsum("btihd,bnhd->btinh", query, key)
         logits = logits / math.sqrt(self.head_dim)
         logits = logits + self.edge_bias(edge)

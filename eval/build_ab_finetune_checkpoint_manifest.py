@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -15,9 +16,10 @@ DEFAULT_RUN_ROOT = Path(
 )
 
 CHECKPOINT_RE = re.compile(
-    r"^stage2_rollout(?:_h(?P<horizon>\d+))?_(?P<kind>entry|best|last)\.pth$"
+    r"^stage2_rollout(?:_h(?P<horizon>\d+))?_"
+    r"(?:(?P<kind>init|entry|best|last)|epoch(?P<epoch>\d+))\.pth$"
 )
-KIND_ORDER = {"entry": 0, "best": 1, "last": 2}
+KIND_ORDER = {"init": 0, "entry": 1, "epoch": 2, "best": 3, "last": 4}
 
 
 def parse_args():
@@ -37,6 +39,21 @@ def parse_args():
     parser.add_argument("--write-manifest", type=Path, default=None)
     parser.add_argument("--write-tsv", type=Path, default=None)
     parser.add_argument("--print-tsv", action="store_true")
+    parser.add_argument(
+        "--hash-checkpoints",
+        action="store_true",
+        help="Record the SHA-256 of every discovered checkpoint.",
+    )
+    parser.add_argument(
+        "--checkpoint-kinds",
+        nargs="+",
+        choices=sorted(KIND_ORDER),
+        default=None,
+        help=(
+            "Only include these checkpoint kinds. Defaults to all kinds; "
+            "for example: --checkpoint-kinds init best."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -72,14 +89,28 @@ def _checkpoint_meta(path: Path) -> dict:
         return {
             "checkpoint_horizon": None,
             "checkpoint_kind": "unknown",
+            "checkpoint_epoch_index": None,
             "is_horizon_checkpoint": False,
         }
     horizon = match.group("horizon")
+    epoch = match.group("epoch")
     return {
         "checkpoint_horizon": int(horizon) if horizon is not None else None,
-        "checkpoint_kind": match.group("kind"),
+        "checkpoint_kind": match.group("kind") or "epoch",
+        "checkpoint_epoch_index": int(epoch) if epoch is not None else None,
         "is_horizon_checkpoint": horizon is not None,
     }
+
+
+def _sha256_file(path: Path, chunk_size=8 * 1024 * 1024) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _safe_label(*parts: str) -> str:
@@ -89,17 +120,32 @@ def _safe_label(*parts: str) -> str:
 
 def _sort_key(entry: dict):
     horizon = entry["checkpoint_horizon"]
+    epoch = entry.get("checkpoint_epoch_index")
     return (
         entry["cell"],
         entry["stage"],
         -1 if horizon is None else horizon,
         KIND_ORDER.get(entry["checkpoint_kind"], 99),
+        -1 if epoch is None else epoch,
         entry["checkpoint_name"],
     )
 
 
-def build_manifest(run_root: Path, sweep_root: Path, cells: list[str], stage_globs: list[str]):
+def build_manifest(
+    run_root: Path,
+    sweep_root: Path,
+    cells: list[str],
+    stage_globs: list[str],
+    *,
+    hash_checkpoints: bool = False,
+    checkpoint_kinds: list[str] | None = None,
+):
     stage_globs = stage_globs or ["stage2_*from_best_lpips"]
+    selected_kinds = (
+        set(checkpoint_kinds)
+        if checkpoint_kinds is not None
+        else set(KIND_ORDER)
+    )
     entries = []
     for cell in cells:
         seed_dir = run_root / cell / "seed_0"
@@ -114,43 +160,73 @@ def build_manifest(run_root: Path, sweep_root: Path, cells: list[str], stage_glo
             if not hparams.is_file() or not saves_dir.is_dir():
                 continue
             stage_hparams = _read_stage_hparams(hparams)
+            stage_relative = stage_dir.relative_to(seed_dir).as_posix()
             checkpoints = sorted(saves_dir.glob("stage2_rollout*.pth"))
             for checkpoint in checkpoints:
                 meta = _checkpoint_meta(checkpoint)
                 if meta["checkpoint_kind"] == "unknown":
                     continue
-                label = _safe_label(cell, stage_dir.name, checkpoint.stem)
+                if meta["checkpoint_kind"] not in selected_kinds:
+                    continue
+                label = _safe_label(cell, stage_relative, checkpoint.stem)
                 entries.append(
                     {
                         "label": label,
                         "cell": cell,
                         "seed": 0,
-                        "stage": stage_dir.name,
+                        "stage": stage_relative,
                         "stage_dir": str(stage_dir.resolve()),
                         "checkpoint_name": checkpoint.name,
                         "checkpoint_path": str(checkpoint.resolve()),
+                        "checkpoint_sha256": (
+                            _sha256_file(checkpoint)
+                            if hash_checkpoints
+                            else ""
+                        ),
                         "output_dir": str((sweep_root / label).resolve()),
-                        "loss_family": _loss_family(stage_dir.name),
-                        "source_checkpoint": _source_checkpoint(stage_dir.name),
+                        "loss_family": _loss_family(stage_relative),
+                        "source_checkpoint": stage_hparams.get(
+                            "stage2_source_checkpoint_original",
+                            _source_checkpoint(stage_relative),
+                        ),
+                        "source_checkpoint_sha256": stage_hparams.get(
+                            "stage2_source_checkpoint_sha256",
+                            "",
+                        ),
                         "stage2_loss_mode": stage_hparams.get("stage2_loss_mode", ""),
                         "stage2_train_modules": stage_hparams.get("stage2_train_modules", ""),
                         "stage2_rollout_horizons": stage_hparams.get("stage2_rollout_horizons", ""),
+                        "stage2_lr": stage_hparams.get(
+                            "stage2_lr",
+                            stage_hparams.get("lr", ""),
+                        ),
+                        "stage2_run_seed": stage_hparams.get(
+                            "stage2_run_seed",
+                            stage_hparams.get("seed", ""),
+                        ),
                         "stage2_require_factorized_position_prior": stage_hparams.get(
                             "stage2_require_factorized_position_prior",
                             "",
                         ),
-                        "stage_has_horizon_checkpoints": "horizon_ckpt" in stage_dir.name,
+                        "stage_has_horizon_checkpoints": bool(
+                            meta["is_horizon_checkpoint"]
+                        ),
                         **meta,
                     }
                 )
     entries.sort(key=_sort_key)
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "description": "Stage-2 rollout-finetuned checkpoint evaluation manifest",
         "run_root": str(run_root.resolve()),
         "sweep_root": str(sweep_root.resolve()),
         "cells": cells,
         "stage_globs": stage_globs,
+        "checkpoint_kinds": sorted(
+            selected_kinds,
+            key=lambda kind: KIND_ORDER[kind],
+        ),
+        "hash_checkpoints": bool(hash_checkpoints),
         "num_entries": len(entries),
         "entries": entries,
     }
@@ -182,7 +258,14 @@ def main():
         if args.sweep_root is not None
         else run_root / "rollout_eval_finetune_sweep"
     )
-    manifest = build_manifest(run_root, sweep_root, args.cells, args.stage_glob)
+    manifest = build_manifest(
+        run_root,
+        sweep_root,
+        args.cells,
+        args.stage_glob,
+        hash_checkpoints=args.hash_checkpoints,
+        checkpoint_kinds=args.checkpoint_kinds,
+    )
 
     if args.write_manifest is not None:
         args.write_manifest.parent.mkdir(parents=True, exist_ok=True)

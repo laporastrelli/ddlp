@@ -13,21 +13,44 @@ except Exception:  # pragma: no cover - optional dependency path
     _ndimage = None
 
 
-def _foreground_mask(frames, threshold):
-    """Detect pixels that differ from a per-frame border background estimate."""
+def _foreground_mask(
+    frames,
+    threshold,
+    *,
+    background_mode="border_median",
+    cond_steps=None,
+):
+    """Detect foreground relative to a border or conditioning reference."""
     x = np.asarray(frames, dtype=np.float32)
     if x.ndim != 5:
         raise ValueError(f"expected frames [E,T,C,H,W], got {x.shape}")
-    border = np.concatenate(
-        [
-            x[..., 0, :],
-            x[..., -1, :],
-            x[..., :, 0],
-            x[..., :, -1],
-        ],
-        axis=-1,
-    )
-    background = np.median(border, axis=-1)[..., None, None]
+    if background_mode == "border_median":
+        border = np.concatenate(
+            [
+                x[..., 0, :],
+                x[..., -1, :],
+                x[..., :, 0],
+                x[..., :, -1],
+            ],
+            axis=-1,
+        )
+        background = np.median(border, axis=-1)[..., None, None]
+    elif background_mode == "conditioning_median":
+        if cond_steps is None:
+            raise ValueError(
+                "conditioning_median background requires cond_steps"
+            )
+        window = max(1, min(int(cond_steps), int(x.shape[1])))
+        background = np.median(
+            x[:, :window],
+            axis=1,
+            keepdims=True,
+        )
+    else:
+        raise ValueError(
+            "background_mode must be border_median or conditioning_median; "
+            f"got {background_mode!r}"
+        )
     diff = np.sqrt(((x - background) ** 2).sum(axis=2))
     return diff > float(threshold), diff
 
@@ -132,6 +155,8 @@ def _compute_frame_metric_arrays(
     background_threshold=0.12,
     min_component_area=12.0,
     compute_components=True,
+    background_mode="border_median",
+    cond_steps=None,
 ):
     x = np.asarray(frames, dtype=np.float32)
     if x.ndim != 5:
@@ -139,7 +164,12 @@ def _compute_frame_metric_arrays(
     episodes, horizon = int(x.shape[0]), int(x.shape[1])
     metrics = {}
 
-    mask, diff = _foreground_mask(x, background_threshold)
+    mask, diff = _foreground_mask(
+        x,
+        background_threshold,
+        background_mode=background_mode,
+        cond_steps=cond_steps,
+    )
     area = mask.sum(axis=(-1, -2)).astype(np.float32)
     metrics["foreground_area_px"] = area
     metrics["foreground_fraction"] = area / float(x.shape[-1] * x.shape[-2])
@@ -200,6 +230,7 @@ def compute_unsupervised_frame_episode_diagnostics(
     background_threshold=0.12,
     min_component_area=12.0,
     compute_components=True,
+    background_mode="border_median",
     episode_indices=None,
     late_start=None,
     late_end=None,
@@ -214,6 +245,8 @@ def compute_unsupervised_frame_episode_diagnostics(
         background_threshold=background_threshold,
         min_component_area=min_component_area,
         compute_components=compute_components,
+        background_mode=background_mode,
+        cond_steps=cond_steps,
     )
     return summarize_frame_metric_arrays_by_episode(
         metrics,
@@ -300,6 +333,7 @@ class UnsupervisedFrameMetricsAccumulator:
         background_threshold=0.12,
         min_component_area=12.0,
         compute_components=True,
+        background_mode="border_median",
     ):
         self.horizon = int(horizon)
         self.cond_steps = int(cond_steps)
@@ -307,6 +341,7 @@ class UnsupervisedFrameMetricsAccumulator:
         self.background_threshold = float(background_threshold)
         self.min_component_area = float(min_component_area)
         self.compute_components = bool(compute_components)
+        self.background_mode = str(background_mode)
         self._sum = defaultdict(lambda: np.zeros(self.horizon, dtype=np.float64))
         self._count = defaultdict(lambda: np.zeros(self.horizon, dtype=np.float64))
         self._episodes = 0
@@ -332,6 +367,8 @@ class UnsupervisedFrameMetricsAccumulator:
             background_threshold=self.background_threshold,
             min_component_area=self.min_component_area,
             compute_components=self.compute_components,
+            background_mode=self.background_mode,
+            cond_steps=self.cond_steps,
         )
         for name, values in metrics.items():
             self._add(name, values)
@@ -357,6 +394,7 @@ class UnsupervisedFrameMetricsAccumulator:
         pred_mask = np.arange(self.horizon) >= self.cond_steps
         summary = {
             "background_threshold": self.background_threshold,
+            "background_mode": self.background_mode,
             "min_component_area": self.min_component_area,
             "component_metrics_enabled": self.compute_components,
             "num_episodes": int(self._episodes),

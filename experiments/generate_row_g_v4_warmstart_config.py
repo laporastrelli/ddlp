@@ -179,10 +179,50 @@ def generate(
             "free_collision": "free_collision",
             "collision": "free_collision",
             "relative": "free_collision",
+            "free_collision_no_scale_content": (
+                "free_collision_no_scale_content"
+            ),
+            "free_collision_no_static": (
+                "free_collision_no_scale_content"
+            ),
+            "relative_position_native_delta_no_scale_content": (
+                "relative_position_native_delta_no_scale_content"
+            ),
+            "relative_position_native_delta_no_static": (
+                "relative_position_native_delta_no_scale_content"
+            ),
             "position_only_native_delta": "position_only_native_delta",
             "native_delta_position": "position_only_native_delta",
             "absolute_delta_position": "position_only_native_delta",
             "q_only_delta": "position_only_native_delta",
+            "scale_conditioned_native_delta": (
+                "scale_conditioned_native_delta"
+            ),
+            "scale_conditioned_position_only_native_delta": (
+                "scale_conditioned_native_delta"
+            ),
+            "native_delta_scale": "scale_conditioned_native_delta",
+            "scale_content_conditioned_native_delta": (
+                "scale_content_conditioned_native_delta"
+            ),
+            "scale_and_content_conditioned_native_delta": (
+                "scale_content_conditioned_native_delta"
+            ),
+            "native_delta_scale_content": (
+                "scale_content_conditioned_native_delta"
+            ),
+            "scale_pair_bias_native_delta": (
+                "scale_pair_bias_native_delta"
+            ),
+            "scale_attention_bias_native_delta": (
+                "scale_pair_bias_native_delta"
+            ),
+            "scale_content_pair_bias_native_delta": (
+                "scale_content_pair_bias_native_delta"
+            ),
+            "scale_content_attention_bias_native_delta": (
+                "scale_content_pair_bias_native_delta"
+            ),
             "absolute_position": "absolute_position",
             "legacy": "legacy",
         }
@@ -197,6 +237,43 @@ def generate(
                 "attribute_prior_type": "static_broadcast",
             }
         )
+        if prior in {
+            "scale_pair_bias_native_delta",
+            "scale_content_pair_bias_native_delta",
+        }:
+            # Pair-bias variants condition only the existing particle
+            # attention logits and intentionally do not consume environment
+            # tokens.
+            config.update(
+                {
+                    "dynamics_environment_enabled": False,
+                    "dynamics_pair_bias_hidden_dim": 64,
+                    "dynamics_pair_bias_symmetric": True,
+                    "dynamics_pair_bias_max_abs": 1.0,
+                    "dynamics_pair_bias_num_layers": 2,
+                    "dynamics_pair_bias_detach_static": True,
+                }
+            )
+            if prior == "scale_content_pair_bias_native_delta":
+                config["dynamics_pair_bias_content_norm"] = "layernorm"
+        elif prior == "free_collision_no_scale_content":
+            config.update(
+                {
+                    "collision_use_scale_features": False,
+                    "collision_use_content_features": False,
+                    "collision_use_velocity_features": True,
+                    "collision_transition_mode": "velocity_increment",
+                }
+            )
+        elif prior == "relative_position_native_delta_no_scale_content":
+            config.update(
+                {
+                    "collision_use_scale_features": False,
+                    "collision_use_content_features": False,
+                    "collision_use_velocity_features": False,
+                    "collision_transition_mode": "position_delta",
+                }
+            )
 
     if disable_warmstart:
         config.update(
@@ -414,10 +491,24 @@ def main() -> None:
         "--position-prior-type",
         choices=[
             "free_collision",
+            "free_collision_no_scale_content",
+            "free_collision_no_static",
+            "relative_position_native_delta_no_scale_content",
+            "relative_position_native_delta_no_static",
             "position_only_native_delta",
             "native_delta_position",
             "absolute_delta_position",
             "q_only_delta",
+            "scale_conditioned_native_delta",
+            "scale_conditioned_position_only_native_delta",
+            "native_delta_scale",
+            "scale_content_conditioned_native_delta",
+            "scale_and_content_conditioned_native_delta",
+            "native_delta_scale_content",
+            "scale_pair_bias_native_delta",
+            "scale_attention_bias_native_delta",
+            "scale_content_pair_bias_native_delta",
+            "scale_content_attention_bias_native_delta",
             "absolute_position",
             "legacy",
         ],
@@ -425,7 +516,18 @@ def main() -> None:
         help=(
             "Optional position-prior override. Use "
             "position_only_native_delta for the q-only native residual "
-            "absolute-prior ablation."
+            "absolute-prior ablation, or scale_conditioned_native_delta "
+            "for its static two-coordinate scale-conditioned counterpart. "
+            "Use scale_content_conditioned_native_delta to additionally "
+            "condition on the slot-aligned static content aggregate. "
+            "Use scale_pair_bias_native_delta or "
+            "scale_content_pair_bias_native_delta to preserve q-only "
+            "tokens and inject static attributes only through "
+            "cross-particle attention biases."
+            " Use free_collision_no_scale_content to retain relative "
+            "velocity dynamics while removing scale/content feature slots, "
+            "or relative_position_native_delta_no_scale_content to also "
+            "remove explicit velocity inputs and predict delta-q."
         ),
     )
     parser.add_argument(
@@ -463,7 +565,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--collision-transition-mode",
-        choices=["velocity_increment", "bounded_residual"],
+        choices=["velocity_increment", "bounded_residual", "position_delta"],
         default=None,
     )
     eta_group = parser.add_mutually_exclusive_group()

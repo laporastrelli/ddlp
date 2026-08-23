@@ -4,6 +4,10 @@ from .collision import FreeCollisionPositionPrior
 from .absolute import (
     AbsolutePositionTransformerPrior,
     PositionOnlyNativeDeltaPrior,
+    ScaleContentPairBiasNativeDeltaPrior,
+    ScaleContentConditionedNativeDeltaPrior,
+    ScaleConditionedNativeDeltaPrior,
+    ScalePairBiasNativeDeltaPrior,
 )
 from .long_range import GenericLongRangeAccelerationTransformerPrior
 
@@ -33,12 +37,48 @@ def resolve_position_prior_type(prior_type, dataset_name=None):
         "generic_long_range_acceleration": "generic_long_range_acceleration",
         "free_collision": "free_collision",
         "collision": "free_collision",
+        "free_collision_no_scale_content": (
+            "free_collision_no_scale_content"
+        ),
+        "free_collision_no_static": "free_collision_no_scale_content",
+        "relative_position_native_delta_no_scale_content": (
+            "relative_position_native_delta_no_scale_content"
+        ),
+        "relative_position_native_delta_no_static": (
+            "relative_position_native_delta_no_scale_content"
+        ),
         "absolute_position": "absolute_position",
         "legacy_position_only": "absolute_position",
         "position_only_native_delta": "position_only_native_delta",
         "native_delta_position": "position_only_native_delta",
         "absolute_delta_position": "position_only_native_delta",
         "q_only_delta": "position_only_native_delta",
+        "scale_conditioned_native_delta": "scale_conditioned_native_delta",
+        "scale_conditioned_position_only_native_delta": (
+            "scale_conditioned_native_delta"
+        ),
+        "native_delta_scale": "scale_conditioned_native_delta",
+        "scale_content_conditioned_native_delta": (
+            "scale_content_conditioned_native_delta"
+        ),
+        "scale_and_content_conditioned_native_delta": (
+            "scale_content_conditioned_native_delta"
+        ),
+        "native_delta_scale_content": (
+            "scale_content_conditioned_native_delta"
+        ),
+        "scale_pair_bias_native_delta": (
+            "scale_pair_bias_native_delta"
+        ),
+        "scale_attention_bias_native_delta": (
+            "scale_pair_bias_native_delta"
+        ),
+        "scale_content_pair_bias_native_delta": (
+            "scale_content_pair_bias_native_delta"
+        ),
+        "scale_content_attention_bias_native_delta": (
+            "scale_content_pair_bias_native_delta"
+        ),
         "dataset_default": "dataset_default",
         "auto": "dataset_default",
     }
@@ -164,7 +204,124 @@ def build_position_prior(prior_type, *, dataset_name=None, **kwargs):
             ),
             resolved,
         )
-    if resolved == "free_collision":
+    if resolved == "scale_conditioned_native_delta":
+        scale_native_delta_keys = {
+            "block_size",
+            "image_size",
+            "hidden_dim",
+            "n_head",
+            "n_layer",
+            "dropout",
+            "max_delta",
+            "std_min_px",
+            "std_init_px",
+            "std_max_px",
+            "scale_min",
+            "scale_max",
+        }
+        return (
+            ScaleConditionedNativeDeltaPrior(
+                **{
+                    key: value
+                    for key, value in kwargs.items()
+                    if key in scale_native_delta_keys
+                }
+            ),
+            resolved,
+        )
+    if resolved == "scale_content_conditioned_native_delta":
+        scale_content_native_delta_keys = {
+            "block_size",
+            "image_size",
+            "hidden_dim",
+            "n_head",
+            "n_layer",
+            "dropout",
+            "max_delta",
+            "std_min_px",
+            "std_init_px",
+            "std_max_px",
+            "scale_min",
+            "scale_max",
+            "content_dim",
+        }
+        return (
+            ScaleContentConditionedNativeDeltaPrior(
+                **{
+                    key: value
+                    for key, value in kwargs.items()
+                    if key in scale_content_native_delta_keys
+                }
+            ),
+            resolved,
+        )
+    if resolved == "scale_pair_bias_native_delta":
+        scale_pair_bias_keys = {
+            "block_size",
+            "image_size",
+            "hidden_dim",
+            "n_head",
+            "n_layer",
+            "dropout",
+            "max_delta",
+            "std_min_px",
+            "std_init_px",
+            "std_max_px",
+            "scale_min",
+            "scale_max",
+            "pair_bias_hidden_dim",
+            "pair_bias_symmetric",
+            "pair_bias_max_abs",
+            "pair_bias_num_layers",
+            "pair_bias_detach_static",
+        }
+        return (
+            ScalePairBiasNativeDeltaPrior(
+                **{
+                    key: value
+                    for key, value in kwargs.items()
+                    if key in scale_pair_bias_keys
+                }
+            ),
+            resolved,
+        )
+    if resolved == "scale_content_pair_bias_native_delta":
+        scale_content_pair_bias_keys = {
+            "block_size",
+            "image_size",
+            "hidden_dim",
+            "n_head",
+            "n_layer",
+            "dropout",
+            "max_delta",
+            "std_min_px",
+            "std_init_px",
+            "std_max_px",
+            "scale_min",
+            "scale_max",
+            "content_dim",
+            "pair_bias_hidden_dim",
+            "pair_bias_symmetric",
+            "pair_bias_max_abs",
+            "pair_bias_num_layers",
+            "pair_bias_detach_static",
+            "pair_bias_content_norm",
+        }
+        return (
+            ScaleContentPairBiasNativeDeltaPrior(
+                **{
+                    key: value
+                    for key, value in kwargs.items()
+                    if key in scale_content_pair_bias_keys
+                }
+            ),
+            resolved,
+        )
+    if resolved in {
+        "free_collision",
+        "free_collision_no_scale_content",
+        "relative_position_native_delta_no_scale_content",
+    }:
         collision_keys = {
             "block_size",
             "image_size",
@@ -197,15 +354,36 @@ def build_position_prior(prior_type, *, dataset_name=None, **kwargs):
             "collision_bounded_residual_eta_min_px",
             "collision_bounded_residual_eta_max_px",
             "collision_bounded_residual_eta_init_px",
+            "collision_use_scale_features",
+            "collision_use_content_features",
+            "collision_use_velocity_features",
+            "max_delta",
         }
-        return (
-            FreeCollisionPositionPrior(
-                **{
-                    key: value
-                    for key, value in kwargs.items()
-                    if key in collision_keys
+        collision_kwargs = {
+            key: value
+            for key, value in kwargs.items()
+            if key in collision_keys
+        }
+        if resolved == "free_collision_no_scale_content":
+            collision_kwargs.update(
+                {
+                    "collision_use_scale_features": False,
+                    "collision_use_content_features": False,
+                    "collision_use_velocity_features": True,
+                    "collision_transition_mode": "velocity_increment",
                 }
-            ),
+            )
+        elif resolved == "relative_position_native_delta_no_scale_content":
+            collision_kwargs.update(
+                {
+                    "collision_use_scale_features": False,
+                    "collision_use_content_features": False,
+                    "collision_use_velocity_features": False,
+                    "collision_transition_mode": "position_delta",
+                }
+            )
+        return (
+            FreeCollisionPositionPrior(**collision_kwargs),
             resolved,
         )
     raise AssertionError(f"Unhandled resolved prior type: {resolved}")

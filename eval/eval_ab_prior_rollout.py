@@ -21,6 +21,7 @@ import itertools
 import json
 import math
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -52,7 +53,48 @@ def parse_args():
         default="last",
         help="'last', 'best_lpips', 'best', or a direct checkpoint filename/path.",
     )
+    parser.add_argument(
+        "--expected-loaded-checkpoint-epoch",
+        type=int,
+        default=None,
+        help="Fail unless the loaded checkpoint's epoch field has this value.",
+    )
+    parser.add_argument(
+        "--checkpoint-reference-epoch",
+        type=int,
+        default=None,
+        help=(
+            "Scientific reference epoch recorded in metadata. This may differ "
+            "from the loaded epoch for a frozen Stage-2 entry checkpoint."
+        ),
+    )
+    parser.add_argument(
+        "--checkpoint-provenance",
+        default=None,
+        help="Optional provenance note recorded verbatim in evaluation metadata.",
+    )
     parser.add_argument("--split", default="valid", choices=["valid", "val", "test", "train"])
+    parser.add_argument(
+        "--dataset-root",
+        type=Path,
+        default=None,
+        help=(
+            "Evaluation-only dataset root. This overrides hparams['root'] for "
+            "split loading without changing the checkpoint/model configuration."
+        ),
+    )
+    parser.add_argument(
+        "--dataset-manifest",
+        type=Path,
+        default=None,
+        help="Optional generation manifest recorded in evaluation metadata.",
+    )
+    parser.add_argument(
+        "--expected-episodes",
+        type=int,
+        default=None,
+        help="Fail unless the selected HDF5 split has this many episodes.",
+    )
     parser.add_argument("--horizon", type=int, default=None)
     parser.add_argument(
         "--unsupervised-only",
@@ -63,10 +105,29 @@ def parse_args():
             "the real conditioning clip and are not used as targets."
         ),
     )
+    parser.add_argument(
+        "--compute-unsupervised-frame-metrics",
+        action="store_true",
+        help=(
+            "Compute target-free rendered-frame degradation metrics alongside "
+            "supervised frame/state metrics. This does not permit horizons "
+            "longer than the available ground-truth clip."
+        ),
+    )
     parser.add_argument("--cond-steps", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--max-episodes", type=int, default=None)
+    parser.add_argument(
+        "--episode-ids-file",
+        type=Path,
+        default=None,
+        help=(
+            "Optional JSON/text cohort of dataset episode IDs. JSON may "
+            "contain episode_ids, retained_episode_ids, or removed_episode_ids "
+            "plus total_samples, as in an OOB-filter manifest."
+        ),
+    )
     parser.add_argument("--n-active", type=int, default=3)
     parser.add_argument(
         "--slot-selection-mode",
@@ -84,6 +145,22 @@ def parse_args():
     parser.add_argument("--metric-batch-size", type=int, default=32)
     parser.add_argument("--skip-perceptual", action="store_true")
     parser.add_argument(
+        "--stream-supervised-frame-metrics",
+        action="store_true",
+        help=(
+            "Compute supervised frame metrics batch-by-batch and retain only "
+            "compact [episode,timestep] metric arrays instead of decoded videos."
+        ),
+    )
+    parser.add_argument(
+        "--save-supervised-episode-metrics",
+        action="store_true",
+        help=(
+            "Save compact per-episode frame and state metric traces for cohort "
+            "and collision-aligned analysis."
+        ),
+    )
+    parser.add_argument(
         "--no-rendered-frame-metrics",
         action="store_true",
         help=(
@@ -92,7 +169,27 @@ def parse_args():
         ),
     )
     parser.add_argument("--frame-unsup-bg-threshold", type=float, default=0.12)
+    parser.add_argument(
+        "--frame-unsup-background-mode",
+        choices=["border_median", "conditioning_median"],
+        default="border_median",
+        help=(
+            "Background reference for target-free rendered-frame diagnostics. "
+            "conditioning_median is appropriate when a dark arena border makes "
+            "the border median unlike the interior background."
+        ),
+    )
     parser.add_argument("--frame-unsup-min-component-area", type=float, default=12.0)
+    parser.add_argument(
+        "--frame-unsup-expected-components",
+        type=int,
+        default=None,
+        help=(
+            "Expected number of visible rendered components. Defaults to "
+            "--n-active; set this separately when static obstacles are visible "
+            "but are not dynamic latent targets."
+        ),
+    )
     parser.add_argument(
         "--frame-unsup-no-components",
         action="store_true",
@@ -133,6 +230,22 @@ def parse_args():
     )
     parser.add_argument("--no-save-arrays", action="store_true")
     parser.add_argument(
+        "--merge-root-summary",
+        action="store_true",
+        help=(
+            "Merge evaluated cells into an existing all_rollout_eval_summaries.json "
+            "instead of replacing that root-level index."
+        ),
+    )
+    parser.add_argument(
+        "--skip-root-summary",
+        action="store_true",
+        help=(
+            "Do not write all_rollout_eval_summaries.json. Useful when separate "
+            "cell processes share one output directory concurrently."
+        ),
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=Path(
@@ -147,6 +260,77 @@ def _write_json(path, payload):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w") as handle:
         json.dump(payload, handle, indent=2, allow_nan=True)
+
+
+def _load_episode_ids(path, total_episodes):
+    path = Path(path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Episode-ID file not found: {path}")
+    if path.suffix.lower() == ".json":
+        with path.open() as handle:
+            payload = json.load(handle)
+        if isinstance(payload, list):
+            values = payload
+        elif isinstance(payload, dict):
+            values = payload.get("episode_ids")
+            if values is None:
+                values = payload.get("retained_episode_ids")
+            if values is None and "removed_episode_ids" in payload:
+                manifest_total = int(
+                    payload.get("total_samples", total_episodes)
+                )
+                if manifest_total != int(total_episodes):
+                    raise ValueError(
+                        "Episode manifest total does not match the dataset: "
+                        f"{manifest_total} != {total_episodes}"
+                    )
+                removed = {
+                    int(value) for value in payload["removed_episode_ids"]
+                }
+                values = [
+                    index
+                    for index in range(manifest_total)
+                    if index not in removed
+                ]
+            if values is None:
+                raise ValueError(
+                    "Episode JSON must contain episode_ids, "
+                    "retained_episode_ids, or removed_episode_ids"
+                )
+        else:
+            raise ValueError(
+                f"Unsupported episode-ID JSON payload in {path}"
+            )
+    else:
+        values = [
+            token
+            for token in re.split(r"[\s,]+", path.read_text().strip())
+            if token
+        ]
+    episode_ids = np.asarray([int(value) for value in values], dtype=np.int64)
+    if episode_ids.ndim != 1 or episode_ids.size == 0:
+        raise ValueError("Episode-ID cohort must be a non-empty 1D list")
+    if np.unique(episode_ids).size != episode_ids.size:
+        raise ValueError("Episode-ID cohort contains duplicates")
+    bad = episode_ids[
+        (episode_ids < 0) | (episode_ids >= int(total_episodes))
+    ]
+    if bad.size:
+        raise ValueError(
+            f"Episode-ID cohort contains out-of-range IDs: {bad.tolist()}"
+        )
+    return episode_ids
+
+
+def _batch_episode_ids(selected_episode_ids, offset, batch_size):
+    batch_ids = selected_episode_ids[offset : offset + batch_size]
+    if batch_ids.size != batch_size:
+        raise RuntimeError(
+            "Episode-ID cohort became misaligned with the evaluation loader: "
+            f"offset={offset}, batch_size={batch_size}, "
+            f"available={batch_ids.size}"
+        )
+    return batch_ids
 
 
 def _write_csv(path, rows):
@@ -191,9 +375,17 @@ def _resolve_checkpoint(run_dir, checkpoint):
     return path
 
 
-def _validation_horizon(config, split, requested_horizon, *, allow_long=False):
+def _validation_horizon(
+    config,
+    split,
+    requested_horizon,
+    *,
+    allow_long=False,
+    dataset_root=None,
+):
     split_name = "val" if split == "valid" else split
-    split_path = Path(config["root"]) / f"{split_name}.hdf5"
+    root = Path(config["root"]) if dataset_root is None else Path(dataset_root)
+    split_path = root.expanduser().resolve() / f"{split_name}.hdf5"
     if not split_path.is_file():
         raise FileNotFoundError(f"Dataset split not found: {split_path}")
     with h5py.File(str(split_path), "r") as handle:
@@ -522,8 +714,15 @@ def _save_perturbation_baseline_inputs(export_dir, arrays, metadata, args):
         "run_dir": metadata["run_dir"],
         "checkpoint": metadata["checkpoint"],
         "checkpoint_epoch": metadata["checkpoint_epoch"],
+        "checkpoint_reference_epoch": metadata.get(
+            "checkpoint_reference_epoch"
+        ),
+        "checkpoint_provenance": metadata.get("checkpoint_provenance"),
         "split": metadata["split"],
         "split_path": metadata["split_path"],
+        "training_dataset_root": metadata.get("training_dataset_root"),
+        "evaluation_dataset_root": metadata.get("evaluation_dataset_root"),
+        "dataset_manifest": metadata.get("dataset_manifest"),
         "horizon": int(metadata["horizon"]),
         "cond_steps": int(metadata["cond_steps"]),
         "n_active": int(metadata["n_active"]),
@@ -562,12 +761,25 @@ def _collect_cell_rollout(
     run_dir = args.run_root / cell / "seed_0" / args.stage
     config = _load_config(run_dir)
     checkpoint_path = _resolve_checkpoint(run_dir, args.checkpoint)
+    evaluation_dataset_root = (
+        Path(config["root"]).expanduser().resolve()
+        if args.dataset_root is None
+        else args.dataset_root.expanduser().resolve()
+    )
     horizon, available_horizon, split_episodes, split_path = _validation_horizon(
         config,
         args.split,
         args.horizon,
         allow_long=bool(args.unsupervised_only),
+        dataset_root=evaluation_dataset_root,
     )
+    if args.expected_episodes is not None and int(split_episodes) != int(
+        args.expected_episodes
+    ):
+        raise ValueError(
+            f"Expected {args.expected_episodes} episodes in {split_path}, "
+            f"found {split_episodes}"
+        )
     dataset_horizon = min(int(horizon), int(available_horizon))
     cond_steps = int(args.cond_steps)
     if not 0 < cond_steps < horizon:
@@ -582,14 +794,30 @@ def _collect_cell_rollout(
 
     dataset = get_video_dataset(
         config["ds"],
-        config["root"],
+        str(evaluation_dataset_root),
         seq_len=dataset_horizon,
         mode=args.split,
         image_size=config["image_size"],
         dataset_kwargs=config.get("dataset_kwargs"),
     )
+    selected_episode_ids = np.arange(len(dataset), dtype=np.int64)
+    if args.episode_ids_file is not None:
+        selected_episode_ids = _load_episode_ids(
+            args.episode_ids_file,
+            len(dataset),
+        )
     if args.max_episodes is not None:
-        dataset = Subset(dataset, range(min(int(args.max_episodes), len(dataset))))
+        selected_episode_ids = selected_episode_ids[
+            : min(int(args.max_episodes), selected_episode_ids.size)
+        ]
+    if (
+        selected_episode_ids.size != len(dataset)
+        or not np.array_equal(
+            selected_episode_ids,
+            np.arange(len(dataset), dtype=np.int64),
+        )
+    ):
+        dataset = Subset(dataset, selected_episode_ids.tolist())
     dataloader = DataLoader(
         dataset,
         batch_size=int(args.batch_size),
@@ -601,6 +829,15 @@ def _collect_cell_rollout(
     device = _safe_device(args.device)
     model = build_model(config, device)
     checkpoint = load_checkpoint(model, checkpoint_path, device)
+    loaded_checkpoint_epoch = _checkpoint_epoch(checkpoint)
+    if (
+        args.expected_loaded_checkpoint_epoch is not None
+        and loaded_checkpoint_epoch != int(args.expected_loaded_checkpoint_epoch)
+    ):
+        raise RuntimeError(
+            f"Expected checkpoint epoch {args.expected_loaded_checkpoint_epoch}, "
+            f"loaded {loaded_checkpoint_epoch} from {checkpoint_path}"
+        )
     model.eval()
     model.requires_grad_(False)
     if args.slot_selection_mode == "direct" and int(args.n_active) != int(model.n_kp_enc):
@@ -613,7 +850,9 @@ def _collect_cell_rollout(
     print(f"\n=== cell {cell} ===")
     print(f"run:        {run_dir}")
     print(f"checkpoint: {checkpoint_path}")
-    print(f"epoch:      {_checkpoint_epoch(checkpoint)}")
+    print(f"epoch:      {loaded_checkpoint_epoch}")
+    if args.checkpoint_reference_epoch is not None:
+        print(f"ref epoch:  {args.checkpoint_reference_epoch}")
     print(f"split:      {split_path}")
     print(f"episodes:   {len(dataset)} / {split_episodes}")
     print(f"horizon:    {horizon} / {available_horizon}")
@@ -628,7 +867,7 @@ def _collect_cell_rollout(
             "cell": cell,
             "run_dir": str(run_dir),
             "checkpoint": str(checkpoint_path),
-            "checkpoint_epoch": _checkpoint_epoch(checkpoint),
+            "checkpoint_epoch": loaded_checkpoint_epoch,
             "dry_run": True,
         }
 
@@ -651,17 +890,51 @@ def _collect_cell_rollout(
     num_static_frames = int(config.get("num_static_frames", min(4, cond_steps)))
     render_frames = not (args.unsupervised_only and args.no_rendered_frame_metrics)
     frame_unsupervised_accumulator = None
+    supervised_frame_accumulator = None
     frame_episode_rows = []
-    if args.unsupervised_only and render_frames:
+    frame_episode_metric_arrays = {}
+    compute_frame_unsupervised = bool(
+        render_frames
+        and (
+            args.unsupervised_only
+            or args.compute_unsupervised_frame_metrics
+        )
+    )
+    frame_unsup_expected_components = (
+        int(args.n_active)
+        if args.frame_unsup_expected_components is None
+        else int(args.frame_unsup_expected_components)
+    )
+    if frame_unsup_expected_components <= 0:
+        raise ValueError(
+            "--frame-unsup-expected-components must be positive; got "
+            f"{frame_unsup_expected_components}"
+        )
+    if compute_frame_unsupervised:
         from eval.metrics.frame_unsupervised import UnsupervisedFrameMetricsAccumulator
 
         frame_unsupervised_accumulator = UnsupervisedFrameMetricsAccumulator(
             horizon=int(horizon),
             cond_steps=int(cond_steps),
-            n_expected_objects=int(args.n_active),
+            n_expected_objects=frame_unsup_expected_components,
             background_threshold=float(args.frame_unsup_bg_threshold),
             min_component_area=float(args.frame_unsup_min_component_area),
             compute_components=not bool(args.frame_unsup_no_components),
+            background_mode=str(args.frame_unsup_background_mode),
+        )
+    if args.stream_supervised_frame_metrics:
+        if args.unsupervised_only:
+            raise ValueError(
+                "--stream-supervised-frame-metrics requires supervised evaluation"
+            )
+        from eval.metrics.frame_space import StreamingFrameMetricsAccumulator
+
+        supervised_frame_accumulator = StreamingFrameMetricsAccumulator(
+            horizon=int(horizon),
+            cond_steps=int(cond_steps),
+            device=device if torch.cuda.is_available() else "cpu",
+            metric_batch_size=int(args.metric_batch_size),
+            compute_perceptual=not bool(args.skip_perceptual),
         )
 
     episode_offset = 0
@@ -731,12 +1004,18 @@ def _collect_cell_rollout(
             )
             if rollout is not None:
                 rollout = rollout.clamp(0.0, 1.0)
-            batch_episode_indices = np.arange(
+            batch_episode_indices = _batch_episode_ids(
+                selected_episode_ids,
                 episode_offset,
-                episode_offset + int(video.shape[0]),
-                dtype=np.int64,
+                int(video.shape[0]),
             )
             episode_offset += int(video.shape[0])
+            if supervised_frame_accumulator is not None:
+                supervised_frame_accumulator.update(
+                    rollout,
+                    video,
+                    episode_indices=batch_episode_indices,
+                )
             q_latent = z_out["z_pos"].detach().cpu().numpy().astype(np.float32)
             q_px = slot_selection.latent_yx_to_pixel_xy(
                 q_latent,
@@ -769,28 +1048,41 @@ def _collect_cell_rollout(
                 posterior_q_all_px.append(posterior_q_px)
                 del posterior_out
 
-            if args.unsupervised_only:
-                if frame_unsupervised_accumulator is not None:
-                    rollout_np = rollout.detach().cpu().numpy().astype(np.float32, copy=False)
-                    batch_frame_metrics = frame_unsupervised_accumulator.update(rollout_np)
-                    if args.save_episode_diagnostics:
-                        from eval.metrics.frame_unsupervised import (
-                            summarize_frame_metric_arrays_by_episode,
-                        )
+            if frame_unsupervised_accumulator is not None:
+                rollout_np = rollout.detach().cpu().numpy().astype(
+                    np.float32,
+                    copy=False,
+                )
+                batch_frame_metrics = frame_unsupervised_accumulator.update(
+                    rollout_np
+                )
+                if args.save_episode_diagnostics:
+                    from eval.metrics.frame_unsupervised import (
+                        summarize_frame_metric_arrays_by_episode,
+                    )
 
-                        frame_episode_rows.extend(
-                            summarize_frame_metric_arrays_by_episode(
-                                batch_frame_metrics,
-                                horizon=int(horizon),
-                                cond_steps=int(cond_steps),
-                                episode_indices=batch_episode_indices,
-                                late_start=int(horizon) // 2,
-                                late_end=int(horizon),
-                            )
+                    for metric, values in batch_frame_metrics.items():
+                        frame_episode_metric_arrays.setdefault(metric, []).append(
+                            np.asarray(values)
                         )
-            else:
-                pred_frames.append(rollout.detach().cpu().numpy().astype(np.float16))
-                gt_frames.append(video.detach().cpu().numpy().astype(np.float16))
+                    frame_episode_rows.extend(
+                        summarize_frame_metric_arrays_by_episode(
+                            batch_frame_metrics,
+                            horizon=int(horizon),
+                            cond_steps=int(cond_steps),
+                            episode_indices=batch_episode_indices,
+                            late_start=int(horizon) // 2,
+                            late_end=int(horizon),
+                        )
+                    )
+            if not args.unsupervised_only:
+                if supervised_frame_accumulator is None:
+                    pred_frames.append(
+                        rollout.detach().cpu().numpy().astype(np.float16)
+                    )
+                    gt_frames.append(
+                        video.detach().cpu().numpy().astype(np.float16)
+                    )
             pred_q_all_latent.append(q_latent)
             pred_q_all_px.append(q_px)
             if gt_xy is not None:
@@ -825,8 +1117,9 @@ def _collect_cell_rollout(
         "episode_indices": np.concatenate(episode_indices, axis=0),
     }
     if not args.unsupervised_only:
-        arrays["pred_frames"] = np.concatenate(pred_frames, axis=0)
-        arrays["gt_frames"] = np.concatenate(gt_frames, axis=0)
+        if supervised_frame_accumulator is None:
+            arrays["pred_frames"] = np.concatenate(pred_frames, axis=0)
+            arrays["gt_frames"] = np.concatenate(gt_frames, axis=0)
         arrays["gt_pos_px_xy"] = np.concatenate(gt_pos, axis=0)
         if posterior_q_all_px:
             arrays["posterior_q_all_latent_yx"] = np.concatenate(
@@ -838,25 +1131,65 @@ def _collect_cell_rollout(
                 axis=0,
             )
     precomputed = {}
+    if supervised_frame_accumulator is not None:
+        rows, summary, episode_metrics = supervised_frame_accumulator.finalize()
+        precomputed["supervised_frame_rows"] = rows
+        precomputed["supervised_frame_summary"] = summary
+        precomputed["supervised_frame_episode_metrics"] = episode_metrics
     if frame_unsupervised_accumulator is not None:
         rows, summary = frame_unsupervised_accumulator.finalize()
         precomputed["frame_unsupervised_rows"] = rows
         precomputed["frame_unsupervised_summary"] = summary
     if frame_episode_rows:
         precomputed["frame_episode_rows"] = frame_episode_rows
+    if frame_episode_metric_arrays:
+        precomputed["frame_episode_metric_arrays"] = {
+            metric: np.concatenate(chunks, axis=0)
+            for metric, chunks in frame_episode_metric_arrays.items()
+        }
     metadata = {
         "cell": cell,
         "run_dir": str(run_dir),
         "checkpoint": str(checkpoint_path),
-        "checkpoint_epoch": _checkpoint_epoch(checkpoint),
+        "checkpoint_epoch": loaded_checkpoint_epoch,
+        "checkpoint_reference_epoch": (
+            int(args.checkpoint_reference_epoch)
+            if args.checkpoint_reference_epoch is not None
+            else loaded_checkpoint_epoch
+        ),
+        "checkpoint_provenance": args.checkpoint_provenance,
         "split": args.split,
         "split_path": str(split_path),
+        "training_dataset_root": str(Path(config["root"]).expanduser().resolve()),
+        "evaluation_dataset_root": str(evaluation_dataset_root),
+        "dataset_manifest": (
+            str(args.dataset_manifest.expanduser().resolve())
+            if args.dataset_manifest is not None
+            else None
+        ),
         "num_episodes": int(arrays["pred_q_all_px_xy"].shape[0]),
+        "episode_ids_file": (
+            str(args.episode_ids_file.expanduser().resolve())
+            if args.episode_ids_file is not None
+            else None
+        ),
         "horizon": int(horizon),
         "available_horizon": int(available_horizon),
         "dataset_horizon": int(dataset_horizon),
         "unsupervised_only": bool(args.unsupervised_only),
+        "compute_unsupervised_frame_metrics": bool(
+            compute_frame_unsupervised
+        ),
+        "frame_unsupervised_expected_components": int(
+            frame_unsup_expected_components
+        ),
+        "frame_unsupervised_background_mode": str(
+            args.frame_unsup_background_mode
+        ),
         "rendered_frame_metrics": bool(render_frames),
+        "stream_supervised_frame_metrics": bool(
+            args.stream_supervised_frame_metrics
+        ),
         "cond_steps": int(cond_steps),
         "n_active": int(args.n_active),
         "n_kp_enc": int(config["n_kp_enc"]),
@@ -910,14 +1243,18 @@ def _compute_and_write_metrics(cell_dir, arrays, metadata, args, precomputed=Non
         from eval.metrics.slot_selection import best3_oracle_upper_bound
         from eval.metrics.supervised_state import compute_supervised_state_metrics
 
-        frame_rows, frame_summary = compute_frame_metrics(
-            arrays["pred_frames"].astype(np.float32),
-            arrays["gt_frames"].astype(np.float32),
-            cond_steps=metadata["cond_steps"],
-            device=args.device if torch.cuda.is_available() else "cpu",
-            metric_batch_size=args.metric_batch_size,
-            compute_perceptual=not args.skip_perceptual,
-        )
+        if "supervised_frame_rows" in precomputed:
+            frame_rows = precomputed["supervised_frame_rows"]
+            frame_summary = precomputed["supervised_frame_summary"]
+        else:
+            frame_rows, frame_summary = compute_frame_metrics(
+                arrays["pred_frames"].astype(np.float32),
+                arrays["gt_frames"].astype(np.float32),
+                cond_steps=metadata["cond_steps"],
+                device=args.device if torch.cuda.is_available() else "cpu",
+                metric_batch_size=args.metric_batch_size,
+                compute_perceptual=not args.skip_perceptual,
+            )
         state_rows, state_summary = compute_supervised_state_metrics(
             active_q,
             arrays["gt_pos_px_xy"],
@@ -927,6 +1264,43 @@ def _compute_and_write_metrics(cell_dir, arrays, metadata, args, precomputed=Non
             arrays["pred_q_all_px_xy"],
             arrays["gt_pos_px_xy"],
         )
+        if args.save_supervised_episode_metrics:
+            from eval.metrics.supervised_state import (
+                compute_supervised_state_episode_metrics,
+            )
+
+            episode_indices = np.asarray(
+                arrays.get(
+                    "episode_indices",
+                    np.arange(active_q.shape[0], dtype=np.int64),
+                ),
+                dtype=np.int64,
+            )
+            state_episode_metrics = compute_supervised_state_episode_metrics(
+                active_q,
+                arrays["gt_pos_px_xy"],
+                cond_steps=metadata["cond_steps"],
+            )
+            np.savez_compressed(
+                cell_dir / "supervised_state_episode_metrics.npz",
+                episode_indices=episode_indices,
+                **state_episode_metrics,
+            )
+            frame_episode_metrics = precomputed.get(
+                "supervised_frame_episode_metrics"
+            )
+            if frame_episode_metrics is None:
+                frame_episode_metrics = {
+                    "episode_indices": episode_indices,
+                    "mse": (
+                        (arrays["pred_frames"].astype(np.float32)
+                         - arrays["gt_frames"].astype(np.float32)) ** 2
+                    ).mean(axis=(2, 3, 4)),
+                }
+            np.savez_compressed(
+                cell_dir / "supervised_frame_episode_metrics.npz",
+                **frame_episode_metrics,
+            )
     slot_mode = metadata.get("slot_selection", {}).get("mode", "nms")
     direct_slot_ids = (
         list(range(int(metadata["n_kp_enc"])))
@@ -1016,6 +1390,27 @@ def _compute_and_write_metrics(cell_dir, arrays, metadata, args, precomputed=Non
             merged["cell"] = metadata["cell"]
             episode_rows.append(merged)
         _write_csv(cell_dir / "episode_diagnostics.csv", episode_rows)
+        frame_episode_metric_arrays = precomputed.get(
+            "frame_episode_metric_arrays",
+            {},
+        )
+        if frame_episode_metric_arrays:
+            frame_payload = {
+                "episode_indices": np.asarray(episode_indices, dtype=np.int64),
+            }
+            for metric, values in frame_episode_metric_arrays.items():
+                values = np.asarray(values)
+                if values.shape[0] != frame_payload["episode_indices"].shape[0]:
+                    raise ValueError(
+                        f"per-episode frame metric {metric!r} has shape "
+                        f"{values.shape}, expected first dimension "
+                        f"{frame_payload['episode_indices'].shape[0]}"
+                    )
+                frame_payload[metric] = values
+            np.savez_compressed(
+                cell_dir / "frame_unsupervised_episode_metrics.npz",
+                **frame_payload,
+            )
     _write_json(cell_dir / "slot_selection_summary.json", slot_summary)
 
     combined = {
@@ -1032,6 +1427,11 @@ def _compute_and_write_metrics(cell_dir, arrays, metadata, args, precomputed=Non
 
 def main():
     args = parse_args()
+    if args.stream_supervised_frame_metrics and args.save_perturbation_inputs:
+        raise ValueError(
+            "--stream-supervised-frame-metrics cannot be combined with "
+            "--save-perturbation-inputs because the latter exports decoded videos"
+        )
     repo_dir = args.repo_dir.resolve()
     sys.path.insert(0, str(repo_dir))
     os.chdir(str(repo_dir))
@@ -1070,6 +1470,7 @@ def main():
                 "min_selected_distance_px",
                 "conditioning_alpha_mass",
                 "episode_indices",
+                "gt_pos_px_xy",
             ]
             np.savez_compressed(
                 cell_dir / "rollout_lite_arrays.npz",
@@ -1110,7 +1511,19 @@ def main():
                 f"physics off-contact impulse={summary['physics_unsupervised']['off_contact_impulse_ratio']:.3f}"
             )
 
-    _write_json(args.output_dir / "all_rollout_eval_summaries.json", all_summaries)
+    if not args.skip_root_summary:
+        root_summary_path = args.output_dir / "all_rollout_eval_summaries.json"
+        if args.merge_root_summary and root_summary_path.is_file():
+            with root_summary_path.open() as handle:
+                existing_summaries = json.load(handle)
+            if not isinstance(existing_summaries, dict):
+                raise ValueError(
+                    f"Expected a JSON object in {root_summary_path}, "
+                    f"got {type(existing_summaries).__name__}"
+                )
+            existing_summaries.update(all_summaries)
+            all_summaries = existing_summaries
+        _write_json(root_summary_path, all_summaries)
     print(f"\nWrote evaluation outputs to: {args.output_dir}")
 
 

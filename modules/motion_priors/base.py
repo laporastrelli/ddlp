@@ -94,9 +94,52 @@ class PositionMotionPrior(nn.Module):
         content=None,
         environment_tokens=None,
         deterministic=True,
+        intervention=None,
     ):
         q_out = q
-        for _ in range(int(steps)):
+        intervention_step = None
+        intervention_target = None
+        intervention_scale = None
+        if intervention is not None:
+            intervention_step = int(intervention.get("step", 0))
+            intervention_scale = float(intervention["residual_scale"])
+            intervention_target = intervention["posterior_target"]
+            if intervention_step < 0 or intervention_step >= int(steps):
+                raise ValueError(
+                    "Position intervention step must lie within the sampled "
+                    f"horizon; got step={intervention_step}, steps={steps}"
+                )
+            if not 0.0 <= intervention_scale <= 1.0:
+                raise ValueError(
+                    "Position intervention residual_scale must be in [0,1]; "
+                    f"got {intervention_scale}"
+                )
+            if intervention_target.ndim == 3:
+                intervention_target = intervention_target[:, None]
+            expected_tail = (q.shape[0], q.shape[2], q.shape[3])
+            if (
+                intervention_target.ndim != 4
+                or intervention_target.shape[0] != expected_tail[0]
+                or tuple(intervention_target.shape[2:]) != expected_tail[1:]
+            ):
+                raise ValueError(
+                    "Position intervention posterior_target must have shape "
+                    f"[{expected_tail[0]},T,{expected_tail[1]},"
+                    f"{expected_tail[2]}], got "
+                    f"{tuple(intervention_target.shape)}"
+                )
+            intervention_steps = int(intervention_target.shape[1])
+            if intervention_step + intervention_steps > int(steps):
+                raise ValueError(
+                    "Position intervention schedule extends beyond the sampled "
+                    f"horizon; start={intervention_step}, "
+                    f"targets={intervention_steps}, steps={steps}"
+                )
+            intervention_target = intervention_target.to(
+                device=q.device,
+                dtype=q.dtype,
+            )
+        for step in range(int(steps)):
             context = q_out[:, -self.block_size :]
             prior = self(
                 context,
@@ -111,5 +154,20 @@ class PositionMotionPrior(nn.Module):
                 if deterministic
                 else reparameterize(mu_next, logvar_next)
             )
+            intervention_index = (
+                None
+                if intervention is None
+                else step - intervention_step
+            )
+            if (
+                intervention_index is not None
+                and 0 <= intervention_index < intervention_steps
+            ):
+                target = intervention_target[
+                    :, intervention_index : intervention_index + 1
+                ]
+                q_next = target + intervention_scale * (
+                    q_next - target
+                )
             q_out = torch.cat([q_out, q_next], dim=1)
         return q_out

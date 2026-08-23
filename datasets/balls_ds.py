@@ -19,6 +19,7 @@ class Balls(Dataset):
         train_window_mode="sliding",
         train_window_stride=1,
         train_max_frames=None,
+        return_physics_metadata=False,
     ):
         """
         Args:
@@ -48,6 +49,7 @@ class Balls(Dataset):
                 f"Unknown train_window_mode: {train_window_mode}"
             )
         self.train_window_stride = int(train_window_stride)
+        self.return_physics_metadata = bool(return_physics_metadata)
         if self.train_window_stride <= 0:
             raise ValueError(
                 "train_window_stride must be a positive integer, "
@@ -55,6 +57,17 @@ class Balls(Dataset):
             )
         with h5py.File(self.file, "r") as f:
             detected_ep_len = int(f["imgs"].shape[1])
+            if self.return_physics_metadata:
+                required = {
+                    "object_collision_by_transition",
+                    "wall_bounce_by_transition",
+                }
+                missing = sorted(required.difference(f.keys()))
+                if missing:
+                    raise ValueError(
+                        "Physics metadata was requested, but the HDF5 file "
+                        f"is missing {missing}: {self.file}"
+                    )
         self.ep_len = detected_ep_len if ep_len is None else int(ep_len)
         if self.ep_len != detected_ep_len:
             raise ValueError(
@@ -118,6 +131,8 @@ class Balls(Dataset):
                 id = self.ids[ep][offset:end]
                 in_camera = self.in_camera[ep][offset:end]
             else:
+                ep = index
+                offset = 0
                 img = self.imgs[index]
                 pos = self.positions[index]
                 size = self.sizes[index]
@@ -129,10 +144,31 @@ class Balls(Dataset):
                 id = id[: self.sample_length]
                 in_camera = in_camera[: self.sample_length]
 
+            physics_metadata = None
+            if self.return_physics_metadata:
+                transition_slice = slice(offset, offset + self.sample_length - 1)
+                physics_metadata = {
+                    "episode_index": np.int64(ep),
+                    "window_offset": np.int64(offset),
+                    "object_collision_by_transition": np.asarray(
+                        f["object_collision_by_transition"][
+                            ep, transition_slice
+                        ],
+                        dtype=np.bool_,
+                    ),
+                    "wall_bounce_by_transition": np.asarray(
+                        f["wall_bounce_by_transition"][ep, transition_slice],
+                        dtype=np.bool_,
+                    ),
+                }
+
         img = torch.from_numpy(img).permute(0, 3, 1, 2)
         img = img.float() / 255.0
 
-        return img, pos, size, id, in_camera
+        result = (img, pos, size, id, in_camera)
+        if physics_metadata is not None:
+            return (*result, physics_metadata)
+        return result
 
     def __len__(self):
         with h5py.File(self.file, 'r') as f:

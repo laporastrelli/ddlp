@@ -10,6 +10,8 @@ def _tiny_model(
     residual_init=0.0,
     content_mode="framewise_debug",
     background_mode="framewise_debug",
+    num_static_frames=2,
+    position_prior_type=None,
 ):
     return ObjectDynamicsDLP(
         cdim=3,
@@ -24,6 +26,7 @@ def _tiny_model(
         bg_learned_feature_dim=3,
         anchor_s=0.25,
         timestep_horizon=3,
+        num_static_frames=num_static_frames,
         pint_layers=1,
         pint_heads=1,
         pint_dim=16,
@@ -44,6 +47,7 @@ def _tiny_model(
         proposal_scale_head_init=0.20,
         proposal_scale_residual_init=residual_init,
         dynamics_environment_enabled=False,
+        position_prior_type=position_prior_type,
     )
 
 
@@ -161,6 +165,212 @@ def test_decode_helpers_preserve_only_framewise_attribute_variation():
     assert torch.equal(frame_bg, backgrounds)
     assert frame_bg_static is None
     assert fixed_bg.view(batch_size, steps, 3).var(dim=1).sum() == 0
+
+
+def test_static_scale_resolver_reuses_decode_scale_and_configured_burnin():
+    static_model = _tiny_model(
+        "burnin_mean",
+        num_static_frames=2,
+    )
+    framewise_model = _tiny_model(
+        "framewise_debug",
+        num_static_frames=2,
+    )
+    batch_size, steps, slots = 1, 3, 2
+    scales = torch.arange(12.0).view(
+        batch_size * steps, slots, 2
+    )
+
+    static_decode, static = static_model._build_decode_scales(
+        scales,
+        scales,
+        batch_size,
+        steps,
+        static_model.num_static_frames,
+    )
+    resolved_static = static_model._resolve_static_scale_for_prior(
+        static_decode,
+        static,
+        batch_size,
+        steps,
+        static_model.num_static_frames,
+    )
+    assert resolved_static is static
+    assert torch.equal(
+        static_decode.view(batch_size, steps, slots, 2),
+        static[:, None].expand(-1, steps, -1, -1),
+    )
+
+    framewise_decode, framewise_static = (
+        framewise_model._build_decode_scales(
+            scales,
+            scales,
+            batch_size,
+            steps,
+            framewise_model.num_static_frames,
+        )
+    )
+    resolved_framewise = (
+        framewise_model._resolve_static_scale_for_prior(
+            framewise_decode,
+            framewise_static,
+            batch_size,
+            steps,
+            framewise_model.num_static_frames,
+        )
+    )
+    expected = scales.view(
+        batch_size, steps, slots, 2
+    )[:, :2].mean(dim=1)
+    assert torch.equal(resolved_framewise, expected)
+
+
+def test_object_dynamics_wires_static_scale_into_scale_conditioned_prior():
+    torch.manual_seed(31)
+    model = _tiny_model(
+        "proposal_local_head",
+        content_mode="burnin_mean",
+        background_mode="burnin_mean",
+        num_static_frames=2,
+        position_prior_type="scale_conditioned_native_delta",
+    )
+    video = torch.rand(1, 3, 3, 32, 32)
+    output = model(
+        video,
+        deterministic=True,
+        use_tracking_encoder=False,
+        run_dynamics=True,
+    )
+    assert model.position_prior_type == "scale_conditioned_native_delta"
+    assert model.position_dyn_module.scale_min == 0.1
+    assert model.position_dyn_module.scale_max == 0.35
+    assert output["z_scale_static"].shape == (1, 2, 2)
+    assert output["mu_dyn"].shape == (1, 2, 2, 2)
+    expected_scale = model._scale_norm_from_logits(
+        output["z_scale_static"]
+    )
+    assert torch.allclose(
+        output["dynamics_diagnostics"]["scale_norm"],
+        expected_scale,
+    )
+
+
+def test_object_dynamics_wires_burnin_content_into_scale_content_prior():
+    torch.manual_seed(35)
+    model = _tiny_model(
+        "proposal_local_head",
+        content_mode="burnin_mean",
+        background_mode="burnin_mean",
+        num_static_frames=2,
+        position_prior_type="scale_content_conditioned_native_delta",
+    )
+    video = torch.rand(1, 3, 3, 32, 32)
+    output = model(
+        video,
+        deterministic=True,
+        use_tracking_encoder=False,
+        run_dynamics=True,
+    )
+    expected_content = output["mu_features"].view(
+        1, 3, 2, 3
+    )[:, :2].mean(dim=1)
+    assert (
+        model.position_prior_type
+        == "scale_content_conditioned_native_delta"
+    )
+    assert output["mu_dyn"].shape == (1, 2, 2, 2)
+    assert torch.equal(
+        output["dynamics_diagnostics"]["content_static"],
+        expected_content,
+    )
+
+
+def test_object_dynamics_wires_static_attributes_into_pair_bias_priors():
+    video = torch.rand(1, 3, 3, 32, 32)
+    for prior_type, expects_content in (
+        ("scale_pair_bias_native_delta", False),
+        ("scale_content_pair_bias_native_delta", True),
+    ):
+        torch.manual_seed(36)
+        model = _tiny_model(
+            "proposal_local_head",
+            content_mode="burnin_mean",
+            background_mode="burnin_mean",
+            num_static_frames=2,
+            position_prior_type=prior_type,
+        )
+        output = model(
+            video,
+            deterministic=True,
+            use_tracking_encoder=False,
+            run_dynamics=True,
+        )
+        diagnostics = output["dynamics_diagnostics"]
+        assert model.position_prior_type == prior_type
+        assert output["mu_dyn"].shape == (1, 2, 2, 2)
+        assert diagnostics["pair_attention_bias"].shape == (
+            1,
+            1,
+            2,
+            2,
+        )
+        # The adapter starts as an exact q-only prior.
+        assert torch.count_nonzero(
+            diagnostics["pair_attention_bias"]
+        ) == 0
+        assert (
+            "content_static" in diagnostics
+        ) is expects_content
+
+
+def test_scale_conditioned_rollout_reuses_static_scale_for_future_decode():
+    torch.manual_seed(37)
+    model = _tiny_model(
+        "proposal_local_head",
+        content_mode="burnin_mean",
+        background_mode="burnin_mean",
+        num_static_frames=2,
+        position_prior_type="scale_conditioned_native_delta",
+    ).eval()
+    video = torch.rand(1, 3, 3, 32, 32)
+    prediction, latents = model.sample(
+        video,
+        cond_steps=2,
+        num_steps=1,
+        deterministic=True,
+        return_z=True,
+    )
+    assert prediction.shape == video.shape
+    assert latents["z_scale"].shape == (1, 3, 2, 2)
+    assert (
+        latents["z_scale"].var(dim=1, unbiased=False).max()
+        == 0
+    )
+
+
+def test_scale_content_rollout_accepts_static_content_conditioning():
+    torch.manual_seed(39)
+    model = _tiny_model(
+        "proposal_local_head",
+        content_mode="burnin_mean",
+        background_mode="burnin_mean",
+        num_static_frames=2,
+        position_prior_type="scale_content_conditioned_native_delta",
+    ).eval()
+    video = torch.rand(1, 3, 3, 32, 32)
+    prediction, latents = model.sample(
+        video,
+        cond_steps=2,
+        num_steps=1,
+        deterministic=True,
+        return_z=True,
+    )
+    assert prediction.shape == video.shape
+    assert latents["z_features"].shape == (1, 3, 2, 3)
+    assert torch.equal(
+        latents["z_features"][:, -1],
+        latents["z_features"][:, :2].mean(dim=1),
+    )
 
 
 def test_context_diagnostics_report_ignored_framewise_context():

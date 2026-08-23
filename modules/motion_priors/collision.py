@@ -147,9 +147,17 @@ class ObjectInteractionTransformer(nn.Module):
         dropout=0.0,
         content_dim=0,
         content_embed_dim=16,
+        use_velocity_features=True,
+        use_scale_features=True,
+        use_content_features=True,
     ):
         super().__init__()
-        self.content_dim = int(content_dim)
+        self.use_velocity_features = bool(use_velocity_features)
+        self.use_scale_features = bool(use_scale_features)
+        self.use_content_features = bool(use_content_features)
+        self.content_dim = (
+            int(content_dim) if self.use_content_features else 0
+        )
         self.content_embed_dim = (
             int(content_embed_dim) if self.content_dim > 0 else 0
         )
@@ -161,9 +169,15 @@ class ObjectInteractionTransformer(nn.Module):
             if self.content_dim > 0
             else None
         )
-        # r (2), distance, u (2), radial velocity, R_i, R_j.
+        pair_input_dim = 3  # relative position (2) and distance (1).
+        if self.use_velocity_features:
+            pair_input_dim += 3  # relative velocity (2) and radial velocity.
+        if self.use_scale_features:
+            pair_input_dim += 2  # R_i and R_j.
+        pair_input_dim += 2 * self.content_embed_dim
+        self.pair_input_dim = pair_input_dim
         self.pair_encoder = PairFeatureEncoder(
-            8 + 2 * self.content_embed_dim, edge_dim
+            self.pair_input_dim, edge_dim
         )
         self.edge_to_node = nn.Sequential(
             nn.Linear(edge_dim, hidden_dim),
@@ -197,35 +211,47 @@ class ObjectInteractionTransformer(nn.Module):
         nn.init.zeros_(self.velocity_message[-1].weight)
         nn.init.zeros_(self.velocity_message[-1].bias)
 
-    def forward(self, position, velocity, radius, content=None):
+    def forward(
+        self,
+        position,
+        velocity=None,
+        radius=None,
+        content=None,
+    ):
         batch, time, particles = position.shape[:3]
+        if self.use_velocity_features and velocity is None:
+            raise ValueError(
+                "velocity is required when collision velocity features "
+                "are enabled"
+            )
+        if self.use_scale_features and radius is None:
+            raise ValueError(
+                "radius is required when collision scale features are enabled"
+            )
         q_i = position.unsqueeze(3)
         q_j = position.unsqueeze(2)
-        v_i = velocity.unsqueeze(3)
-        v_j = velocity.unsqueeze(2)
         relative_position = q_j - q_i
-        relative_velocity = v_j - v_i
         distance = relative_position.square().sum(-1, keepdim=True).add(
             1e-8
         ).sqrt()
-        radial_velocity = (
-            relative_velocity * relative_position / distance
-        ).sum(-1, keepdim=True)
-        radius_time = radius[:, None].expand(-1, time, -1, -1)
-        radius_i = radius_time.unsqueeze(3).expand(
-            -1, -1, -1, particles, -1
-        )
-        radius_j = radius_time.unsqueeze(2).expand(
-            -1, -1, particles, -1, -1
-        )
-        raw_features = [
-            relative_position,
-            distance,
-            relative_velocity,
-            radial_velocity,
-            radius_i,
-            radius_j,
-        ]
+        raw_features = [relative_position, distance]
+        if self.use_velocity_features:
+            v_i = velocity.unsqueeze(3)
+            v_j = velocity.unsqueeze(2)
+            relative_velocity = v_j - v_i
+            radial_velocity = (
+                relative_velocity * relative_position / distance
+            ).sum(-1, keepdim=True)
+            raw_features.extend([relative_velocity, radial_velocity])
+        if self.use_scale_features:
+            radius_time = radius[:, None].expand(-1, time, -1, -1)
+            radius_i = radius_time.unsqueeze(3).expand(
+                -1, -1, -1, particles, -1
+            )
+            radius_j = radius_time.unsqueeze(2).expand(
+                -1, -1, particles, -1, -1
+            )
+            raw_features.extend([radius_i, radius_j])
         if self.content_projection is not None:
             if content is None:
                 content = torch.zeros(
@@ -322,6 +348,10 @@ class FreeCollisionPositionPrior(PositionMotionPrior):
         collision_bounded_residual_eta_min_px=0.0,
         collision_bounded_residual_eta_max_px=3.0,
         collision_bounded_residual_eta_init_px=1.0,
+        collision_use_scale_features=True,
+        collision_use_content_features=True,
+        collision_use_velocity_features=True,
+        max_delta=1.0,
     ):
         super().__init__(
             block_size=block_size, image_size=image_size, dt=dt
@@ -332,11 +362,23 @@ class FreeCollisionPositionPrior(PositionMotionPrior):
         if self.collision_transition_mode not in {
             "velocity_increment",
             "bounded_residual",
+            "position_delta",
         }:
             raise ValueError(
                 "collision_transition_mode must be 'velocity_increment' "
-                f"or 'bounded_residual', got {collision_transition_mode!r}"
+                ", 'bounded_residual', or 'position_delta', got "
+                f"{collision_transition_mode!r}"
             )
+        self.collision_use_scale_features = bool(
+            collision_use_scale_features
+        )
+        self.collision_use_content_features = bool(
+            collision_use_content_features
+        )
+        self.collision_use_velocity_features = bool(
+            collision_use_velocity_features
+        )
+        self.max_delta = float(max_delta)
         self.velocity_smoother = build_velocity_smoother(
             velocity_smoother_type,
             mode=velocity_smoother_mode,
@@ -356,6 +398,9 @@ class FreeCollisionPositionPrior(PositionMotionPrior):
             dropout=dropout,
             content_dim=content_dim,
             content_embed_dim=content_embed_dim,
+            use_velocity_features=self.collision_use_velocity_features,
+            use_scale_features=self.collision_use_scale_features,
+            use_content_features=self.collision_use_content_features,
         )
         self.bounded_residual_transition = None
         if self.collision_transition_mode == "bounded_residual":
@@ -367,9 +412,13 @@ class FreeCollisionPositionPrior(PositionMotionPrior):
                 eta_max_px=collision_bounded_residual_eta_max_px,
                 eta_init_px=collision_bounded_residual_eta_init_px,
             )
-        self.geometry_adapter = StaticGeometryAdapter(
-            image_size=image_size,
-            fixed_scale_value=fixed_scale_value,
+        self.geometry_adapter = (
+            StaticGeometryAdapter(
+                image_size=image_size,
+                fixed_scale_value=fixed_scale_value,
+            )
+            if self.collision_use_scale_features
+            else None
         )
         self.environment_enabled = bool(environment_enabled)
         if self.environment_enabled:
@@ -384,6 +433,10 @@ class FreeCollisionPositionPrior(PositionMotionPrior):
                 environment_dim=hidden_dim,
                 hidden_dim=hidden_dim,
                 n_head=n_head,
+                use_velocity_features=(
+                    self.collision_use_velocity_features
+                ),
+                use_scale_features=self.collision_use_scale_features,
             )
         else:
             self.environment_encoder = None
@@ -417,49 +470,68 @@ class FreeCollisionPositionPrior(PositionMotionPrior):
         pixel_position = normalized_to_pixel_coordinates(
             q_history, self.image_size
         )
-        raw_velocity = finite_difference_velocity(pixel_position, self.dt)
-        velocity, smoother_diagnostics = self.velocity_smoother(
-            pixel_position,
-            raw_velocity_px=raw_velocity,
-        )
-        radius = self.geometry_adapter(
-            scale,
-            batch_size=batch,
-            n_particles=particles,
-            device=q_history.device,
-            dtype=q_history.dtype,
-        )
-        object_output = self.object_interactor(
-            pixel_position, velocity, radius, content=content
-        )
-        delta_velocity_object = object_output["delta_velocity"]
-        if self.environment_interactor is None or environment_tokens is None:
-            delta_velocity_environment = torch.zeros_like(
-                delta_velocity_object
+        transition_uses_velocity = self.collision_transition_mode in {
+            "velocity_increment",
+            "bounded_residual",
+        }
+        if self.collision_use_velocity_features or transition_uses_velocity:
+            raw_velocity = finite_difference_velocity(
+                pixel_position, self.dt
+            )
+            velocity, smoother_diagnostics = self.velocity_smoother(
+                pixel_position,
+                raw_velocity_px=raw_velocity,
             )
         else:
-            delta_velocity_environment = self.environment_interactor(
+            velocity = None
+            smoother_diagnostics = {}
+        radius = None
+        if self.geometry_adapter is not None:
+            radius = self.geometry_adapter(
+                scale,
+                batch_size=batch,
+                n_particles=particles,
+                device=q_history.device,
+                dtype=q_history.dtype,
+            )
+        prior_content = (
+            content if self.collision_use_content_features else None
+        )
+        object_output = self.object_interactor(
+            pixel_position,
+            velocity if self.collision_use_velocity_features else None,
+            radius,
+            content=prior_content,
+        )
+        raw_motion_object = object_output["delta_velocity"]
+        if self.environment_interactor is None or environment_tokens is None:
+            raw_motion_environment = torch.zeros_like(
+                raw_motion_object
+            )
+        else:
+            raw_motion_environment = self.environment_interactor(
                 object_output["hidden"],
                 pixel_position,
-                velocity,
+                velocity if self.collision_use_velocity_features else None,
                 radius,
                 environment_tokens,
             )
-        delta_velocity = (
-            delta_velocity_object + delta_velocity_environment
-        )
+        raw_motion = raw_motion_object + raw_motion_environment
+        transition_mode_id = {
+            "velocity_increment": 0.0,
+            "bounded_residual": 1.0,
+            "position_delta": 2.0,
+        }[self.collision_transition_mode]
         transition_diagnostics = {
             "collision_transition_mode": q_history.new_tensor(
-                1.0
-                if self.collision_transition_mode == "bounded_residual"
-                else 0.0
+                transition_mode_id
             )
         }
         if self.collision_transition_mode == "velocity_increment":
             position_next, velocity_next = integrate_velocity_increment(
-                pixel_position, velocity, delta_velocity, self.dt
+                pixel_position, velocity, raw_motion, self.dt
             )
-        else:
+        elif self.collision_transition_mode == "bounded_residual":
             (
                 position_next,
                 velocity_next,
@@ -467,28 +539,62 @@ class FreeCollisionPositionPrior(PositionMotionPrior):
             ) = self.bounded_residual_transition(
                 pixel_position,
                 velocity,
-                delta_velocity,
+                raw_motion,
                 object_output["hidden"],
                 dt=self.dt,
             )
             transition_diagnostics.update(transition_diagnostics_extra)
-        mu_q = pixel_to_normalized_coordinates(
-            position_next, self.image_size
-        )
+        else:
+            delta_q = self.max_delta * torch.tanh(raw_motion)
+            mu_q = q_history + delta_q
+            position_next = normalized_to_pixel_coordinates(
+                mu_q, self.image_size
+            )
+            velocity_next = (
+                position_next - pixel_position
+            ) / float(self.dt)
+            transition_diagnostics.update(
+                {
+                    "delta_q": delta_q,
+                    "delta_q_object_raw": raw_motion_object,
+                    "delta_q_environment_raw": raw_motion_environment,
+                }
+            )
+        if self.collision_transition_mode != "position_delta":
+            mu_q = pixel_to_normalized_coordinates(
+                position_next, self.image_size
+            )
         logvar_q = self.position_distribution(object_output["hidden"])
+        motion_diagnostics = {}
+        if self.collision_transition_mode == "position_delta":
+            motion_diagnostics.update(
+                {
+                    "pair_delta_q_raw": object_output[
+                        "pair_delta_velocity"
+                    ],
+                }
+            )
+        else:
+            motion_diagnostics.update(
+                {
+                    "delta_velocity_object_px": raw_motion_object,
+                    "delta_velocity_environment_px": (
+                        raw_motion_environment
+                    ),
+                    "delta_velocity_px": raw_motion,
+                    "pair_delta_velocity_px": object_output[
+                        "pair_delta_velocity"
+                    ],
+                }
+            )
         output = MotionPriorOutput(
             mu_q=mu_q,
             logvar_q=logvar_q,
             velocity=velocity_next,
             diagnostics={
                 **smoother_diagnostics,
-                "delta_velocity_object_px": delta_velocity_object,
-                "delta_velocity_environment_px": delta_velocity_environment,
-                "delta_velocity_px": delta_velocity,
+                **motion_diagnostics,
                 **transition_diagnostics,
-                "pair_delta_velocity_px": object_output[
-                    "pair_delta_velocity"
-                ],
                 "interaction_gate": object_output["contact_gate"],
                 "attention_gate": object_output["attention_gate"],
                 "position_bound_violation": torch.relu(
