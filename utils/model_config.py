@@ -366,4 +366,8 @@ def object_dynamics_model_kwargs(config):
         ),
     }
     kwargs.update(stage6_position_model_kwargs(config))
+    if "attribute_dynamics_history_length" in config:
+        kwargs["attribute_dynamics_history_length"] = config[
+            "attribute_dynamics_history_length"
+        ]
     return kwargs

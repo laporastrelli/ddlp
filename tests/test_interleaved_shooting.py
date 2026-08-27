@@ -9,6 +9,7 @@ from experiments.generate_sparse_ms_configs import (
     _training_config,
 )
 from models import ObjectDynamicsDLP
+from utils.loss_functions import calc_reconstruction_loss
 from utils.interleaved_shooting import (
     A_SHOOTING_FIELDS,
     G_POSITION_SHOOTING_FIELDS,
@@ -175,7 +176,7 @@ def test_native_control_uses_same_42_frame_budget_without_shooting_keys():
     assert not any(key.startswith("shooting_") for key in config)
 
 
-def _tiny_model(position_prior_type):
+def _tiny_model(position_prior_type, attribute_prior_type="static_broadcast"):
     factorized = position_prior_type != "legacy"
     return ObjectDynamicsDLP(
         cdim=3,
@@ -212,6 +213,7 @@ def _tiny_model(position_prior_type):
         position_prior_type=(
             "position_only_native_delta" if factorized else None
         ),
+        attribute_prior_type=attribute_prior_type,
     )
 
 
@@ -278,4 +280,149 @@ def test_tiny_model_sparse_forward_and_backward(
         parameter.grad is not None
         for parameter in model.get_parameters()
         if parameter.requires_grad
+    )
+
+
+def test_legacy_elbo_matches_partition_mean_objective():
+    torch.manual_seed(17)
+    model = _tiny_model("legacy").eval()
+    video = torch.rand(1, 4, 3, 32, 32)
+
+    with torch.no_grad():
+        output = model(
+            video,
+            deterministic=True,
+            forward_dyn=True,
+            num_static_frames=2,
+        )
+        common = {
+            "warmup": False,
+            "beta_kl": 0.1,
+            "beta_dyn": 0.2,
+            "beta_rec": 1.0,
+            "kl_balance": 0.001,
+            "recon_loss_type": "mse",
+            "beta_dyn_rec": 1.0,
+            "num_static": 2,
+            "noisy": False,
+        }
+        losses = model.calc_elbo(
+            video,
+            output,
+            dynamic_discount=torch.ones(2),
+            **common,
+        )
+        doubled_discount_losses = model.calc_elbo(
+            video,
+            output,
+            dynamic_discount=torch.full((2,), 2.0),
+            **common,
+        )
+
+    rec_per_frame = calc_reconstruction_loss(
+        video.flatten(0, 1),
+        output["rec"],
+        loss_type="mse",
+        reduction="none",
+    ).view(1, 4)
+    assert torch.allclose(losses["loss_rec"], rec_per_frame.mean())
+    assert torch.allclose(
+        losses["kl_dyn"],
+        doubled_discount_losses["kl_dyn"],
+        atol=1e-5,
+        rtol=1e-5,
+    )
+    expected = (
+        common["beta_rec"] * losses["loss_rec"]
+        + common["beta_kl"] * losses["kl"]
+        + common["beta_dyn"] * losses["kl_dyn"]
+        + losses["loss_proposal"]
+    )
+    assert torch.allclose(losses["loss"], expected, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "attribute_prior_type,expected_static_frames",
+    [
+        ("static_broadcast", 4),
+        ("all_native", 2),
+    ],
+)
+def test_factorized_elbo_preserves_g_and_partition_scales_b(
+    attribute_prior_type, expected_static_frames
+):
+    torch.manual_seed(23)
+    model = _tiny_model(
+        "position_only_native_delta",
+        attribute_prior_type=attribute_prior_type,
+    ).eval()
+    video = torch.rand(1, 4, 3, 32, 32)
+    static_frame_counts = []
+    original_calc_elbo_static = model.calc_elbo_static
+
+    def recording_calc_elbo_static(x, model_output, *args, **kwargs):
+        static_frame_counts.append(x.shape[1])
+        return original_calc_elbo_static(
+            x, model_output, *args, **kwargs
+        )
+
+    model.calc_elbo_static = recording_calc_elbo_static
+    discount = torch.tensor([1.0, 0.25])
+    beta_dyn_rec = 0.25
+    common = {
+        "warmup": False,
+        "beta_kl": 0.1,
+        "beta_dyn": 0.2,
+        "beta_rec": 1.0,
+        "kl_balance": 0.001,
+        "recon_loss_type": "mse",
+        "beta_dyn_rec": beta_dyn_rec,
+        "num_static": 2,
+        "noisy": False,
+    }
+
+    with torch.no_grad():
+        output = model(
+            video,
+            deterministic=True,
+            forward_dyn=True,
+            num_static_frames=2,
+        )
+        losses = model.calc_elbo(
+            video,
+            output,
+            dynamic_discount=discount,
+            **common,
+        )
+
+    rec_per_frame = calc_reconstruction_loss(
+        video.flatten(0, 1),
+        output["rec"],
+        loss_type="mse",
+        reduction="none",
+    ).view(1, 4)
+    if attribute_prior_type == "all_native":
+        expected_rec = (
+            rec_per_frame[0, :2].sum()
+            + beta_dyn_rec
+            * (
+                rec_per_frame[0, 2] * discount[0]
+                + rec_per_frame[0, 3] * discount[1]
+            )
+        ) / 4.0
+    else:
+        expected_rec = rec_per_frame.mean()
+
+    assert static_frame_counts == [expected_static_frames]
+    assert torch.allclose(
+        losses["loss_rec"], expected_rec, atol=1e-6, rtol=1e-6
+    )
+    expected_total = (
+        common["beta_rec"] * losses["loss_rec"]
+        + common["beta_kl"] * losses["kl"]
+        + common["beta_dyn"] * losses["kl_dyn"]
+        + losses["loss_proposal"]
+    )
+    assert torch.allclose(
+        losses["loss"], expected_total, atol=1e-5, rtol=1e-5
     )

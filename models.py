@@ -1880,7 +1880,8 @@ class ObjectDynamicsDLP(nn.Module):
                  collision_use_content_features=True,
                  collision_use_velocity_features=True,
                  position_bound_loss_weight=0.0,
-                 attribute_prior_type="static_broadcast"):
+                 attribute_prior_type="static_broadcast",
+                 attribute_dynamics_history_length=None):
         super(ObjectDynamicsDLP, self).__init__()
         """
         cdim: channels of the input image (3...)
@@ -2082,6 +2083,19 @@ class ObjectDynamicsDLP(nn.Module):
         self.attribute_prior_type = normalize_attribute_prior_type(
             attribute_prior_type
         )
+        self.attribute_dynamics_history_length = (
+            int(timestep_horizon)
+            if attribute_dynamics_history_length is None
+            else int(attribute_dynamics_history_length)
+        )
+        if self.attribute_dynamics_history_length not in {
+            1,
+            int(timestep_horizon),
+        }:
+            raise ValueError(
+                "attribute_dynamics_history_length must be 1 or "
+                f"timestep_horizon={timestep_horizon}"
+            )
         self.dynamics_temporal_relative_bias = bool(
             dynamics_temporal_relative_bias
         )
@@ -2307,6 +2321,7 @@ class ObjectDynamicsDLP(nn.Module):
                 mode=self.attribute_prior_type,
                 n_head=self.pint_heads,
                 n_layer=self.pint_layers,
+                history_length=self.attribute_dynamics_history_length,
                 block_size=timestep_horizon,
                 dropout=dropout,
                 positional_bias=True,
@@ -3194,6 +3209,10 @@ class ObjectDynamicsDLP(nn.Module):
         log_str += f'correlation maps for tracking: {self.fg_module.use_correlation_heatmaps}\n'
         # dynamic module
         log_str += f'dynamics prior type: {self.dynamics_prior_type}\n'
+        log_str += (
+            'attribute dynamics history length: '
+            f'{self.attribute_dynamics_history_length}\n'
+        )
         log_str += f'attribute prior type: {self.attribute_prior_type}\n'
         if self.uses_factorized_position_prior:
             if hasattr(self.position_dyn_module, "temporal_relative_bias"):
@@ -3454,6 +3473,16 @@ class ObjectDynamicsDLP(nn.Module):
 
     def decode_all(self, z, z_features, z_bg, obj_on, z_depth=None, noisy=False, z_scale=None):
         # a wrapper function to convert latent particles to an RGB image
+        # Disabled rendering attributes are structural constants. Enforce
+        # this at the decoder boundary as a final rollout guard.
+        if not self.use_transparency:
+            obj_on = torch.ones_like(obj_on)
+        if not self.use_depth:
+            z_depth = (
+                torch.zeros_like(z_depth)
+                if z_depth is not None
+                else z.new_zeros(*z.shape[:-1], 1)
+            )
         # foreground
         recenter_bg = self._recenter_background_reference(z.shape[0], z.device, z.dtype)
         fg_dict = self.fg_module.decode_all(
@@ -3704,6 +3733,11 @@ class ObjectDynamicsDLP(nn.Module):
                 steps=num_steps, deterministic=deterministic
             )
             z_dyn, z_scale_dyn, z_obj_on_dyn, z_depth_dyn, z_features_dyn, z_bg_features_dyn = dyn_out
+        # Keep returned latent rollouts canonical even when decode=False.
+        if not self.use_transparency:
+            z_obj_on_dyn = torch.ones_like(z_obj_on_dyn)
+        if not self.use_depth:
+            z_depth_dyn = torch.zeros_like(z_depth_dyn)
         if return_z:
             z_ids = 1 + torch.arange(z_dyn.shape[2], device=z_dyn.device)  # num_particles, ids start from 1
             z_ids = z_ids[None, None, :].repeat(z_dyn.shape[0], z_dyn.shape[1], 1)  # [bs, T, n_particles]
@@ -4496,12 +4530,15 @@ class ObjectDynamicsDLP(nn.Module):
                     mu_bg_features_dyn = None
                     logvar_bg_features_dyn = None
                 else:
+                    # Evaluate p(a_t | m_t, z_<t): attributes end at t - 1,
+                    # while position uses the inferred contemporaneous m_t.
+                    # Rollout analogously uses the motion-prior sample m_t.
                     q_attr = (z_base + mu_offset).view(
                         batch_size,
                         timestep_horizon,
                         self.n_kp_enc,
                         2,
-                    )[:, :-1]
+                    )[:, 1:]
                     scale_attr = z_scale_decode.view(
                         batch_size,
                         timestep_horizon,
@@ -4728,6 +4765,7 @@ class ObjectDynamicsDLP(nn.Module):
         model_output,
         *,
         beta_dyn,
+        beta_dyn_rec,
         beta_rec,
         beta_kl,
         kl_balance,
@@ -4759,9 +4797,9 @@ class ObjectDynamicsDLP(nn.Module):
             rec_per_frame = calc_reconstruction_loss(
                 x_flat, rec_x, loss_type="mse", reduction="none"
             )
-        loss_rec = rec_per_frame.view(
+        rec_per_frame = rec_per_frame.view(
             batch_size, sequence_length, -1
-        ).sum(dim=-1).mean()
+        ).sum(dim=-1)
 
         mu_q = model_output["mu_q"].view(
             batch_size, sequence_length, self.n_kp_enc, 2
@@ -4801,6 +4839,17 @@ class ObjectDynamicsDLP(nn.Module):
                 raise ValueError(
                     f"Expected {future_steps} dynamics discounts, got {discount.numel()}"
                 )
+        if self.attribute_dyn_module is not None:
+            loss_rec = (
+                rec_per_frame[:, :num_static].sum(dim=1)
+                + float(beta_dyn_rec)
+                * (
+                    rec_per_frame[:, num_static:]
+                    * discount.unsqueeze(0)
+                ).sum(dim=1)
+            ).div(float(sequence_length)).mean()
+        else:
+            loss_rec = rec_per_frame.mean()
         loss_kl_dyn = (
             kl_per_frame * discount.unsqueeze(0)
         ).sum(dim=1).div(discount.sum().clamp_min(1e-8)).mean()
@@ -4862,62 +4911,94 @@ class ObjectDynamicsDLP(nn.Module):
                 )
             )
             if self.attribute_prior_type == "all_native":
-                loss_kl_dyn_attributes = (
-                    loss_kl_dyn_attributes
-                    + discounted_gaussian_attribute(
-                        model_output["mu_scale"],
-                        model_output["logvar_scale"],
-                        model_output["mu_scale_dyn"],
-                        model_output["logvar_scale_dyn"],
-                        has_slots=True,
+                if self.use_scale:
+                    loss_kl_dyn_attributes = (
+                        loss_kl_dyn_attributes
+                        + discounted_gaussian_attribute(
+                            model_output["mu_scale"],
+                            model_output["logvar_scale"],
+                            model_output["mu_scale_dyn"],
+                            model_output["logvar_scale_dyn"],
+                            has_slots=True,
+                        )
                     )
-                    + discounted_gaussian_attribute(
-                        model_output["mu_depth"],
-                        model_output["logvar_depth"],
-                        model_output["mu_depth_dyn"],
-                        model_output["logvar_depth_dyn"],
-                        has_slots=True,
+                if self.use_depth:
+                    loss_kl_dyn_attributes = (
+                        loss_kl_dyn_attributes
+                        + discounted_gaussian_attribute(
+                            model_output["mu_depth"],
+                            model_output["logvar_depth"],
+                            model_output["mu_depth_dyn"],
+                            model_output["logvar_depth_dyn"],
+                            has_slots=True,
+                        )
                     )
-                )
-                post_a = model_output["obj_on_a"].view(
-                    batch_size,
-                    sequence_length,
-                    self.n_kp_enc,
-                )[:, num_static:]
-                post_b = model_output["obj_on_b"].view(
-                    batch_size,
-                    sequence_length,
-                    self.n_kp_enc,
-                )[:, num_static:]
-                prior_a = model_output["obj_on_a_dyn"][
-                    :, num_static - 1 :
-                ]
-                prior_b = model_output["obj_on_b_dyn"][
-                    :, num_static - 1 :
-                ]
-                presence_kl = calc_kl_beta_dist(
-                    post_a,
-                    post_b,
-                    prior_a,
-                    prior_b,
-                ).sum(dim=-1)
-                presence_kl = (
-                    presence_kl * discount.unsqueeze(0)
-                ).sum(dim=1).div(
-                    discount.sum().clamp_min(1e-8)
-                ).mean()
-                loss_kl_dyn_attributes = (
-                    loss_kl_dyn_attributes + presence_kl
-                )
+                if self.use_transparency:
+                    post_a = model_output["obj_on_a"].view(
+                        batch_size,
+                        sequence_length,
+                        self.n_kp_enc,
+                    )[:, num_static:]
+                    post_b = model_output["obj_on_b"].view(
+                        batch_size,
+                        sequence_length,
+                        self.n_kp_enc,
+                    )[:, num_static:]
+                    prior_a = model_output["obj_on_a_dyn"][
+                        :, num_static - 1 :
+                    ]
+                    prior_b = model_output["obj_on_b_dyn"][
+                        :, num_static - 1 :
+                    ]
+                    presence_kl = calc_kl_beta_dist(
+                        post_a,
+                        post_b,
+                        prior_a,
+                        prior_b,
+                    ).sum(dim=-1)
+                    presence_kl = (
+                        presence_kl * discount.unsqueeze(0)
+                    ).sum(dim=1).div(
+                        discount.sum().clamp_min(1e-8)
+                    ).mean()
+                    loss_kl_dyn_attributes = (
+                        loss_kl_dyn_attributes + presence_kl
+                    )
         loss_kl_dyn_position = loss_kl_dyn
         loss_kl_dyn = loss_kl_dyn_position + loss_kl_dyn_attributes
 
         loss_proposal = self._calc_proposal_aux_loss(
             model_output.get("proposal_aux", None), x.device
         )
+        # Dynamic-attribute Cell B uses the same partition-specific units as
+        # Cell A: the constant-prior KL is an average over burn-in frames.
+        # Static-broadcast Cell G intentionally retains its all-frame static
+        # KL because no dynamic attribute prior is trained there.
+        static_frame_count = (
+            num_static
+            if self.attribute_dyn_module is not None
+            else sequence_length
+        )
+        static_model_output = {
+            key: (
+                value.view(
+                    batch_size,
+                    sequence_length,
+                    *value.shape[1:],
+                )[:, :static_frame_count].reshape(
+                    batch_size * static_frame_count,
+                    *value.shape[1:],
+                )
+                if torch.is_tensor(value)
+                and value.ndim > 0
+                and value.shape[0] == batch_size * sequence_length
+                else value
+            )
+            for key, value in model_output.items()
+        }
         static_losses = self.calc_elbo_static(
-            x.contiguous(),
-            model_output,
+            x[:, :static_frame_count].contiguous(),
+            static_model_output,
             warmup=warmup,
             beta_kl=beta_kl,
             beta_rec=0.0,
@@ -4975,6 +5056,7 @@ class ObjectDynamicsDLP(nn.Module):
                 model_output,
                 beta_dyn=beta_dyn,
                 beta_rec=beta_rec,
+                beta_dyn_rec=beta_dyn_rec,
                 beta_kl=beta_kl,
                 kl_balance=kl_balance,
                 warmup=warmup,
@@ -5045,10 +5127,21 @@ class ObjectDynamicsDLP(nn.Module):
         static_scale = 1
         dyn_scale = 1
         # discount for future steps
+        future_steps = timestep_horizon - num_static + 1
         if dynamic_discount is None:
-            discount = torch.ones(size=(timestep_horizon - num_static + 1,), device=x.device)
+            discount = torch.ones(
+                size=(future_steps,), device=x.device, dtype=rec_x.dtype
+            )
         else:
-            discount = dynamic_discount[:timestep_horizon - num_static + 1]
+            discount = dynamic_discount[:future_steps].to(
+                device=x.device, dtype=rec_x.dtype
+            )
+            if discount.numel() != future_steps:
+                raise ValueError(
+                    f"Expected {future_steps} dynamics discounts, "
+                    f"got {discount.numel()}"
+                )
+        discount_normalizer = discount.sum().clamp_min(1e-8)
 
         # --- reconstruction error --- #
         if dec_objects_original is not None and warmup:
@@ -5097,6 +5190,8 @@ class ObjectDynamicsDLP(nn.Module):
 
             with torch.no_grad():
                 psnr = -10 * torch.log10(F.mse_loss(rec_x, x))
+        # Match the factorized objective's per-frame reconstruction mean.
+        loss_rec = loss_rec / float(timestep_horizon + 1)
         # --- end reconstruction error --- #
 
         # --- isolate the first timestep for kl with constant priors --- #
@@ -5154,13 +5249,20 @@ class ObjectDynamicsDLP(nn.Module):
         # note: mu_p_0 is a duplication of the prior keypoints for the first timestep
         loss_kl_kp_base = kl_loss_func(mu_preds=mu_post, logvar_preds=logvar_post, mu_gts=mu_prior,
                                        logvar_gts=logvar_prior)  # [batch_size, ]
-        loss_kl_kp_base = loss_kl_kp_base.view(-1, num_static).sum(-1).mean()
-        loss_kl_kp_base = loss_kl_kp_base.mean()
+        loss_kl_kp_base = (
+            loss_kl_kp_base.view(-1, num_static).sum(-1).mean()
+            / float(num_static)
+        )
 
         loss_kl_kp_offset = calc_kl(logvar_offset_0.reshape(-1, logvar_offset_0.shape[-1]),
                                     mu_offset_0.reshape(-1, mu_offset_0.shape[-1]), logvar_o=logvar_offset_p,
                                     reduce='none')
-        loss_kl_kp_offset = (loss_kl_kp_offset.view(-1, num_static, self.n_kp_enc)).sum(dim=(-2, -1)).mean()
+        loss_kl_kp_offset = (
+            loss_kl_kp_offset.view(-1, num_static, self.n_kp_enc)
+            .sum(dim=(-2, -1))
+            .mean()
+            / float(num_static)
+        )
         # loss_kl_kp = loss_kl_kp_base + loss_kl_kp_offset
         loss_kl_kp = 0.5 * kl_balance * loss_kl_kp_base + loss_kl_kp_offset
         # loss_kl_kp = loss_kl_kp_base + kl_balance * loss_kl_kp_offset
@@ -5168,7 +5270,12 @@ class ObjectDynamicsDLP(nn.Module):
         # depth
         loss_kl_depth = calc_kl(logvar_depth_0.reshape(-1, logvar_depth_0.shape[-1]),
                                 mu_depth_0.reshape(-1, mu_depth_0.shape[-1]), reduce='none')
-        loss_kl_depth = (loss_kl_depth.view(-1, num_static, self.n_kp_enc)).sum(dim=(-2, -1)).mean()
+        loss_kl_depth = (
+            loss_kl_depth.view(-1, num_static, self.n_kp_enc)
+            .sum(dim=(-2, -1))
+            .mean()
+            / float(num_static)
+        )
         if not self.use_depth:
             loss_kl_depth = torch.zeros((), device=x.device)
 
@@ -5178,7 +5285,12 @@ class ObjectDynamicsDLP(nn.Module):
                                 mu_scale_0.reshape(-1, mu_scale_0.shape[-1]),
                                 mu_o=mu_scale_prior, logvar_o=logvar_scale_p,
                                 reduce='none')
-        loss_kl_scale = (loss_kl_scale.view(-1, num_static, self.n_kp_enc)).sum(dim=(-2, -1)).mean()
+        loss_kl_scale = (
+            loss_kl_scale.view(-1, num_static, self.n_kp_enc)
+            .sum(dim=(-2, -1))
+            .mean()
+            / float(num_static)
+        )
         if not self.use_scale:
             loss_kl_scale = torch.zeros((), device=x.device)
 
@@ -5186,7 +5298,7 @@ class ObjectDynamicsDLP(nn.Module):
         loss_kl_obj_on = calc_kl_beta_dist(obj_on_a_0, obj_on_b_0,
                                            obj_on_a_prior,
                                            obj_on_b_prior).sum(dim=(-2, -1))
-        loss_kl_obj_on = loss_kl_obj_on.mean()
+        loss_kl_obj_on = loss_kl_obj_on.mean() / float(num_static)
         obj_on_l1 = torch.abs(obj_on).sum(-1).mean()  # just to get an idea how many particles are turned on
         if not self.use_transparency:
             loss_kl_obj_on = torch.zeros((), device=x.device)
@@ -5195,7 +5307,10 @@ class ObjectDynamicsDLP(nn.Module):
         loss_kl_feat = calc_kl(logvar_features_0.reshape(-1, logvar_features_0.shape[-1]),
                                mu_features_0.reshape(-1, mu_features_0.shape[-1]), reduce='none')
         loss_kl_feat_obj = loss_kl_feat.view(-1, num_static, self.n_kp_enc)
-        loss_kl_feat_obj = loss_kl_feat_obj.sum(dim=(-2, -1)).mean()
+        loss_kl_feat_obj = (
+            loss_kl_feat_obj.sum(dim=(-2, -1)).mean()
+            / float(num_static)
+        )
 
         loss_kl_feat_bg = calc_kl(logvar_bg_0, mu_bg_0, reduce='none')
         loss_kl_feat_bg = loss_kl_feat_bg.mean()
@@ -5295,8 +5410,16 @@ class ObjectDynamicsDLP(nn.Module):
         loss_kl_bg_dyn = (loss_kl_bg_dyn * discount[None, :]).sum(-1).mean()
 
         # total dynamics kl
-        loss_kl_dyn = sum([loss_kl_kp_dyn, loss_kl_obj_on_dyn, loss_kl_depth_dyn, loss_kl_scale_dyn,
-                           loss_kl_features_dyn, loss_kl_bg_dyn])
+        loss_kl_dyn = sum(
+            [
+                loss_kl_kp_dyn,
+                loss_kl_obj_on_dyn,
+                loss_kl_depth_dyn,
+                loss_kl_scale_dyn,
+                loss_kl_features_dyn,
+                loss_kl_bg_dyn,
+            ]
+        ) / discount_normalizer
 
         # --- end kl-divergence for t >= tau --- #
 
@@ -5305,12 +5428,13 @@ class ObjectDynamicsDLP(nn.Module):
         loss_kl = loss_kl_kp + loss_kl_scale + loss_kl_obj_on + kl_balance * (loss_kl_feat + loss_kl_depth)
         # loss_kl = kl_balance * loss_kl_kp + loss_kl_depth + loss_kl_scale + loss_kl_obj_on + kl_balance * loss_kl_feat
         # loss_kl = kl_balance * (loss_kl_kp + loss_kl_depth + loss_kl_scale + loss_kl_obj_on + loss_kl_feat)
-        # loss = (1 / (timestep_horizon + 1)) * (beta_rec * loss_rec + beta_kl * loss_kl + beta_dyn * loss_kl_dyn)
         loss_proposal = self._calc_proposal_aux_loss(model_output.get('proposal_aux', None), x.device)
-        loss = (1 / (timestep_horizon + 1)) * (
-                beta_rec * loss_rec + beta_kl * static_scale * loss_kl + beta_dyn * dyn_scale * loss_kl_dyn)
-        loss = loss + loss_proposal
-        # loss = beta_rec * loss_rec + beta_kl * static_scale * loss_kl + beta_dyn * dyn_scale * loss_kl_dyn
+        loss = (
+            beta_rec * loss_rec
+            + beta_kl * static_scale * loss_kl
+            + beta_dyn * dyn_scale * loss_kl_dyn
+            + loss_proposal
+        )
         if recon_loss_type == "vgg":
             loss = 1e-3 * loss
             # scale-by-pixel
@@ -5368,7 +5492,7 @@ class ObjectDynamicsDLP(nn.Module):
         alpha_masks = model_output['alpha_masks']  # [batch_size, n_kp, 1, h, w]
 
         batch_size = x.shape[0]
-        timestep_horizon = self.timestep_horizon
+        timestep_horizon = x.shape[1] - 1
         x = x.view(-1, *x.shape[2:])
 
         # --- reconstruction error --- #
