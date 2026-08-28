@@ -1,0 +1,42 @@
+{
+  "repository": "/data2/users/lr4617/ddlp_minimal_equivariant",
+  "dataset": "balls",
+  "schedule": {
+    "mode": "random_prior_blocks",
+    "block_lengths": [
+      2,
+      3
+    ],
+    "num_blocks": [
+      1,
+      2
+    ],
+    "num_blocks_prob": [
+      0.5,
+      0.5
+    ]
+  },
+  "runs": [
+    {
+      "model": "A",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/randomized_ms_balls_a_b_g_abs/A/seed_0.json",
+      "output_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/randomized_ms_balls_a_b_g_abs/balls/A/seed_0/stage1",
+      "source_config": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/gpucluster2/A_legacy_no_depth_no_transparency_matched copy/seed_0/stage1/hparams.json"
+    },
+    {
+      "model": "B",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/randomized_ms_balls_a_b_g_abs/B/seed_0.json",
+      "output_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/randomized_ms_balls_a_b_g_abs/balls/B/seed_0/stage1",
+      "source_config": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/gpucluster2/B_native_delta_no_depth_no_transparency_full_history/seed_0/stage1/hparams.json"
+    },
+    {
+      "model": "G_absolute_position",
+      "seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/randomized_ms_balls_a_b_g_abs/G_absolute_position/seed_0.json",
+      "output_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/randomized_ms_balls_a_b_g_abs/balls/G_absolute_position/seed_0/stage1",
+      "source_config": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G_v4_warmstart_position_only_native_delta_prior/seed_0/stage1/hparams.json"
+    }
+  ]
+}

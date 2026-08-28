@@ -12,7 +12,10 @@ from models import ObjectDynamicsDLP
 from utils.loss_functions import calc_reconstruction_loss
 from utils.interleaved_shooting import (
     A_SHOOTING_FIELDS,
+    B_DYNAMIC_SHOOTING_FIELDS,
     G_POSITION_SHOOTING_FIELDS,
+    enumerate_prior_block_placements,
+    sample_random_prior_block_schedule,
     shooting_anchor_indices,
     shooting_frame_masks,
     interleaved_forward_and_loss,
@@ -38,6 +41,30 @@ def _config(**overrides):
         "resolved_position_prior_type": "legacy",
         "recon_loss_type": "mse",
         "latent_overshooting_enabled": False,
+    }
+    config.update(overrides)
+    return config
+
+
+def _random_config(**overrides):
+    config = {
+        "probabilistic_regime": "interleaved",
+        "shooting_schedule_mode": "random_prior_blocks",
+        "train_sequence_length": 11,
+        "cond_steps": 10,
+        "timestep_horizon": 10,
+        "num_static_frames": 4,
+        "shooting_block_lengths": [2, 3],
+        "shooting_num_blocks": [1, 2],
+        "shooting_num_blocks_prob": [0.5, 0.5],
+        "shooting_min_posterior_gap": 1,
+        "shooting_terminal_posterior": True,
+        "shooting_schedule_scope": "batch",
+        "shooting_state_fields": list(A_SHOOTING_FIELDS),
+        "resolved_position_prior_type": "legacy",
+        "recon_loss_type": "mse",
+        "latent_overshooting_enabled": False,
+        "seed": 0,
     }
     config.update(overrides)
     return config
@@ -74,6 +101,68 @@ def test_factorized_g_only_shoots_position():
         )
     )
     assert resolved["shooting_state_fields"] == G_POSITION_SHOOTING_FIELDS
+
+
+def test_random_config_resolves_six_frame_mask_domain_and_terminal_anchor():
+    resolved = validate_interleaved_config(_random_config())
+    assert resolved["shooting_schedule_mode"] == "random_prior_blocks"
+    assert resolved["shooting_dynamic_start"] == 4
+    assert resolved["shooting_dynamic_stop"] == 10
+    assert resolved["shooting_terminal_index"] == 10
+    assert resolved["shooting_block_lengths"] == (2, 3)
+    assert resolved["shooting_num_blocks"] == (1, 2)
+    assert resolved["shooting_num_blocks_prob"] == (0.5, 0.5)
+    assert "shooting_anchor_spacing" not in resolved
+
+
+def test_random_config_rejects_fixed_anchor_spacing():
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        validate_interleaved_config(
+            _random_config(shooting_anchor_spacing=2)
+        )
+
+
+def test_random_schedule_is_reproducible_and_respects_block_constraints():
+    resolved = validate_interleaved_config(_random_config())
+    for schedule_seed in range(100):
+        first = sample_random_prior_block_schedule(
+            resolved, schedule_seed=schedule_seed
+        )
+        second = sample_random_prior_block_schedule(
+            resolved, schedule_seed=schedule_seed
+        )
+        assert first == second
+        assert first["num_blocks"] in {1, 2}
+        assert set(first["block_lengths"]).issubset({2, 3})
+        assert set(first["prior_indices"]).issubset(set(range(4, 10)))
+        assert 10 not in first["prior_indices"]
+        blocks = first["blocks"]
+        for previous, following in zip(blocks, blocks[1:]):
+            assert following[0] - (previous[0] + previous[1]) >= 1
+
+
+def test_random_schedule_num_block_probability_is_empirically_balanced():
+    resolved = validate_interleaved_config(_random_config())
+    draws = [
+        sample_random_prior_block_schedule(
+            resolved, schedule_seed=schedule_seed
+        )["num_blocks"]
+        for schedule_seed in range(2000)
+    ]
+    fraction_two = sum(value == 2 for value in draws) / len(draws)
+    assert 0.45 < fraction_two < 0.55
+
+
+def test_prior_block_enumerator_enforces_posterior_gap():
+    placements = enumerate_prior_block_placements(
+        4, 10, (2, 2), min_posterior_gap=1
+    )
+    assert placements
+    assert all(
+        second[0] >= first[0] + first[1] + 1
+        for placement in placements
+        for first, second in zip(placement, placement[1:])
+    )
 
 
 @pytest.mark.parametrize(
@@ -176,7 +265,12 @@ def test_native_control_uses_same_42_frame_budget_without_shooting_keys():
     assert not any(key.startswith("shooting_") for key in config)
 
 
-def _tiny_model(position_prior_type, attribute_prior_type="static_broadcast"):
+def _tiny_model(
+    position_prior_type,
+    attribute_prior_type="static_broadcast",
+    *,
+    timestep_horizon=3,
+):
     factorized = position_prior_type != "legacy"
     return ObjectDynamicsDLP(
         cdim=3,
@@ -190,7 +284,7 @@ def _tiny_model(position_prior_type, attribute_prior_type="static_broadcast"):
         learned_feature_dim=3,
         bg_learned_feature_dim=3,
         anchor_s=0.25,
-        timestep_horizon=3,
+        timestep_horizon=timestep_horizon,
         num_static_frames=2,
         pint_layers=1,
         pint_heads=1,
@@ -214,6 +308,101 @@ def _tiny_model(position_prior_type, attribute_prior_type="static_broadcast"):
             "position_only_native_delta" if factorized else None
         ),
         attribute_prior_type=attribute_prior_type,
+    )
+
+
+@pytest.mark.parametrize(
+    "position_prior_type,attribute_prior_type,state_fields",
+    [
+        ("legacy", "static_broadcast", list(A_SHOOTING_FIELDS)),
+        (
+            "position_only_native_delta",
+            "static_broadcast",
+            list(G_POSITION_SHOOTING_FIELDS),
+        ),
+        (
+            "position_only_native_delta",
+            "all_native",
+            list(B_DYNAMIC_SHOOTING_FIELDS),
+        ),
+    ],
+)
+def test_tiny_model_random_blocks_forward_and_backward(
+    position_prior_type, attribute_prior_type, state_fields
+):
+    torch.manual_seed(31)
+    model = _tiny_model(
+        position_prior_type,
+        attribute_prior_type=attribute_prior_type,
+        timestep_horizon=5,
+    )
+    encoded_sequence_lengths = []
+    original_forward = model.forward
+
+    def recording_forward(x, *args, **kwargs):
+        encoded_sequence_lengths.append(x.shape[1])
+        return original_forward(x, *args, **kwargs)
+
+    model.forward = recording_forward
+    video = torch.rand(1, 6, 3, 32, 32)
+    resolved = validate_interleaved_config(
+        {
+            "probabilistic_regime": "interleaved",
+            "shooting_schedule_mode": "random_prior_blocks",
+            "train_sequence_length": 6,
+            "cond_steps": 5,
+            "timestep_horizon": 5,
+            "num_static_frames": 2,
+            "shooting_block_lengths": [2],
+            "shooting_num_blocks": [1],
+            "shooting_num_blocks_prob": [1.0],
+            "shooting_min_posterior_gap": 1,
+            "shooting_terminal_posterior": True,
+            "shooting_schedule_scope": "batch",
+            "shooting_state_fields": state_fields,
+            "resolved_position_prior_type": position_prior_type,
+            "attribute_prior_type": attribute_prior_type,
+            "use_depth": position_prior_type == "legacy",
+            "use_transparency": position_prior_type == "legacy",
+            "use_scale": True,
+            "recon_loss_type": "mse",
+        }
+    )
+    output, losses = interleaved_forward_and_loss(
+        model,
+        video,
+        resolved_config=resolved,
+        schedule_seed=13,
+        deterministic=True,
+        warmup=False,
+        noisy=False,
+        train_enc_prior=True,
+        num_static_frames=2,
+        apply_bg_shuffle=False,
+        offset_scale=1.0,
+        beta_kl=0.1,
+        beta_dyn=0.1,
+        beta_rec=1.0,
+        beta_dyn_rec=1.0,
+        kl_balance=0.001,
+        recon_loss_type="mse",
+        recon_loss_func=None,
+        dynamic_discount=torch.ones(5),
+    )
+    assert output["shooting_full_rec"].shape == video.shape
+    assert len(output["shooting_prior_indices"]) == 2
+    assert set(output["shooting_prior_indices"]).issubset({2, 3, 4})
+    assert output["shooting_anchor_indices"][-1] == 5
+    # Only the static prefix and posterior dynamic frames are encoded.
+    assert encoded_sequence_lengths == [2, 1, 1]
+    assert losses["shooting_num_blocks"].item() == 1
+    assert losses["shooting_num_prior_frames"].item() == 2
+    assert torch.isfinite(losses["loss"])
+    losses["loss"].backward()
+    assert any(
+        parameter.grad is not None
+        for parameter in model.get_parameters()
+        if parameter.requires_grad
     )
 
 

@@ -10,6 +10,7 @@ reconstruction targets and are never passed to the encoder.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import product
 from typing import Mapping
 
 import torch
@@ -37,6 +38,12 @@ A_SHOOTING_FIELDS = (
     "background",
 )
 G_POSITION_SHOOTING_FIELDS = ("position",)
+B_DYNAMIC_SHOOTING_FIELDS = (
+    "position",
+    "scale",
+    "content",
+    "background",
+)
 
 
 def normalize_probabilistic_regime(value) -> str:
@@ -60,7 +67,151 @@ def expected_shooting_state_fields(config: Mapping) -> tuple[str, ...]:
     ).strip().lower()
     if prior == "legacy":
         return A_SHOOTING_FIELDS
-    return G_POSITION_SHOOTING_FIELDS
+    attribute_prior = str(
+        config.get("attribute_prior_type", "static_broadcast")
+    ).strip().lower()
+    if attribute_prior in {"static_broadcast", "static", "none"}:
+        return G_POSITION_SHOOTING_FIELDS
+    fields = ["position", "content", "background"]
+    if attribute_prior in {"all_native", "all", "legacy_all"}:
+        if bool(config.get("use_scale", True)):
+            fields.insert(1, "scale")
+        if bool(config.get("use_transparency", True)):
+            fields.insert(-2, "presence")
+        if bool(config.get("use_depth", True)):
+            fields.insert(-2, "depth")
+    return tuple(fields)
+
+
+def _normalize_schedule_mode(value) -> str:
+    value = str(value or "regular_anchors").strip().lower()
+    aliases = {
+        "regular": "regular_anchors",
+        "regular_anchors": "regular_anchors",
+        "fixed": "regular_anchors",
+        "random": "random_prior_blocks",
+        "random_blocks": "random_prior_blocks",
+        "random_prior_blocks": "random_prior_blocks",
+    }
+    if value not in aliases:
+        raise ValueError(
+            "shooting_schedule_mode must be 'regular_anchors' or "
+            f"'random_prior_blocks', got {value!r}"
+        )
+    return aliases[value]
+
+
+def _as_positive_int_tuple(value, *, name):
+    if isinstance(value, (int, float)):
+        value = [value]
+    values = tuple(int(item) for item in value)
+    if not values or any(item <= 0 for item in values):
+        raise ValueError(f"{name} must contain positive integers")
+    if len(set(values)) != len(values):
+        raise ValueError(f"{name} must not contain duplicates")
+    return values
+
+
+def enumerate_prior_block_placements(
+    dynamic_start: int,
+    dynamic_stop: int,
+    block_lengths,
+    *,
+    min_posterior_gap: int = 1,
+) -> tuple[tuple[tuple[int, int], ...], ...]:
+    """Enumerate ordered, non-overlapping prior-block placements.
+
+    ``dynamic_stop`` is exclusive.  Blocks are represented as ``(start,
+    length)`` pairs and consecutive blocks contain at least
+    ``min_posterior_gap`` posterior frames between them.
+    """
+    dynamic_start = int(dynamic_start)
+    dynamic_stop = int(dynamic_stop)
+    min_posterior_gap = int(min_posterior_gap)
+    lengths = tuple(int(length) for length in block_lengths)
+    if dynamic_stop <= dynamic_start:
+        raise ValueError("dynamic_stop must exceed dynamic_start")
+    if min_posterior_gap < 0:
+        raise ValueError("min_posterior_gap must be non-negative")
+    if not lengths or any(length <= 0 for length in lengths):
+        raise ValueError("block_lengths must contain positive integers")
+
+    placements = []
+
+    def extend(block_index, earliest_start, blocks):
+        if block_index == len(lengths):
+            placements.append(tuple(blocks))
+            return
+        length = lengths[block_index]
+        latest_start = dynamic_stop - length
+        for start in range(earliest_start, latest_start + 1):
+            extend(
+                block_index + 1,
+                start + length + min_posterior_gap,
+                blocks + [(start, length)],
+            )
+
+    extend(0, dynamic_start, [])
+    return tuple(placements)
+
+
+def sample_random_prior_block_schedule(
+    resolved_config: Mapping,
+    *,
+    schedule_seed: int,
+) -> dict:
+    """Draw one deterministic-from-seed randomized prior-block schedule."""
+    if resolved_config.get("shooting_schedule_mode") != "random_prior_blocks":
+        raise ValueError("Random block sampling requires random_prior_blocks mode")
+    generator = torch.Generator(device="cpu")
+    generator.manual_seed(int(schedule_seed))
+    counts = tuple(resolved_config["shooting_num_blocks"])
+    probabilities = torch.tensor(
+        resolved_config["shooting_num_blocks_prob"], dtype=torch.float64
+    )
+    count_index = int(
+        torch.multinomial(probabilities, 1, generator=generator).item()
+    )
+    num_blocks = counts[count_index]
+    lengths = tuple(resolved_config["shooting_block_lengths"])
+    dynamic_start = int(resolved_config["shooting_dynamic_start"])
+    dynamic_stop = int(resolved_config["shooting_dynamic_stop"])
+    min_gap = int(resolved_config["shooting_min_posterior_gap"])
+
+    feasible = []
+    for selected_lengths in product(lengths, repeat=num_blocks):
+        placements = enumerate_prior_block_placements(
+            dynamic_start,
+            dynamic_stop,
+            selected_lengths,
+            min_posterior_gap=min_gap,
+        )
+        if placements:
+            feasible.append((selected_lengths, placements))
+    if not feasible:
+        raise RuntimeError(
+            f"No feasible random shooting schedule for {num_blocks} blocks"
+        )
+    length_index = int(
+        torch.randint(len(feasible), (1,), generator=generator).item()
+    )
+    selected_lengths, placements = feasible[length_index]
+    placement_index = int(
+        torch.randint(len(placements), (1,), generator=generator).item()
+    )
+    blocks = placements[placement_index]
+    prior_indices = tuple(
+        index
+        for start, length in blocks
+        for index in range(start, start + length)
+    )
+    return {
+        "blocks": blocks,
+        "block_lengths": selected_lengths,
+        "prior_indices": prior_indices,
+        "num_blocks": num_blocks,
+        "schedule_seed": int(schedule_seed),
+    }
 
 
 def validate_interleaved_config(config: Mapping) -> dict:
@@ -97,7 +248,9 @@ def validate_interleaved_config(config: Mapping) -> dict:
     train_length = int(config.get("train_sequence_length", 0))
     cond_steps = int(config.get("cond_steps", 0))
     prior_history = int(config.get("timestep_horizon", 0))
-    spacing = int(config.get("shooting_anchor_spacing", 0))
+    schedule_mode = _normalize_schedule_mode(
+        config.get("shooting_schedule_mode", "regular_anchors")
+    )
     if train_length <= cond_steps:
         raise ValueError(
             "train_sequence_length must be greater than cond_steps for "
@@ -118,11 +271,6 @@ def validate_interleaved_config(config: Mapping) -> dict:
             "The interleaved regime currently requires beta_dyn_rec=1.0"
         )
     future_frames = train_length - cond_steps
-    if spacing < 1 or spacing > future_frames:
-        raise ValueError(
-            "shooting_anchor_spacing must lie in [1, future_frames], got "
-            f"spacing={spacing}, future_frames={future_frames}"
-        )
     posterior = str(
         config.get("shooting_anchor_posterior", "filtering")
     ).strip().lower()
@@ -173,13 +321,13 @@ def validate_interleaved_config(config: Mapping) -> dict:
     multiplier = float(config.get("shooting_anchor_kl_multiplier", 1.0))
     if multiplier < 0:
         raise ValueError("shooting_anchor_kl_multiplier must be non-negative")
-    return {
+    resolved = {
         "probabilistic_regime": "interleaved",
         "training_stage": "sparse_variational_multiple_shooting",
         "train_sequence_length": train_length,
         "cond_steps": cond_steps,
         "future_frames": future_frames,
-        "shooting_anchor_spacing": spacing,
+        "shooting_schedule_mode": schedule_mode,
         "shooting_anchor_posterior": posterior,
         "shooting_sample_mode": sample_mode,
         "shooting_anchor_tracking_seed": tracking_seed,
@@ -191,6 +339,105 @@ def validate_interleaved_config(config: Mapping) -> dict:
         "shooting_anchor_kl_multiplier": multiplier,
         "shooting_state_fields": fields,
     }
+    if schedule_mode == "regular_anchors":
+        spacing = int(config.get("shooting_anchor_spacing", 0))
+        if spacing < 1 or spacing > future_frames:
+            raise ValueError(
+                "shooting_anchor_spacing must lie in [1, future_frames], got "
+                f"spacing={spacing}, future_frames={future_frames}"
+            )
+        resolved["shooting_anchor_spacing"] = spacing
+        return resolved
+
+    if "shooting_anchor_spacing" in config:
+        raise ValueError(
+            "shooting_anchor_spacing is mutually exclusive with "
+            "shooting_schedule_mode='random_prior_blocks'"
+        )
+    if train_length != prior_history + 1:
+        raise ValueError(
+            "random_prior_blocks requires train_sequence_length == "
+            "timestep_horizon + 1, got "
+            f"{train_length} != {prior_history + 1}"
+        )
+    num_static = int(config.get("num_static_frames", 0))
+    dynamic_start = num_static
+    # The final native frame is a mandatory posterior reset.  Consequently,
+    # [num_static_frames, timestep_horizon) is the randomized mask domain.
+    dynamic_stop = prior_history
+    if dynamic_start < 1 or dynamic_stop <= dynamic_start:
+        raise ValueError(
+            "random_prior_blocks requires at least one maskable dynamic "
+            f"frame, got num_static_frames={num_static}, "
+            f"timestep_horizon={prior_history}"
+        )
+    block_lengths = _as_positive_int_tuple(
+        config.get("shooting_block_lengths", (2, 3)),
+        name="shooting_block_lengths",
+    )
+    num_blocks = _as_positive_int_tuple(
+        config.get("shooting_num_blocks", (1, 2)),
+        name="shooting_num_blocks",
+    )
+    probabilities = tuple(
+        float(value)
+        for value in config.get(
+            "shooting_num_blocks_prob",
+            [1.0 / len(num_blocks)] * len(num_blocks),
+        )
+    )
+    if len(probabilities) != len(num_blocks):
+        raise ValueError(
+            "shooting_num_blocks_prob must match shooting_num_blocks"
+        )
+    if any(value < 0 for value in probabilities):
+        raise ValueError("shooting_num_blocks_prob must be non-negative")
+    probability_sum = sum(probabilities)
+    if probability_sum <= 0 or abs(probability_sum - 1.0) > 1e-6:
+        raise ValueError("shooting_num_blocks_prob must sum to 1")
+    min_gap = int(config.get("shooting_min_posterior_gap", 1))
+    if min_gap < 1:
+        raise ValueError(
+            "random_prior_blocks requires shooting_min_posterior_gap >= 1"
+        )
+    if not bool(config.get("shooting_terminal_posterior", True)):
+        raise ValueError(
+            "The randomized implementation requires a terminal posterior"
+        )
+    scope = str(config.get("shooting_schedule_scope", "batch")).lower()
+    if scope != "batch":
+        raise ValueError("Only batch-scoped random shooting is implemented")
+    for count in num_blocks:
+        feasible = any(
+            enumerate_prior_block_placements(
+                dynamic_start,
+                dynamic_stop,
+                lengths,
+                min_posterior_gap=min_gap,
+            )
+            for lengths in product(block_lengths, repeat=count)
+        )
+        if not feasible:
+            raise ValueError(
+                f"No feasible placement for shooting_num_blocks={count}"
+            )
+    resolved.update(
+        {
+            "shooting_block_lengths": block_lengths,
+            "shooting_num_blocks": num_blocks,
+            "shooting_num_blocks_prob": probabilities,
+            "shooting_min_posterior_gap": min_gap,
+            "shooting_terminal_posterior": True,
+            "shooting_schedule_scope": scope,
+            "shooting_schedule_seed": int(
+                config.get("shooting_schedule_seed", config.get("seed", 0))
+            ),
+            "shooting_dynamic_start": dynamic_start,
+            "shooting_dynamic_stop": dynamic_stop,
+            "shooting_terminal_index": prior_history,
+        }
+    )
+    return resolved
 
 
 def shooting_anchor_indices(
@@ -370,6 +617,59 @@ def _predict_factorized(model, history, static, environment_tokens):
     }
 
 
+def _predict_factorized_attributes(model, history, next_position):
+    module = model.attribute_dyn_module
+    if module is None:
+        return None
+    end = history.position.shape[1]
+    start = max(0, end - int(module.history_length))
+    positions = torch.cat([history.position, next_position], dim=1)
+    output = module(
+        positions[:, start + 1 : end + 1],
+        history.scale[:, start:end],
+        history.presence[:, start:end],
+        history.depth[:, start:end],
+        history.content[:, start:end],
+        history.background[:, start:end],
+    )
+    return {
+        "mu_features": output["mu_features"][:, -1:],
+        "logvar_features": output["logvar_features"][:, -1:],
+        "mu_background": output["mu_bg_features"][:, -1:],
+        "logvar_background": output["logvar_bg_features"][:, -1:],
+        "mu_scale": (
+            None
+            if output["mu_scale"] is None
+            else output["mu_scale"][:, -1:]
+        ),
+        "logvar_scale": (
+            None
+            if output["logvar_scale"] is None
+            else output["logvar_scale"][:, -1:]
+        ),
+        "mu_depth": (
+            None
+            if output["mu_depth"] is None
+            else output["mu_depth"][:, -1:]
+        ),
+        "logvar_depth": (
+            None
+            if output["logvar_depth"] is None
+            else output["logvar_depth"][:, -1:]
+        ),
+        "presence_alpha": (
+            None
+            if output["obj_on_a"] is None
+            else output["obj_on_a"][:, -1:]
+        ),
+        "presence_beta": (
+            None
+            if output["obj_on_b"] is None
+            else output["obj_on_b"][:, -1:]
+        ),
+    }
+
+
 def _predict_legacy(model, history):
     block = int(model.dyn_module.particle_transformer.get_block_size())
     prior = model.dyn_module(
@@ -404,6 +704,66 @@ def _prior_state_factorized(
         depth=static["depth"][:, None],
         content=static["content"][:, None],
         background=static["background"][:, None],
+    )
+
+
+def _prior_state_factorized_dynamic_attributes(
+    position,
+    attributes,
+    history,
+    *,
+    deterministic,
+    sample_mode,
+):
+    content = _sample_gaussian(
+        attributes["mu_features"],
+        attributes["logvar_features"],
+        deterministic=deterministic,
+        sample_mode=sample_mode,
+    )
+    background = _sample_gaussian(
+        attributes["mu_background"],
+        attributes["logvar_background"],
+        deterministic=deterministic,
+        sample_mode=sample_mode,
+    )
+    scale = (
+        history.scale[:, -1:]
+        if attributes["mu_scale"] is None
+        else _sample_gaussian(
+            attributes["mu_scale"],
+            attributes["logvar_scale"],
+            deterministic=deterministic,
+            sample_mode=sample_mode,
+        )
+    )
+    depth = (
+        history.depth[:, -1:]
+        if attributes["mu_depth"] is None
+        else _sample_gaussian(
+            attributes["mu_depth"],
+            attributes["logvar_depth"],
+            deterministic=deterministic,
+            sample_mode=sample_mode,
+        )
+    )
+    presence = (
+        history.presence[:, -1:]
+        if attributes["presence_alpha"] is None
+        else _sample_beta(
+            attributes["presence_alpha"],
+            attributes["presence_beta"],
+            deterministic=deterministic,
+            sample_mode=sample_mode,
+        )
+    )
+    return _State(
+        position=position,
+        scale=scale,
+        presence=presence,
+        depth=depth,
+        content=content,
+        background=background,
     )
 
 
@@ -448,6 +808,49 @@ def _anchor_kl_factorized(anchor_output, prior):
         prior["mu"][:, 0],
         prior["logvar"][:, 0],
     )
+
+
+def _anchor_kl_factorized_dynamic_attributes(
+    model,
+    anchor_output,
+    position_prior,
+    attribute_prior,
+):
+    loss = _anchor_kl_factorized(anchor_output, position_prior)
+    loss = loss + _gaussian_kl_mean(
+        anchor_output["mu_features"],
+        anchor_output["logvar_features"],
+        attribute_prior["mu_features"][:, 0],
+        attribute_prior["logvar_features"][:, 0],
+    )
+    loss = loss + _gaussian_kl_mean(
+        anchor_output["mu_bg"],
+        anchor_output["logvar_bg"],
+        attribute_prior["mu_background"][:, 0],
+        attribute_prior["logvar_background"][:, 0],
+    )
+    if attribute_prior["mu_scale"] is not None:
+        loss = loss + _gaussian_kl_mean(
+            anchor_output["mu_scale"],
+            anchor_output["logvar_scale"],
+            attribute_prior["mu_scale"][:, 0],
+            attribute_prior["logvar_scale"][:, 0],
+        )
+    if attribute_prior["mu_depth"] is not None:
+        loss = loss + _gaussian_kl_mean(
+            anchor_output["mu_depth"],
+            anchor_output["logvar_depth"],
+            attribute_prior["mu_depth"][:, 0],
+            attribute_prior["logvar_depth"][:, 0],
+        )
+    if attribute_prior["presence_alpha"] is not None:
+        loss = loss + _beta_kl_mean(
+            anchor_output["obj_on_a"],
+            anchor_output["obj_on_b"],
+            attribute_prior["presence_alpha"][:, 0],
+            attribute_prior["presence_beta"][:, 0],
+        )
+    return loss
 
 
 def _anchor_kl_legacy(model, anchor_output, prior):
@@ -522,6 +925,323 @@ def _anchor_state(
     return state, state
 
 
+def _anchor_state_factorized_dynamic_attributes(anchor_output):
+    history_state = _State(
+        position=anchor_output["mu_q"][:, None],
+        scale=anchor_output["z_scale_decode"][:, None],
+        presence=anchor_output["obj_on"][:, None],
+        depth=anchor_output["z_depth"][:, None],
+        content=anchor_output["z_features"][:, None],
+        background=anchor_output["z_bg"][:, None],
+    )
+    decode_state = _State(
+        position=anchor_output["z"][:, None],
+        scale=history_state.scale,
+        presence=history_state.presence,
+        depth=history_state.depth,
+        content=history_state.content,
+        background=history_state.background,
+    )
+    return history_state, decode_state
+
+
+def _random_prior_blocks_forward_and_loss(
+    model,
+    x,
+    *,
+    resolved_config,
+    schedule_seed,
+    deterministic,
+    warmup,
+    noisy,
+    train_enc_prior,
+    num_static_frames,
+    apply_bg_shuffle,
+    offset_scale,
+    beta_kl,
+    beta_dyn,
+    beta_rec,
+    kl_balance,
+    recon_loss_type,
+    recon_loss_func,
+    proposal_context_indices,
+    proposal_context_aggregate,
+    proposal_context_scale_source,
+):
+    batch, total_time = x.shape[:2]
+    expected_time = int(resolved_config["train_sequence_length"])
+    if total_time != expected_time:
+        raise ValueError(
+            f"Expected randomized shooting length {expected_time}, "
+            f"got {total_time}"
+        )
+    prefix_time = int(num_static_frames)
+    if prefix_time != int(resolved_config["shooting_dynamic_start"]):
+        raise ValueError(
+            "num_static_frames must equal the resolved randomized dynamic "
+            "start"
+        )
+    schedule = sample_random_prior_block_schedule(
+        resolved_config, schedule_seed=int(schedule_seed)
+    )
+    prior_indices = set(schedule["prior_indices"])
+    if int(resolved_config["shooting_terminal_index"]) in prior_indices:
+        raise RuntimeError("The terminal posterior was sampled as a prior frame")
+
+    prefix_x = x[:, :prefix_time].contiguous()
+    prefix_output = model(
+        prefix_x,
+        x_prior=prefix_x,
+        deterministic=deterministic,
+        warmup=warmup,
+        noisy=noisy,
+        bg_masks_from_fg=False,
+        forward_dyn=False,
+        train_enc_prior=train_enc_prior,
+        num_static_frames=prefix_time,
+        apply_bg_shuffle=apply_bg_shuffle,
+        use_tracking_encoder=True,
+        run_dynamics=False,
+        offset_scale=offset_scale,
+        proposal_context_indices=proposal_context_indices,
+        proposal_context_aggregate=proposal_context_aggregate,
+        proposal_context_scale_source=proposal_context_scale_source,
+    )
+    prefix_losses = model.calc_elbo_static(
+        prefix_x,
+        prefix_output,
+        warmup=warmup,
+        beta_kl=beta_kl,
+        beta_rec=beta_rec,
+        kl_balance=kl_balance,
+        recon_loss_type=recon_loss_type,
+        recon_loss_func=recon_loss_func,
+        noisy=noisy,
+    )
+    history = _context_state(model, prefix_output, batch, prefix_time)
+    factorized = bool(model.uses_factorized_position_prior)
+    dynamic_attributes = bool(
+        factorized and model.attribute_dyn_module is not None
+    )
+    static = (
+        _static_g_state(model, prefix_output, history, prefix_time)
+        if factorized
+        else None
+    )
+    environment_tokens = None
+    if factorized and hasattr(model.position_dyn_module, "encode_environment"):
+        alpha = prefix_output.get("alpha_masks")
+        background_masks = None
+        if alpha is not None:
+            alpha = alpha.view(batch, prefix_time, *alpha.shape[1:])
+            background_masks = 1.0 - alpha.sum(dim=2).clamp(0.0, 1.0)
+        environment_tokens = model.position_dyn_module.encode_environment(
+            prefix_x,
+            None if background_masks is None else background_masks,
+        )
+
+    tracking_cache = dict(prefix_output["continuation_state"])
+    dynamic_recs = []
+    anchor_kls = []
+    anchor_displacements = []
+    posterior_indices = []
+    for time_index in range(prefix_time, total_time):
+        position_prior = None
+        attribute_prior = None
+        prior = None
+        if factorized:
+            position_prior = _predict_factorized(
+                model, history, static, environment_tokens
+            )
+        else:
+            prior = _predict_legacy(model, history)
+
+        if time_index in prior_indices:
+            if factorized:
+                next_position = _sample_gaussian(
+                    position_prior["mu"],
+                    position_prior["logvar"],
+                    deterministic=deterministic,
+                    sample_mode=resolved_config["shooting_sample_mode"],
+                )
+                if dynamic_attributes:
+                    attribute_prior = _predict_factorized_attributes(
+                        model, history, next_position
+                    )
+                    prior_state = _prior_state_factorized_dynamic_attributes(
+                        next_position,
+                        attribute_prior,
+                        history,
+                        deterministic=deterministic,
+                        sample_mode=resolved_config["shooting_sample_mode"],
+                    )
+                else:
+                    prior_state = _prior_state_factorized(
+                        position_prior,
+                        static,
+                        deterministic=deterministic,
+                        sample_mode=resolved_config["shooting_sample_mode"],
+                    )
+            else:
+                prior_state = _prior_state_legacy(
+                    model,
+                    prior,
+                    deterministic=deterministic,
+                    sample_mode=resolved_config["shooting_sample_mode"],
+                )
+            history = _append(history, prior_state)
+            decoded = _decode_state(model, prior_state)
+        else:
+            posterior_indices.append(time_index)
+            if bool(resolved_config["shooting_detach_tracking_seed"]):
+                continuation = _detach_mapping_tensors(tracking_cache)
+            else:
+                continuation = dict(tracking_cache)
+            seed = (
+                position_prior["mu"][:, 0]
+                if factorized
+                else prior["mu"][:, 0]
+            )
+            if bool(resolved_config["shooting_detach_tracking_seed"]):
+                seed = seed.detach()
+            continuation["kp_init"] = seed
+            if factorized:
+                continuation["scale_prev"] = (
+                    history.scale[:, -1].detach()
+                    if dynamic_attributes
+                    else static["scale"].detach()
+                )
+            else:
+                continuation["scale_prev"] = prior["mu_scale"][:, 0].detach()
+            frame = x[:, time_index : time_index + 1]
+            anchor_output = model(
+                frame,
+                x_prior=frame,
+                deterministic=deterministic,
+                warmup=warmup,
+                noisy=noisy,
+                bg_masks_from_fg=False,
+                forward_dyn=False,
+                train_enc_prior=train_enc_prior,
+                num_static_frames=1,
+                continuation_state=continuation,
+                apply_bg_shuffle=False,
+                use_tracking_encoder=True,
+                run_dynamics=False,
+                offset_scale=offset_scale,
+            )
+            if factorized and dynamic_attributes:
+                attribute_prior = _predict_factorized_attributes(
+                    model,
+                    history,
+                    anchor_output["mu_q"][:, None],
+                )
+                anchor_kl = _anchor_kl_factorized_dynamic_attributes(
+                    model,
+                    anchor_output,
+                    position_prior,
+                    attribute_prior,
+                )
+                history_state, decode_state = (
+                    _anchor_state_factorized_dynamic_attributes(anchor_output)
+                )
+            elif factorized:
+                anchor_kl = _anchor_kl_factorized(
+                    anchor_output, position_prior
+                )
+                history_state, decode_state = _anchor_state(
+                    model, anchor_output, static, factorized=True
+                )
+            else:
+                anchor_kl = _anchor_kl_legacy(
+                    model, anchor_output, prior
+                )
+                history_state, decode_state = _anchor_state(
+                    model, anchor_output, static, factorized=False
+                )
+            anchor_kls.append(anchor_kl)
+            anchor_displacements.append(
+                (anchor_output["mu_q"] - seed)
+                .pow(2)
+                .sum(dim=-1)
+                .sqrt()
+                .mean()
+            )
+            history = _detach_state(history)
+            history = _append(history, history_state)
+            tracking_cache = dict(anchor_output["continuation_state"])
+            decoded = _decode_state(model, decode_state)
+        dynamic_recs.append(decoded["rec"])
+
+    dynamic_rec_seq = torch.cat(dynamic_recs, dim=1)
+    dynamic_target = x[:, prefix_time:]
+    dynamic_rec_per_frame = calc_reconstruction_loss(
+        dynamic_target.reshape(-1, *dynamic_target.shape[2:]),
+        dynamic_rec_seq.reshape(-1, *dynamic_rec_seq.shape[2:]),
+        loss_type="mse",
+        reduction="none",
+    ).view(batch, -1)
+    dynamic_rec_sum = dynamic_rec_per_frame.sum(dim=1).mean()
+    anchor_kl_sum = torch.stack(anchor_kls).sum()
+    anchor_displacement = torch.stack(anchor_displacements).mean()
+    loss_rec = (
+        prefix_losses["loss_rec"] * float(prefix_time)
+        + dynamic_rec_sum
+    ) / float(total_time)
+    loss_kl_dyn = anchor_kl_sum / float(total_time)
+    loss = (
+        float(beta_rec) * loss_rec
+        + float(beta_kl) * prefix_losses["kl"]
+        + float(beta_dyn)
+        * float(resolved_config["shooting_anchor_kl_multiplier"])
+        * loss_kl_dyn
+        + prefix_losses["loss_proposal"]
+    )
+    full_rec = torch.cat(
+        [
+            prefix_output["rec"].view(
+                batch,
+                prefix_time,
+                *prefix_output["rec"].shape[1:],
+            ),
+            dynamic_rec_seq,
+        ],
+        dim=1,
+    )
+    with torch.no_grad():
+        psnr = -10.0 * torch.log10(
+            torch.nn.functional.mse_loss(full_rec, x).clamp_min(1e-12)
+        )
+    losses = dict(prefix_losses)
+    losses.update(
+        {
+            "loss": loss,
+            "psnr": psnr,
+            "loss_rec": loss_rec,
+            "kl_dyn": loss_kl_dyn,
+            "shooting_anchor_kl": anchor_kl_sum,
+            "shooting_anchor_displacement": anchor_displacement,
+            "shooting_num_future_anchors": torch.tensor(
+                len(anchor_kls), device=x.device, dtype=x.dtype
+            ),
+            "shooting_num_prior_frames": torch.tensor(
+                len(prior_indices), device=x.device, dtype=x.dtype
+            ),
+            "shooting_num_blocks": torch.tensor(
+                schedule["num_blocks"], device=x.device, dtype=x.dtype
+            ),
+        }
+    )
+    output = dict(prefix_output)
+    output["rec"] = full_rec.reshape(-1, *full_rec.shape[2:])
+    output["shooting_anchor_indices"] = posterior_indices
+    output["shooting_prior_indices"] = sorted(prior_indices)
+    output["shooting_blocks"] = list(schedule["blocks"])
+    output["shooting_schedule_seed"] = int(schedule_seed)
+    output["shooting_full_rec"] = full_rec
+    return output, losses
+
+
 def interleaved_forward_and_loss(
     model,
     x,
@@ -541,6 +1261,7 @@ def interleaved_forward_and_loss(
     kl_balance: float,
     recon_loss_type: str,
     recon_loss_func,
+    schedule_seed=None,
     dynamic_discount=None,
     proposal_context_indices=None,
     proposal_context_aggregate="pool_nms",
@@ -553,6 +1274,34 @@ def interleaved_forward_and_loss(
         raise ValueError(
             "Interleaved shooting currently requires beta_dyn_rec=1.0 "
             "for uniform per-frame reconstruction supervision"
+        )
+    schedule_mode = str(
+        resolved_config.get("shooting_schedule_mode", "regular_anchors")
+    )
+    if schedule_mode == "random_prior_blocks":
+        if schedule_seed is None:
+            schedule_seed = int(resolved_config["shooting_schedule_seed"])
+        return _random_prior_blocks_forward_and_loss(
+            model,
+            x,
+            resolved_config=resolved_config,
+            schedule_seed=int(schedule_seed),
+            deterministic=deterministic,
+            warmup=warmup,
+            noisy=noisy,
+            train_enc_prior=train_enc_prior,
+            num_static_frames=num_static_frames,
+            apply_bg_shuffle=apply_bg_shuffle,
+            offset_scale=offset_scale,
+            beta_kl=beta_kl,
+            beta_dyn=beta_dyn,
+            beta_rec=beta_rec,
+            kl_balance=kl_balance,
+            recon_loss_type=recon_loss_type,
+            recon_loss_func=recon_loss_func,
+            proposal_context_indices=proposal_context_indices,
+            proposal_context_aggregate=proposal_context_aggregate,
+            proposal_context_scale_source=proposal_context_scale_source,
         )
     batch, total_time = x.shape[:2]
     expected_time = int(resolved_config["train_sequence_length"])

@@ -683,6 +683,9 @@ def train_ddlp(
     losses_latent_overshooting_weight = []
     losses_shooting_anchor_kl = []
     losses_shooting_anchor_displacement = []
+    losses_shooting_num_future_anchors = []
+    losses_shooting_num_prior_frames = []
+    losses_shooting_num_blocks = []
 
     # initialize validation statistics
     valid_loss = best_valid_loss = 1e8
@@ -796,6 +799,9 @@ def train_ddlp(
         batch_losses_latent_overshooting_weight = []
         batch_losses_shooting_anchor_kl = []
         batch_losses_shooting_anchor_displacement = []
+        batch_losses_shooting_num_future_anchors = []
+        batch_losses_shooting_num_prior_frames = []
+        batch_losses_shooting_num_blocks = []
         batch_psnrs = []
 
         epoch_step_limit = iter_per_epoch
@@ -853,6 +859,11 @@ def train_ddlp(
             if interleaved_training and run_dynamics:
                 x = x_full[:, :train_sequence_length].contiguous()
                 x_prior = x
+                shooting_schedule_seed = (
+                    int(shooting_config.get('shooting_schedule_seed', seed))
+                    + epoch * 1_000_003
+                    + batch_index
+                )
                 model_output, all_losses = interleaved_forward_and_loss(
                     model,
                     x,
@@ -871,6 +882,7 @@ def train_ddlp(
                     kl_balance=kl_balance,
                     recon_loss_type=recon_loss_type,
                     recon_loss_func=recon_loss_func,
+                    schedule_seed=shooting_schedule_seed,
                     dynamic_discount=discount,
                     proposal_context_indices=proposal_context_indices,
                     proposal_context_aggregate=proposal_context_aggregate,
@@ -1085,6 +1097,20 @@ def train_ddlp(
                     all_losses['shooting_anchor_displacement']
                     .detach().cpu().item()
                 )
+                batch_losses_shooting_num_future_anchors.append(
+                    all_losses['shooting_num_future_anchors']
+                    .detach().cpu().item()
+                )
+                batch_losses_shooting_num_prior_frames.append(
+                    all_losses['shooting_num_prior_frames']
+                    .detach().cpu().item()
+                )
+                batch_losses_shooting_num_blocks.append(
+                    all_losses.get(
+                        'shooting_num_blocks',
+                        torch.zeros((), device=x.device, dtype=loss.dtype),
+                    ).detach().cpu().item()
+                )
             
             # progress bar
             if epoch < warmup_epoch:
@@ -1133,6 +1159,21 @@ def train_ddlp(
             if batch_losses_shooting_anchor_displacement
             else 0.0
         )
+        losses_shooting_num_future_anchors.append(
+            np.mean(batch_losses_shooting_num_future_anchors)
+            if batch_losses_shooting_num_future_anchors
+            else 0.0
+        )
+        losses_shooting_num_prior_frames.append(
+            np.mean(batch_losses_shooting_num_prior_frames)
+            if batch_losses_shooting_num_prior_frames
+            else 0.0
+        )
+        losses_shooting_num_blocks.append(
+            np.mean(batch_losses_shooting_num_blocks)
+            if batch_losses_shooting_num_blocks
+            else 0.0
+        )
         if len(batch_psnrs) > 0:
             psnrs.append(np.mean(batch_psnrs))
             
@@ -1156,13 +1197,29 @@ def train_ddlp(
                 f'timestep_horizon_extended: {timestep_horizon_extended}\n'
             )
         if interleaved_training:
+            schedule_mode = shooting_config['shooting_schedule_mode']
             log_str += (
                 'shooting anchor KL/displacement: '
                 f'{losses_shooting_anchor_kl[-1]:.3f} / '
                 f'{losses_shooting_anchor_displacement[-1]:.3f}, '
-                f'spacing: {shooting_config["shooting_anchor_spacing"]}, '
+                f'schedule: {schedule_mode}, '
+                f'prior frames: {losses_shooting_num_prior_frames[-1]:.2f}, '
+                f'future anchors: '
+                f'{losses_shooting_num_future_anchors[-1]:.2f}, '
+                f'blocks: {losses_shooting_num_blocks[-1]:.2f}, '
                 f'optimizer_step: {optimizer_step}\n'
             )
+            if schedule_mode == 'regular_anchors':
+                log_str += (
+                    'shooting spacing: '
+                    f'{shooting_config["shooting_anchor_spacing"]}\n'
+                )
+            else:
+                log_str += (
+                    'shooting block lengths/count probabilities: '
+                    f'{list(shooting_config["shooting_block_lengths"])} / '
+                    f'{list(zip(shooting_config["shooting_num_blocks"], shooting_config["shooting_num_blocks_prob"]))}\n'
+                )
         if proposal_freeze_epoch is not None:
             log_str += (
                 f'proposal_freeze: active={proposal_freeze_active}, '
