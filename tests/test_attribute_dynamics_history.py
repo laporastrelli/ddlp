@@ -21,6 +21,9 @@ CELLS = {
     "B_native_delta_no_depth_no_transparency_markov1": 1,
 }
 A_CELL = "A_legacy_no_depth_no_transparency_matched"
+POSITION_VELOCITY_CELL = (
+    "B_position_velocity_native_delta_no_depth_no_transparency_full_history"
+)
 
 
 def make_module(history_length):
@@ -135,6 +138,56 @@ def test_b_native_delta_configs_only_differ_in_ablation_fields():
         for key in configs[0]
         if key not in ignored and configs[0][key] != configs[1][key]
     } == set()
+
+
+def test_position_velocity_cell_b_is_a_strict_motion_prior_ablation():
+    baseline = json.loads(
+        (
+            CONFIG_ROOT
+            / "B_native_delta_no_depth_no_transparency_full_history"
+            / "seed_0.json"
+        ).read_text()
+    )
+    candidate = json.loads(
+        (CONFIG_ROOT / POSITION_VELOCITY_CELL / "seed_0.json").read_text()
+    )
+    allowed_differences = {
+        "dynamics_prior_type",
+        "experiment_cell",
+        "output_dir",
+        "position_prior_type",
+        "resolved_position_prior_type",
+        "run_prefix",
+        "stage2_output_dir",
+    }
+    differing_keys = {
+        key
+        for key in set(baseline) | set(candidate)
+        if baseline.get(key) != candidate.get(key)
+    }
+    assert differing_keys == allowed_differences
+    assert candidate["position_prior_type"] == (
+        "position_velocity_native_delta"
+    )
+    assert candidate["dynamics_prior_type"] == (
+        "position_velocity_native_delta"
+    )
+    assert candidate["resolved_position_prior_type"] == (
+        "position_velocity_native_delta"
+    )
+
+    kwargs = object_dynamics_model_kwargs(candidate)
+    assert kwargs["position_prior_type"] == (
+        "position_velocity_native_delta"
+    )
+    assert kwargs["attribute_prior_type"] == "all_native"
+    assert kwargs["attribute_dynamics_history_length"] == 10
+    assert kwargs["use_depth"] is False
+    assert kwargs["use_transparency"] is False
+    assert candidate["num_epochs"] == 75
+    assert candidate["accelerate_num_processes"] == 2
+    assert candidate["load_model"] is False
+    assert candidate["pretrained_path"] is None
 
 
 def test_disabled_attributes_are_removed_from_native_prediction_contract():

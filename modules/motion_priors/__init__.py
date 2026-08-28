@@ -4,6 +4,7 @@ from .base import MotionPriorOutput, PositionMotionPrior
 from .absolute import (
     AbsolutePositionTransformerPrior,
     PositionOnlyNativeDeltaPrior,
+    PositionVelocityNativeDeltaPrior,
     ScaleContentPairBiasNativeDeltaPrior,
     ScaleContentConditionedNativeDeltaPrior,
     ScaleConditionedNativeDeltaPrior,
@@ -25,6 +26,7 @@ __all__ = [
     "PositionMotionPrior",
     "AbsolutePositionTransformerPrior",
     "PositionOnlyNativeDeltaPrior",
+    "PositionVelocityNativeDeltaPrior",
     "ScaleContentPairBiasNativeDeltaPrior",
     "ScaleContentConditionedNativeDeltaPrior",
     "ScaleConditionedNativeDeltaPrior",

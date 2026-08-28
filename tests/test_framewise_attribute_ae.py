@@ -285,6 +285,39 @@ def test_object_dynamics_wires_burnin_content_into_scale_content_prior():
     )
 
 
+def test_object_dynamics_wires_position_velocity_native_delta_prior():
+    torch.manual_seed(33)
+    model = _tiny_model(
+        "proposal_local_head_framewise",
+        num_static_frames=2,
+        position_prior_type="position_velocity_native_delta",
+    )
+    video = torch.rand(1, 3, 3, 32, 32)
+    output = model(
+        video,
+        deterministic=True,
+        use_tracking_encoder=False,
+        run_dynamics=True,
+    )
+
+    assert model.position_prior_type == "position_velocity_native_delta"
+    assert model.position_dyn_module.input_projection[0].in_features == 4
+    assert output["mu_dyn"].shape == (1, 2, 2, 2)
+    assert output["logvar_dyn"].shape == (1, 2, 2, 2)
+    assert output["dynamics_diagnostics"]["velocity"].shape == (
+        1,
+        2,
+        2,
+        2,
+    )
+    assert output["dynamics_diagnostics"]["delta_velocity"].shape == (
+        1,
+        2,
+        2,
+        2,
+    )
+
+
 def test_object_dynamics_wires_static_attributes_into_pair_bias_priors():
     video = torch.rand(1, 3, 3, 32, 32)
     for prior_type, expects_content in (

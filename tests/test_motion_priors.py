@@ -11,6 +11,7 @@ from modules.motion_priors.base import (
 )
 from modules.motion_priors.absolute import (
     PositionOnlyNativeDeltaPrior,
+    PositionVelocityNativeDeltaPrior,
     ScaleContentPairBiasNativeDeltaPrior,
     ScaleContentConditionedNativeDeltaPrior,
     ScaleConditionedNativeDeltaPrior,
@@ -268,6 +269,10 @@ def test_dataset_factory_resolution():
         == "position_only_native_delta"
     )
     assert (
+        resolve_position_prior_type("velocity_native_delta", "balls")
+        == "position_velocity_native_delta"
+    )
+    assert (
         resolve_position_prior_type("native_delta_scale", "stage2_balls")
         == "scale_conditioned_native_delta"
     )
@@ -319,6 +324,74 @@ def test_factory_builds_position_only_native_delta_prior():
     )
     assert resolved == "position_only_native_delta"
     assert isinstance(prior, PositionOnlyNativeDeltaPrior)
+
+
+def test_position_velocity_native_delta_integrates_constant_velocity():
+    prior = PositionVelocityNativeDeltaPrior(
+        block_size=5,
+        image_size=64,
+        hidden_dim=32,
+        n_head=4,
+        n_layer=1,
+        dt=1.0,
+    ).eval()
+    q0 = torch.tensor([[-0.5, 0.2], [0.4, -0.3]])
+    velocity = torch.tensor([[0.01, 0.02], [-0.02, 0.01]])
+    q = torch.stack([q0 + step * velocity for step in range(5)], dim=0)
+    output = prior(q.unsqueeze(0))
+
+    # The zero-initialized PINT head predicts delta_v=0.  Every transition
+    # with a causal finite difference therefore follows constant velocity.
+    assert torch.allclose(
+        output["mu"][:, 1:],
+        (q[1:] + velocity).unsqueeze(0),
+        atol=1e-6,
+    )
+    assert torch.count_nonzero(
+        output["diagnostics"]["delta_velocity"]
+    ) == 0
+    assert output["velocity"].shape == output["mu"].shape
+    assert prior.input_projection[0].in_features == 4
+
+
+def test_position_velocity_native_delta_rollout_recomputes_velocity():
+    prior = PositionVelocityNativeDeltaPrior(
+        block_size=5,
+        image_size=64,
+        hidden_dim=32,
+        n_head=4,
+        n_layer=1,
+    ).eval()
+    q = torch.tensor(
+        [[[[0.0, 0.0]], [[0.05, -0.02]]]], dtype=torch.float32
+    )
+    rollout = prior.sample(q, steps=3, deterministic=True)
+    expected = torch.tensor(
+        [
+            [0.0, 0.0],
+            [0.05, -0.02],
+            [0.10, -0.04],
+            [0.15, -0.06],
+            [0.20, -0.08],
+        ]
+    ).view(1, 5, 1, 2)
+    assert torch.allclose(rollout, expected, atol=1e-6)
+
+
+def test_factory_builds_position_velocity_native_delta_prior():
+    prior, resolved = build_position_prior(
+        "position_velocity_native_delta",
+        dataset_name="balls",
+        block_size=5,
+        image_size=64,
+        hidden_dim=32,
+        n_head=4,
+        n_layer=1,
+        dt=0.5,
+    )
+    assert resolved == "position_velocity_native_delta"
+    assert isinstance(prior, PositionVelocityNativeDeltaPrior)
+    assert prior.dt == 0.5
 
 
 def _scale_conditioned_native_delta(**kwargs):
