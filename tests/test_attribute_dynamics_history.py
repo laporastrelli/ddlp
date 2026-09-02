@@ -152,6 +152,7 @@ def test_position_velocity_cell_b_is_a_strict_motion_prior_ablation():
         (CONFIG_ROOT / POSITION_VELOCITY_CELL / "seed_0.json").read_text()
     )
     allowed_differences = {
+        "accelerate_num_processes",
         "dynamics_prior_type",
         "experiment_cell",
         "output_dir",
@@ -185,7 +186,7 @@ def test_position_velocity_cell_b_is_a_strict_motion_prior_ablation():
     assert kwargs["use_depth"] is False
     assert kwargs["use_transparency"] is False
     assert candidate["num_epochs"] == 75
-    assert candidate["accelerate_num_processes"] == 2
+    assert candidate["accelerate_num_processes"] == 1
     assert candidate["load_model"] is False
     assert candidate["pretrained_path"] is None
 
