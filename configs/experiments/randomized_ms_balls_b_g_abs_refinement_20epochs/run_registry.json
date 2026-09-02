@@ -1,0 +1,43 @@
+{
+  "repository": "/data2/users/lr4617/ddlp_minimal_equivariant",
+  "dataset": "balls",
+  "paradigm": "randomized_refinement",
+  "num_epochs": 20,
+  "schedule": {
+    "mode": "random_prior_blocks",
+    "block_lengths": [
+      2,
+      3
+    ],
+    "num_blocks": [
+      1,
+      2
+    ],
+    "num_blocks_prob": [
+      0.5,
+      0.5
+    ]
+  },
+  "runs": [
+    {
+      "model": "B",
+      "seed": 0,
+      "shooting_schedule_seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/randomized_ms_balls_b_g_abs_refinement_20epochs/B/schedule_seed_0.json",
+      "source_config": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/gpucluster2/B_native_delta_no_depth_no_transparency_full_history/seed_0/stage1/hparams.json",
+      "source_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/gpucluster2/B_native_delta_no_depth_no_transparency_full_history/seed_0/stage1/saves/stage1_native_best_lpips.pth",
+      "source_checkpoint_sha256": "59048929e3597b62b7b918f69ae2b51d6194ce6576dd48b3dfc7efcc00499779",
+      "output_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/randomized_ms_balls_a_b_g_abs/refinement_20epochs/B/K1_2_L2_3/schedule_seed_0"
+    },
+    {
+      "model": "G_absolute_position",
+      "seed": 0,
+      "shooting_schedule_seed": 0,
+      "config": "/data2/users/lr4617/ddlp_minimal_equivariant/configs/experiments/randomized_ms_balls_b_g_abs_refinement_20epochs/G_absolute_position/schedule_seed_0.json",
+      "source_config": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G_v4_warmstart_position_only_native_delta_prior/seed_0/stage1/hparams.json",
+      "source_checkpoint": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/balls/G_v4_warmstart_position_only_native_delta_prior/seed_0/stage1/saves/stage1_native_best_lpips.pth",
+      "source_checkpoint_sha256": "7b2aece1ce48bbb843d13177973c3445af4b5c7f943780ebaf2459671f333de3",
+      "output_dir": "/data2/users/lr4617/ddlp_minimal_equivariant/outputs/randomized_ms_balls_a_b_g_abs/refinement_20epochs/G_absolute_position/K1_2_L2_3/schedule_seed_0"
+    }
+  ]
+}
