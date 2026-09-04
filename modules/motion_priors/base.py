@@ -92,6 +92,7 @@ class PositionMotionPrior(nn.Module):
         *,
         scale=None,
         content=None,
+        pair_attributes=None,
         environment_tokens=None,
         deterministic=True,
         intervention=None,
@@ -141,12 +142,14 @@ class PositionMotionPrior(nn.Module):
             )
         for step in range(int(steps)):
             context = q_out[:, -self.block_size :]
-            prior = self(
-                context,
-                scale=scale,
-                content=content,
-                environment_tokens=environment_tokens,
-            )
+            prior_kwargs = {
+                "scale": scale,
+                "content": content,
+                "environment_tokens": environment_tokens,
+            }
+            if pair_attributes is not None:
+                prior_kwargs["pair_attributes"] = pair_attributes
+            prior = self(context, **prior_kwargs)
             mu_next = prior["mu"][:, -1:]
             logvar_next = prior["logvar"][:, -1:]
             q_next = (

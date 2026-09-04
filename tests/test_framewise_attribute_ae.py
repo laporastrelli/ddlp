@@ -12,6 +12,9 @@ def _tiny_model(
     background_mode="framewise_debug",
     num_static_frames=2,
     position_prior_type=None,
+    attribute_prior_type="static_broadcast",
+    use_depth=False,
+    use_transparency=False,
 ):
     return ObjectDynamicsDLP(
         cdim=3,
@@ -31,8 +34,8 @@ def _tiny_model(
         pint_heads=1,
         pint_dim=16,
         filtering_heuristic="variance",
-        use_depth=False,
-        use_transparency=False,
+        use_depth=use_depth,
+        use_transparency=use_transparency,
         use_scale=True,
         use_recentering=True,
         composition_mode="premult_alpha",
@@ -48,6 +51,8 @@ def _tiny_model(
         proposal_scale_residual_init=residual_init,
         dynamics_environment_enabled=False,
         position_prior_type=position_prior_type,
+        attribute_prior_type=attribute_prior_type,
+        attribute_dynamics_history_length=3,
     )
 
 
@@ -354,6 +359,83 @@ def test_object_dynamics_wires_static_attributes_into_pair_bias_priors():
         assert (
             "content_static" in diagnostics
         ) is expects_content
+
+
+def test_object_dynamics_builds_all_foreground_pair_bias_attributes():
+    torch.manual_seed(38)
+    video = torch.rand(1, 3, 3, 32, 32)
+    model = _tiny_model(
+        "proposal_local_head",
+        content_mode="framewise_debug",
+        background_mode="framewise_debug",
+        num_static_frames=2,
+        position_prior_type="all_foreground_pair_bias_native_delta",
+        use_depth=True,
+        use_transparency=True,
+    )
+    output = model(
+        video,
+        deterministic=True,
+        use_tracking_encoder=False,
+        run_dynamics=True,
+    )
+    diagnostics = output["dynamics_diagnostics"]
+    attributes = diagnostics["pair_attributes_static"]
+    assert attributes.shape == (1, 2, 7)
+    assert diagnostics["pair_attention_bias"].shape == (1, 1, 2, 2)
+    assert attributes[..., :2].abs().max() <= 1.0
+    assert attributes[..., -2:].abs().max() <= 1.0
+    assert torch.count_nonzero(diagnostics["pair_attention_bias"]) == 0
+
+
+def test_object_dynamics_builds_and_rolls_out_temporal_pair_bias_attributes():
+    torch.manual_seed(39)
+    video = torch.rand(1, 3, 3, 32, 32)
+    model = _tiny_model(
+        "proposal_local_head",
+        content_mode="framewise_debug",
+        background_mode="framewise_debug",
+        num_static_frames=2,
+        position_prior_type=(
+            "temporal_all_foreground_pair_bias_native_delta"
+        ),
+        attribute_prior_type="all_native",
+        use_depth=True,
+        use_transparency=True,
+    )
+    output = model(
+        video,
+        deterministic=True,
+        use_tracking_encoder=False,
+        run_dynamics=True,
+    )
+    diagnostics = output["dynamics_diagnostics"]
+    attributes = diagnostics["pair_attributes_history"]
+    assert attributes.shape == (1, 2, 2, 7)
+    assert diagnostics["pair_attention_bias"].shape == (
+        1,
+        1,
+        2,
+        2,
+        2,
+        2,
+    )
+    assert attributes[..., :2].abs().max() <= 1.0
+    assert attributes[..., -2:].abs().max() <= 1.0
+
+    model.eval()
+    prediction, latents = model.sample(
+        video,
+        cond_steps=2,
+        num_steps=1,
+        deterministic=True,
+        return_z=True,
+    )
+    assert prediction.shape == video.shape
+    assert latents["z_pos"].shape == (1, 3, 2, 2)
+    assert latents["z_scale"].shape == (1, 3, 2, 2)
+    assert latents["z_obj_on"].shape == (1, 3, 2)
+    assert latents["z_depth"].shape == (1, 3, 2, 1)
 
 
 def test_scale_conditioned_rollout_reuses_static_scale_for_future_decode():

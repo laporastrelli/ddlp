@@ -2,6 +2,7 @@ from modules.position_dynamics import V2ModeBPositionPrior
 
 from .collision import FreeCollisionPositionPrior
 from .absolute import (
+    AllForegroundPairBiasNativeDeltaPrior,
     AbsolutePositionTransformerPrior,
     PositionOnlyNativeDeltaPrior,
     PositionVelocityNativeDeltaPrior,
@@ -9,6 +10,7 @@ from .absolute import (
     ScaleContentConditionedNativeDeltaPrior,
     ScaleConditionedNativeDeltaPrior,
     ScalePairBiasNativeDeltaPrior,
+    TemporalAllForegroundPairBiasNativeDeltaPrior,
 )
 from .long_range import GenericLongRangeAccelerationTransformerPrior
 
@@ -84,6 +86,18 @@ def resolve_position_prior_type(prior_type, dataset_name=None):
         ),
         "scale_content_attention_bias_native_delta": (
             "scale_content_pair_bias_native_delta"
+        ),
+        "all_foreground_pair_bias_native_delta": (
+            "all_foreground_pair_bias_native_delta"
+        ),
+        "all_fg_pair_bias_native_delta": (
+            "all_foreground_pair_bias_native_delta"
+        ),
+        "temporal_all_foreground_pair_bias_native_delta": (
+            "temporal_all_foreground_pair_bias_native_delta"
+        ),
+        "temporal_all_fg_pair_bias_native_delta": (
+            "temporal_all_foreground_pair_bias_native_delta"
         ),
         "dataset_default": "dataset_default",
         "auto": "dataset_default",
@@ -343,6 +357,67 @@ def build_position_prior(prior_type, *, dataset_name=None, **kwargs):
                     key: value
                     for key, value in kwargs.items()
                     if key in scale_content_pair_bias_keys
+                }
+            ),
+            resolved,
+        )
+    if resolved == "all_foreground_pair_bias_native_delta":
+        all_foreground_pair_bias_keys = {
+            "block_size",
+            "image_size",
+            "hidden_dim",
+            "n_head",
+            "n_layer",
+            "dropout",
+            "max_delta",
+            "std_min_px",
+            "std_init_px",
+            "std_max_px",
+            "content_dim",
+            "pair_bias_hidden_dim",
+            "pair_bias_symmetric",
+            "pair_bias_max_abs",
+            "pair_bias_num_layers",
+            "pair_bias_detach_static",
+            "pair_bias_content_norm",
+        }
+        return (
+            AllForegroundPairBiasNativeDeltaPrior(
+                **{
+                    key: value
+                    for key, value in kwargs.items()
+                    if key in all_foreground_pair_bias_keys
+                }
+            ),
+            resolved,
+        )
+    if resolved == "temporal_all_foreground_pair_bias_native_delta":
+        temporal_all_foreground_pair_bias_keys = {
+            "block_size",
+            "image_size",
+            "hidden_dim",
+            "n_head",
+            "n_layer",
+            "dropout",
+            "max_delta",
+            "std_min_px",
+            "std_init_px",
+            "std_max_px",
+            "content_dim",
+            "pair_bias_hidden_dim",
+            "pair_bias_symmetric",
+            "pair_bias_max_abs",
+            "pair_bias_directional_max_abs",
+            "pair_bias_num_layers",
+            "pair_bias_detach_static",
+            "pair_bias_content_norm",
+        }
+        return (
+            TemporalAllForegroundPairBiasNativeDeltaPrior(
+                **{
+                    key: value
+                    for key, value in kwargs.items()
+                    if key in temporal_all_foreground_pair_bias_keys
                 }
             ),
             resolved,

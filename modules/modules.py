@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 import torch.nn as nn
 from utils.util_func import spatial_transform, generate_correlation_maps
+from utils.finite_tracking import check_tracking_tensor
 from utils.scale_utils import normalize_scale_for_spatial_transform, validate_scale_bounds
 from utils.variance_utils import bounded_logvar_from_raw
 
@@ -794,7 +795,8 @@ class ParticleAttributeEncoder(nn.Module):
             self.scale_xy_head.weight[:2].zero_()
             self.scale_xy_head.bias[:2].fill_(float(value))
 
-    def forward(self, x, kp, z_scale=None, previous_objects=None):
+    def forward(self, x, kp, z_scale=None, previous_objects=None,
+                finite_context=None):
         # x: [bs, ch, image_size, image_size]
         # kp: [bs, n_kp, 2] in [-1, 1]
         # previous_objects: [bs * n_kp, ch, patch_size, patch_size]
@@ -806,6 +808,16 @@ class ParticleAttributeEncoder(nn.Module):
                                                         z_scale=z_scale, scale_min=self.scale_min,
                                                         scale_max=self.scale_max)
             # [batch_size * n_kp, ch + 1, patch_size, patch_size]
+            if finite_context is not None:
+                correlation_maps = cropped_objects[:, -1:].reshape(
+                    batch_size, n_kp, 1, self.patch_size, self.patch_size
+                )
+                check_tracking_tensor(
+                    correlation_maps,
+                    tensor_name="correlation maps",
+                    timestep=finite_context["timestep"],
+                    video_indices=finite_context.get("video_indices"),
+                )
         else:
             x_repeated = x.unsqueeze(1).repeat(1, n_kp, 1, 1, 1)  # [batch_size, n_kp, ch, image_size, image_size]
             x_repeated = x_repeated.view(-1, *x.shape[1:])  # [batch_size * n_kp, ch, image_size, image_size]

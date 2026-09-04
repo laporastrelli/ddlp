@@ -20,8 +20,11 @@ from utils.latent_overshooting import (
 )
 from utils.interleaved_shooting import (
     interleaved_forward_and_loss,
+    shooting_activation_fraction,
+    stratified_shooting_batch_mask,
     validate_interleaved_config,
 )
+from utils.rng_state import capture_rng_state, restore_rng_state
 from torch.utils.data import DataLoader
 import torchvision.utils as vutils
 import torch.optim as optim
@@ -52,6 +55,67 @@ from utils.model_config import (
 matplotlib.use("Agg")
 torch.backends.cudnn.benchmark = False
 torch.backends.cudnn.deterministic = True
+
+
+_SHOOTING_DIAGNOSTIC_KEYS = (
+    'shooting_position_anchor_kl',
+    'shooting_attribute_kl',
+    'shooting_attribute_kl_scale',
+    'shooting_attribute_kl_content',
+    'shooting_attribute_kl_background',
+    'shooting_prior_frame_rec',
+    'shooting_posterior_frame_rec',
+    'shooting_dynamic_discount_sum',
+    'shooting_anchor_discount_sum',
+    'shooting_attribute_discount_sum',
+    'shooting_reconstruction_denominator',
+    'loss_position_bound',
+    'shooting_schedule_active',
+    'shooting_grad_posterior',
+    'shooting_grad_decoder',
+    'shooting_grad_position_prior',
+    'shooting_grad_attribute_prior',
+)
+
+
+def _named_gradient_norm(model, prefixes):
+    squared = None
+    for name, parameter in model.named_parameters():
+        if parameter.grad is None or not name.startswith(prefixes):
+            continue
+        value = parameter.grad.detach().float().square().sum()
+        squared = value if squared is None else squared + value
+    if squared is None:
+        return torch.zeros((), device=next(model.parameters()).device)
+    return squared.sqrt()
+
+
+def _shooting_gradient_norms(model):
+    return {
+        'shooting_grad_posterior': _named_gradient_norm(
+            model,
+            (
+                'fg_module.particle_attribute_enc.',
+                'fg_module.particle_features_enc.',
+                'bg_module.bg_cnn_enc.',
+                'bg_module.bg_enc.',
+            ),
+        ),
+        'shooting_grad_decoder': _named_gradient_norm(
+            model,
+            (
+                'fg_module.object_dec.',
+                'bg_module.latent_to_feat_map.',
+                'bg_module.dec.',
+            ),
+        ),
+        'shooting_grad_position_prior': _named_gradient_norm(
+            model, ('position_dyn_module.',)
+        ),
+        'shooting_grad_attribute_prior': _named_gradient_norm(
+            model, ('attribute_dyn_module.',)
+        ),
+    }
 
 
 def build_model_from_config(config):
@@ -618,6 +682,15 @@ def train_ddlp(
                     resume_iteration = int(checkpoint['iteration'])
                 if checkpoint.get('optimizer_step', None) is not None:
                     resume_optimizer_step = int(checkpoint['optimizer_step'])
+                require_rng_state = bool(
+                    config.get('require_rng_state_on_resume', False)
+                )
+                if require_rng_state and 'rng_state' not in checkpoint:
+                    raise ValueError(
+                        "This resume requires a checkpoint with rng_state"
+                    )
+                if checkpoint.get('rng_state') is not None:
+                    restore_rng_state(checkpoint['rng_state'])
                 print(f"✓ Loaded complete checkpoint from epoch {checkpoint_epoch}")
                 print(f"  - Model weights: ✓")
                 print(f"  - Optimizer state: ✓")
@@ -631,6 +704,8 @@ def train_ddlp(
                         "  - Optimizer step: ✓ "
                         f"(optimizer_step={resume_optimizer_step})"
                     )
+                if checkpoint.get('rng_state') is not None:
+                    print("  - RNG state: ✓")
                 print(f"  - Training will resume at epoch {train_start_epoch}")
             else:
                 # OLD FORMAT: Only model state_dict (no optimizer/scheduler)
@@ -686,6 +761,9 @@ def train_ddlp(
     losses_shooting_num_future_anchors = []
     losses_shooting_num_prior_frames = []
     losses_shooting_num_blocks = []
+    shooting_epoch_diagnostics = {
+        key: [] for key in _SHOOTING_DIAGNOSTIC_KEYS
+    }
 
     # initialize validation statistics
     valid_loss = best_valid_loss = 1e8
@@ -802,6 +880,15 @@ def train_ddlp(
         batch_losses_shooting_num_future_anchors = []
         batch_losses_shooting_num_prior_frames = []
         batch_losses_shooting_num_blocks = []
+        batch_shooting_diagnostics = {
+            key: [] for key in _SHOOTING_DIAGNOSTIC_KEYS
+        }
+        batch_shooting_schedule_groups = {
+            'K1': [],
+            'K2': [],
+            'L2': [],
+            'L3': [],
+        }
         batch_psnrs = []
 
         epoch_step_limit = iter_per_epoch
@@ -811,6 +898,15 @@ def train_ddlp(
             )
         epoch_microbatch_limit = (
             epoch_step_limit * gradient_accumulation_steps
+        )
+        shooting_fraction_epoch = (
+            shooting_activation_fraction(shooting_config, epoch)
+            if interleaved_training and epoch_state.run_dynamics
+            else 0.0
+        )
+        shooting_batch_mask = stratified_shooting_batch_mask(
+            epoch_microbatch_limit,
+            shooting_fraction_epoch,
         )
         pbar = tqdm(total=epoch_step_limit)
         optimizer.zero_grad()
@@ -883,6 +979,7 @@ def train_ddlp(
                     recon_loss_type=recon_loss_type,
                     recon_loss_func=recon_loss_func,
                     schedule_seed=shooting_schedule_seed,
+                    shooting_active=shooting_batch_mask[batch_index],
                     dynamic_discount=discount,
                     proposal_context_indices=proposal_context_indices,
                     proposal_context_aggregate=proposal_context_aggregate,
@@ -1017,6 +1114,12 @@ def train_ddlp(
 
             loss = all_losses['loss']
             (loss / float(gradient_accumulation_steps)).backward()
+            if (
+                interleaved_training
+                and run_dynamics
+                and int(shooting_config.get('shooting_objective_version', 1)) == 2
+            ):
+                all_losses.update(_shooting_gradient_norms(model))
             accumulation_boundary = (
                 (batch_index + 1) % gradient_accumulation_steps == 0
             )
@@ -1111,6 +1214,25 @@ def train_ddlp(
                         torch.zeros((), device=x.device, dtype=loss.dtype),
                     ).detach().cpu().item()
                 )
+                for key in _SHOOTING_DIAGNOSTIC_KEYS:
+                    if key in all_losses:
+                        batch_shooting_diagnostics[key].append(
+                            all_losses[key].detach().cpu().item()
+                        )
+                if bool(model_output.get('shooting_schedule_active', False)):
+                    blocks = model_output.get('shooting_blocks', [])
+                    block_count_key = f'K{len(blocks)}'
+                    batch_loss_value = loss.detach().cpu().item()
+                    if block_count_key in batch_shooting_schedule_groups:
+                        batch_shooting_schedule_groups[
+                            block_count_key
+                        ].append(batch_loss_value)
+                    for block_length in {length for _, length in blocks}:
+                        length_key = f'L{block_length}'
+                        if length_key in batch_shooting_schedule_groups:
+                            batch_shooting_schedule_groups[length_key].append(
+                                batch_loss_value
+                            )
             
             # progress bar
             if epoch < warmup_epoch:
@@ -1174,6 +1296,11 @@ def train_ddlp(
             if batch_losses_shooting_num_blocks
             else 0.0
         )
+        for key in _SHOOTING_DIAGNOSTIC_KEYS:
+            values = batch_shooting_diagnostics[key]
+            shooting_epoch_diagnostics[key].append(
+                float(np.mean(values)) if values else 0.0
+            )
         if len(batch_psnrs) > 0:
             psnrs.append(np.mean(batch_psnrs))
             
@@ -1219,6 +1346,50 @@ def train_ddlp(
                     'shooting block lengths/count probabilities: '
                     f'{list(shooting_config["shooting_block_lengths"])} / '
                     f'{list(zip(shooting_config["shooting_num_blocks"], shooting_config["shooting_num_blocks_prob"]))}\n'
+                )
+            if int(shooting_config.get('shooting_objective_version', 1)) == 2:
+                diag = {
+                    key: shooting_epoch_diagnostics[key][-1]
+                    for key in _SHOOTING_DIAGNOSTIC_KEYS
+                }
+                log_str += (
+                    'shooting v2 rec prior/posterior: '
+                    f'{diag["shooting_prior_frame_rec"]:.3f} / '
+                    f'{diag["shooting_posterior_frame_rec"]:.3f}, '
+                    'KL position/attributes: '
+                    f'{diag["shooting_position_anchor_kl"]:.3f} / '
+                    f'{diag["shooting_attribute_kl"]:.3f}, '
+                    f'position bound: {diag["loss_position_bound"]:.6f}\n'
+                    'shooting v2 active fraction/discount sums/rec denominator: '
+                    f'{diag["shooting_schedule_active"]:.3f} / '
+                    f'{diag["shooting_dynamic_discount_sum"]:.3f} / '
+                    f'{diag["shooting_anchor_discount_sum"]:.3f} / '
+                    f'{diag["shooting_attribute_discount_sum"]:.3f} / '
+                    f'{diag["shooting_reconstruction_denominator"]:.1f}\n'
+                    'shooting v2 gradient norms posterior/decoder/position-prior/'
+                    'attribute-prior: '
+                    f'{diag["shooting_grad_posterior"]:.3f} / '
+                    f'{diag["shooting_grad_decoder"]:.3f} / '
+                    f'{diag["shooting_grad_position_prior"]:.3f} / '
+                    f'{diag["shooting_grad_attribute_prior"]:.3f}\n'
+                )
+                active_count = int(round(sum(
+                    batch_shooting_diagnostics['shooting_schedule_active']
+                )))
+                empty_count = (
+                    len(batch_shooting_diagnostics['shooting_schedule_active'])
+                    - active_count
+                )
+                grouped = {
+                    key: (float(np.mean(values)) if values else float('nan'))
+                    for key, values in batch_shooting_schedule_groups.items()
+                }
+                log_str += (
+                    f'shooting v2 executed shooting/empty batches: '
+                    f'{active_count} / {empty_count}; '
+                    'loss by K1/K2/L2/L3: '
+                    f'{grouped["K1"]:.3f} / {grouped["K2"]:.3f} / '
+                    f'{grouped["L2"]:.3f} / {grouped["L3"]:.3f}\n'
                 )
         if proposal_freeze_epoch is not None:
             log_str += (
@@ -1369,6 +1540,7 @@ def train_ddlp(
                 'epoch': epoch,
                 'iteration': iteration,
                 'optimizer_step': optimizer_step,
+                'rng_state': capture_rng_state(),
                 **checkpoint_metadata,
             }
             torch.save(checkpoint, os.path.join(save_dir, f'{ds}_ddlp{run_prefix}.pth'))
@@ -1378,9 +1550,12 @@ def train_ddlp(
                     save_dir, f'{checkpoint_alias_prefix}_last.pth'
                 ),
             )
-            animate_trajectory_ddlp(model, config, epoch, device=device, fig_dir=fig_dir,
-                                    timestep_horizon=train_animation_horizon,
-                                    num_trajetories=1, train=True, cond_steps=cond_steps)
+            if epoch >= start_epoch:
+                animate_trajectory_ddlp(model, config, epoch, device=device, fig_dir=fig_dir,
+                                        timestep_horizon=train_animation_horizon,
+                                        num_trajetories=1, train=True, cond_steps=cond_steps)
+            else:
+                print(f"skipping trajectory animations until start_dyn_epoch={start_epoch}")
             print("validation step...")
             # Validation ELBO uses timestep_horizon (model's max capacity)
             # Long-range forecasting happens in animate_trajectory_ddlp which uses animation_horizon
@@ -1410,6 +1585,7 @@ def train_ddlp(
                     'epoch': epoch,
                     'iteration': iteration,
                     'optimizer_step': optimizer_step,
+                    'rng_state': capture_rng_state(),
                     **checkpoint_metadata,
                 }
                 torch.save(checkpoint,
@@ -1422,7 +1598,7 @@ def train_ddlp(
                     ),
                 )
             torch.cuda.empty_cache()
-            if eval_im_metrics and epoch > 0:
+            if eval_im_metrics and epoch > 0 and epoch >= start_epoch:
                 # Use validation_horizon for image metrics evaluation.
                 valid_imm_results = eval_ddlp_im_metric(model, device, config,
                                                         timestep_horizon=validation_horizon, val_mode='val',
@@ -1433,7 +1609,7 @@ def train_ddlp(
                 val_lpips = valid_imm_results['lpips']
                 print(log_str)
                 log_line(log_dir, log_str)
-                if (not torch.isinf(torch.tensor(val_lpips))) and (best_val_lpips > val_lpips):
+                if torch.isfinite(torch.tensor(val_lpips)) and (best_val_lpips > val_lpips):
                     log_str = f'validation lpips updated: {best_val_lpips:.3f} -> {val_lpips:.3f}\n'
                     print(log_str)
                     log_line(log_dir, log_str)
@@ -1446,6 +1622,7 @@ def train_ddlp(
                         'epoch': epoch,
                         'iteration': iteration,
                         'optimizer_step': optimizer_step,
+                        'rng_state': capture_rng_state(),
                         **checkpoint_metadata,
                     }
                     torch.save(checkpoint,
@@ -1498,6 +1675,7 @@ def train_ddlp(
         'epoch': last_completed_epoch,
         'iteration': iteration,
         'optimizer_step': optimizer_step,
+        'rng_state': capture_rng_state(),
         **checkpoint_metadata,
     }
     torch.save(

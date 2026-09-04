@@ -16,6 +16,7 @@ from datasets.get_dataset import get_video_dataset, get_image_dataset
 from utils.util_func import plot_keypoints_on_image_batch, animate_trajectories, \
     plot_bb_on_image_batch_from_z_scale_nms, plot_bb_on_image_batch_from_masks_nms
 from utils.model_config import proposal_context_indices_for_epoch
+from utils.finite_tracking import NonFiniteTrackingError
 
 
 def _object_debug_rows(cropped_objects_original, dec_objects_original, bg, max_imgs):
@@ -358,9 +359,10 @@ def evaluate_validation_elbo_dyn(model, config, epoch, batch_size=100, recon_los
             vutils.save_image(
                 obj_debug_rows.data.cpu(), '{}/image_obj_valid_{}.jpg'.format(fig_dir, epoch),
                 nrow=8, pad_value=1)
-        animate_trajectory_ddlp(model, config, epoch, device=device, fig_dir=fig_dir, prefix='valid_',
-                                timestep_horizon=animation_horizon, num_trajetories=1,
-                                accelerator=accelerator, train=False, cond_steps=cond_steps)
+        if epoch >= start_epoch:
+            animate_trajectory_ddlp(model, config, epoch, device=device, fig_dir=fig_dir, prefix='valid_',
+                                    timestep_horizon=animation_horizon, num_trajetories=1,
+                                    accelerator=accelerator, train=False, cond_steps=cond_steps)
     return np.mean(elbos)
 
 
@@ -407,12 +409,23 @@ def animate_trajectory_ddlp(model, config, epoch, device=torch.device('cpu'), fi
     )
     # forward pass
     with torch.no_grad():
-        preds = model.sample(x_horizon, num_steps=effective_horizon - effective_cond_steps,
-                             deterministic=deterministic, bg_masks_from_fg=False,
-                             cond_steps=effective_cond_steps,
-                             proposal_context_indices=proposal_context_indices,
-                             proposal_context_aggregate=proposal_context_aggregate,
-                             proposal_context_scale_source=proposal_context_scale_source)
+        try:
+            preds = model.sample(x_horizon, num_steps=effective_horizon - effective_cond_steps,
+                                 deterministic=deterministic, bg_masks_from_fg=False,
+                                 cond_steps=effective_cond_steps,
+                                 proposal_context_indices=proposal_context_indices,
+                                 proposal_context_aggregate=proposal_context_aggregate,
+                                 proposal_context_scale_source=proposal_context_scale_source,
+                                 sequence_indices=range(x_horizon.shape[0]))
+        except NonFiniteTrackingError as error:
+            print(
+                "[trajectory-animation] skipping invalid trajectory batch: "
+                f"{error}"
+            )
+            return False
+        if not bool(torch.isfinite(preds).all()):
+            print("[trajectory-animation] skipping non-finite predictions")
+            return False
         # preds: [bs, timestep_horizon, 3, im_size, im_size]
     for i in range(num_trajetories):
         gt_traj = x_horizon[i].permute(0, 2, 3, 1).data.cpu().numpy()
@@ -425,3 +438,4 @@ def animate_trajectory_ddlp(model, config, epoch, device=torch.device('cpu'), fi
         else:
             animate_trajectories(gt_traj, pred_traj, path=os.path.join(fig_dir, f'{prefix}e{epoch}_traj_anim_{i}.gif'),
                                  duration=duration, rec_to_pred_t=effective_cond_steps)
+    return True

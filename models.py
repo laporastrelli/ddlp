@@ -51,6 +51,7 @@ from utils.loss_functions import (
     VGGDistance,
 )
 from utils.scale_utils import norm_scale_to_logits, scale_logits_to_norm, validate_scale_bounds
+from utils.finite_tracking import check_tracking_tensor
 
 
 def _canonical_scale_mode(mode):
@@ -503,7 +504,7 @@ class FgDLP(nn.Module):
     def encode_all(self, x, deterministic=False, noisy=False, warmup=False, kp_init=None, cropped_objects_prev=None,
                    scale_prev=None, refinement_iter=False, with_offset=True, offset_scale=1.0,
                    sample_position=None, use_mean_for_features=False, scale_override=None,
-                   scale_reference=None):
+                   scale_reference=None, finite_context=None):
         """
         2-stage encoding:
         0. if kp_init is None: create evenly spaced anchors. kp_init is z_base.
@@ -559,7 +560,8 @@ class FgDLP(nn.Module):
         cropped_objects_prev = None if (noisy or warmup) else cropped_objects_prev
         particle_stats_dict = self.particle_attribute_enc(x, z_base.detach(),
                                                           previous_objects=cropped_objects_prev,
-                                                          z_scale=scale_in)
+                                                          z_scale=scale_in,
+                                                          finite_context=finite_context)
         
         # first iteration encodes the refined anchor (z_a), then a second one to lock on target better (z_o)
         if refinement_iter:
@@ -577,7 +579,8 @@ class FgDLP(nn.Module):
             cropped_objects_prev = None if (noisy or warmup) else cropped_objects_prev
             particle_stats_dict = self.particle_attribute_enc(x, z_base.detach(),
                                                               previous_objects=cropped_objects_prev,
-                                                              z_scale=scale_prev)
+                                                              z_scale=scale_prev,
+                                                              finite_context=finite_context)
 
         if with_offset:
             mu_offset_raw = particle_stats_dict['mu']
@@ -599,6 +602,13 @@ class FgDLP(nn.Module):
 
         lobj_on_a = particle_stats_dict['lobj_on_a']
         lobj_on_b = particle_stats_dict['lobj_on_b']
+        if finite_context is not None:
+            check_tracking_tensor(
+                torch.stack((lobj_on_a, lobj_on_b), dim=-1),
+                tensor_name="raw Beta logits",
+                timestep=finite_context["timestep"],
+                video_indices=finite_context.get("video_indices"),
+            )
         mu_depth = particle_stats_dict['mu_depth']
         logvar_depth = particle_stats_dict['logvar_depth']
         if not self.use_depth:
@@ -1845,6 +1855,7 @@ class ObjectDynamicsDLP(nn.Module):
                  dynamics_pair_bias_hidden_dim=64,
                  dynamics_pair_bias_symmetric=True,
                  dynamics_pair_bias_max_abs=1.0,
+                 dynamics_pair_bias_directional_max_abs=1.0,
                  dynamics_pair_bias_num_layers=2,
                  dynamics_pair_bias_detach_static=True,
                  dynamics_pair_bias_content_norm="layernorm",
@@ -2118,6 +2129,9 @@ class ObjectDynamicsDLP(nn.Module):
         self.dynamics_pair_bias_max_abs = float(
             dynamics_pair_bias_max_abs
         )
+        self.dynamics_pair_bias_directional_max_abs = float(
+            dynamics_pair_bias_directional_max_abs
+        )
         self.dynamics_pair_bias_num_layers = int(
             dynamics_pair_bias_num_layers
         )
@@ -2247,6 +2261,9 @@ class ObjectDynamicsDLP(nn.Module):
             pair_bias_hidden_dim=self.dynamics_pair_bias_hidden_dim,
             pair_bias_symmetric=self.dynamics_pair_bias_symmetric,
             pair_bias_max_abs=self.dynamics_pair_bias_max_abs,
+            pair_bias_directional_max_abs=(
+                self.dynamics_pair_bias_directional_max_abs
+            ),
             pair_bias_num_layers=self.dynamics_pair_bias_num_layers,
             pair_bias_detach_static=(
                 self.dynamics_pair_bias_detach_static
@@ -2664,6 +2681,311 @@ class ObjectDynamicsDLP(nn.Module):
             1, min(int(num_static_frames), timestep_horizon)
         )
         return scale_sequence[:, :burnin].mean(dim=1)
+
+    def _build_static_foreground_pair_attributes(
+        self,
+        mu_scale,
+        mu_features,
+        mu_depth,
+        obj_on_a,
+        obj_on_b,
+        batch_size,
+        timestep_horizon,
+        num_static_frames,
+    ):
+        """Build the static c_i used by all-foreground pair biases.
+
+        Every field is derived from posterior means over the burn-in frames.
+        Scale, rendered depth importance, and presence are centered in
+        ``[-1, 1]``; appearance is layer-normalized per slot.  Background is
+        intentionally absent.
+        """
+        burnin = max(
+            1, min(int(num_static_frames), int(timestep_horizon))
+        )
+        scale_sequence = mu_scale.view(
+            batch_size,
+            timestep_horizon,
+            *mu_scale.shape[1:],
+        )[:, :burnin]
+        feature_sequence = mu_features.view(
+            batch_size,
+            timestep_horizon,
+            *mu_features.shape[1:],
+        )[:, :burnin]
+        depth_sequence = mu_depth.view(
+            batch_size,
+            timestep_horizon,
+            *mu_depth.shape[1:],
+        )[:, :burnin]
+        obj_on_a_sequence = obj_on_a.view(
+            batch_size,
+            timestep_horizon,
+            *obj_on_a.shape[1:],
+        )[:, :burnin]
+        obj_on_b_sequence = obj_on_b.view(
+            batch_size,
+            timestep_horizon,
+            *obj_on_b.shape[1:],
+        )[:, :burnin]
+
+        scale_static = (
+            2.0
+            * self._scale_norm_from_logits(scale_sequence).mean(dim=1)
+            - 1.0
+        )
+        content_static = feature_sequence.mean(dim=1)
+        content_static = F.layer_norm(
+            content_static,
+            (self.learned_feature_dim,),
+        )
+        depth_static = (
+            2.0 * torch.sigmoid(-depth_sequence).mean(dim=1) - 1.0
+        )
+        presence_sequence = obj_on_a_sequence / (
+            obj_on_a_sequence + obj_on_b_sequence
+        ).clamp_min(1e-8)
+        presence_static = (
+            2.0 * presence_sequence.mean(dim=1) - 1.0
+        ).unsqueeze(-1)
+        attributes = torch.cat(
+            [
+                scale_static,
+                content_static,
+                depth_static,
+                presence_static,
+            ],
+            dim=-1,
+        )
+        expected = (
+            batch_size,
+            self.n_kp_enc,
+            self.learned_feature_dim + 4,
+        )
+        if tuple(attributes.shape) != expected:
+            raise RuntimeError(
+                "All-foreground pair attributes have shape "
+                f"{tuple(attributes.shape)}, expected {expected}"
+            )
+        return attributes
+
+    def _normalize_foreground_pair_attribute_history(
+        self,
+        scale_logits,
+        features,
+        depth_logits,
+        presence,
+    ):
+        """Form token-wise c[t,i] without temporal aggregation.
+
+        All inputs are posterior/prior means with shape ``[B,T,K,D]``,
+        except presence which may omit its final singleton dimension.
+        Background is deliberately excluded from this descriptor.
+        """
+        if presence.ndim == scale_logits.ndim - 1:
+            presence = presence.unsqueeze(-1)
+        expected_prefix = tuple(scale_logits.shape[:3])
+        values = {
+            "features": features,
+            "depth logits": depth_logits,
+            "presence": presence,
+        }
+        for name, value in values.items():
+            if tuple(value.shape[:3]) != expected_prefix:
+                raise ValueError(
+                    f"{name} history prefix {tuple(value.shape[:3])} "
+                    f"does not match scale prefix {expected_prefix}"
+                )
+        attributes = torch.cat(
+            [
+                2.0 * self._scale_norm_from_logits(scale_logits) - 1.0,
+                F.layer_norm(features, (self.learned_feature_dim,)),
+                2.0 * torch.sigmoid(-depth_logits) - 1.0,
+                2.0 * presence - 1.0,
+            ],
+            dim=-1,
+        )
+        expected = (
+            *expected_prefix,
+            self.learned_feature_dim + 4,
+        )
+        if tuple(attributes.shape) != expected:
+            raise RuntimeError(
+                "Temporal all-foreground pair attributes have shape "
+                f"{tuple(attributes.shape)}, expected {expected}"
+            )
+        return attributes
+
+    def _build_temporal_foreground_pair_attributes(
+        self,
+        mu_scale,
+        mu_features,
+        mu_depth,
+        obj_on_a,
+        obj_on_b,
+        batch_size,
+        timestep_horizon,
+    ):
+        """Build one all-foreground descriptor for every inferred token."""
+        def as_sequence(value):
+            return value.view(
+                batch_size,
+                timestep_horizon,
+                *value.shape[1:],
+            )
+
+        obj_on_a_sequence = as_sequence(obj_on_a)
+        obj_on_b_sequence = as_sequence(obj_on_b)
+        presence = obj_on_a_sequence / (
+            obj_on_a_sequence + obj_on_b_sequence
+        ).clamp_min(1e-8)
+        return self._normalize_foreground_pair_attribute_history(
+            as_sequence(mu_scale),
+            as_sequence(mu_features),
+            as_sequence(mu_depth),
+            presence,
+        )
+
+    def _sample_interleaved_temporal_pair_rollout(
+        self,
+        q,
+        scale,
+        obj_on,
+        depth,
+        features,
+        background,
+        mean_scale,
+        mean_presence,
+        mean_depth,
+        mean_features,
+        *,
+        steps,
+        deterministic,
+        environment_tokens,
+        position_intervention,
+    ):
+        """Alternate B++ motion and attribute predictions one step at a time."""
+        if self.attribute_dyn_module is None:
+            raise RuntimeError(
+                "Temporal pair-bias rollout requires an attribute dynamics "
+                "module; use attribute_prior_type='all_native'"
+            )
+        steps = int(steps)
+        intervention_start = None
+        intervention_scale = None
+        intervention_target = None
+        if position_intervention is not None:
+            intervention_start = int(position_intervention.get("step", 0))
+            intervention_scale = float(
+                position_intervention["residual_scale"]
+            )
+            intervention_target = position_intervention["posterior_target"]
+            if intervention_target.ndim == 3:
+                intervention_target = intervention_target[:, None]
+            if intervention_start < 0 or intervention_start >= steps:
+                raise ValueError(
+                    "Position intervention step must lie within the sampled "
+                    f"horizon; got step={intervention_start}, steps={steps}"
+                )
+            if not 0.0 <= intervention_scale <= 1.0:
+                raise ValueError(
+                    "Position intervention residual_scale must be in [0,1]; "
+                    f"got {intervention_scale}"
+                )
+            expected_tail = (q.shape[0], q.shape[2], q.shape[3])
+            if (
+                intervention_target.ndim != 4
+                or intervention_target.shape[0] != expected_tail[0]
+                or tuple(intervention_target.shape[2:]) != expected_tail[1:]
+            ):
+                raise ValueError(
+                    "Position intervention posterior_target must have shape "
+                    f"[{expected_tail[0]},T,{expected_tail[1]},"
+                    f"{expected_tail[2]}], got "
+                    f"{tuple(intervention_target.shape)}"
+                )
+            if intervention_start + intervention_target.shape[1] > steps:
+                raise ValueError(
+                    "Position intervention schedule extends beyond the "
+                    f"sampled horizon; start={intervention_start}, "
+                    f"targets={intervention_target.shape[1]}, steps={steps}"
+                )
+            intervention_target = intervention_target.to(
+                device=q.device,
+                dtype=q.dtype,
+            )
+
+        for step in range(steps):
+            context_length = min(
+                q.shape[1], self.position_dyn_module.block_size
+            )
+            pair_attributes = (
+                self._normalize_foreground_pair_attribute_history(
+                    mean_scale[:, -context_length:],
+                    mean_features[:, -context_length:],
+                    mean_depth[:, -context_length:],
+                    mean_presence[:, -context_length:],
+                )
+            )
+            step_intervention = None
+            if intervention_target is not None:
+                target_index = step - intervention_start
+                if 0 <= target_index < intervention_target.shape[1]:
+                    step_intervention = {
+                        "step": 0,
+                        "residual_scale": intervention_scale,
+                        "posterior_target": intervention_target[
+                            :, target_index : target_index + 1
+                        ],
+                    }
+            one_step_q = self.position_dyn_module.sample(
+                q[:, -context_length:],
+                steps=1,
+                pair_attributes=pair_attributes,
+                environment_tokens=environment_tokens,
+                deterministic=deterministic,
+                intervention=step_intervention,
+            )
+            q = torch.cat([q, one_step_q[:, -1:]], dim=1)
+            next_attributes = (
+                self.attribute_dyn_module.sample_next_with_positions(
+                    q,
+                    scale,
+                    obj_on,
+                    depth,
+                    features,
+                    background,
+                    deterministic=deterministic,
+                )
+            )
+            scale = torch.cat(
+                [scale, next_attributes["scale"]], dim=1
+            )
+            obj_on = torch.cat(
+                [obj_on, next_attributes["obj_on"]], dim=1
+            )
+            depth = torch.cat(
+                [depth, next_attributes["depth"]], dim=1
+            )
+            features = torch.cat(
+                [features, next_attributes["features"]], dim=1
+            )
+            background = torch.cat(
+                [background, next_attributes["background"]], dim=1
+            )
+            mean_scale = torch.cat(
+                [mean_scale, next_attributes["mu_scale"]], dim=1
+            )
+            mean_presence = torch.cat(
+                [mean_presence, next_attributes["presence_mean"]], dim=1
+            )
+            mean_depth = torch.cat(
+                [mean_depth, next_attributes["mu_depth"]], dim=1
+            )
+            mean_features = torch.cat(
+                [mean_features, next_attributes["mu_features"]], dim=1
+            )
+        return q, scale, obj_on, depth, features, background
 
     def _scale_norm_from_logits(self, scale_logits):
         return self.fg_module._scale_logits_to_norm(scale_logits)
@@ -3519,6 +3841,7 @@ class ObjectDynamicsDLP(nn.Module):
         proposal_context_aggregate="pool_nms",
         proposal_context_scale_source="selected_context",
         position_intervention=None,
+        sequence_indices=None,
     ):
         """
         (Conditioanl) Sampling from DDLP: x is the conditional frames, encoded to latent particles
@@ -3545,7 +3868,8 @@ class ObjectDynamicsDLP(nn.Module):
                                          recenter_bg=recenter_bg,
                                          proposal_context_indices=proposal_context_indices,
                                          proposal_context_aggregate=proposal_context_aggregate,
-                                         proposal_context_scale_source=proposal_context_scale_source)
+                                         proposal_context_scale_source=proposal_context_scale_source,
+                                         sequence_indices=sequence_indices)
 
         x_in = x[:, :timestep_horizon].reshape(-1, *x.shape[2:])  # [bs * T, ...]
         # encoder
@@ -3649,78 +3973,158 @@ class ObjectDynamicsDLP(nn.Module):
                         *bg_mask.shape[1:],
                     )[:, :num_static_frames],
                 )
-            z_dyn = self.position_dyn_module.sample(
-                mu_q_v,
-                steps=num_steps,
-                scale=scale_for_prior,
-                content=z_features_static,
-                environment_tokens=environment_tokens,
-                deterministic=deterministic,
-                intervention=position_intervention,
-            )
-
-            z_features_dyn = torch.cat(
-                [
-                    z_features_context.view(
-                        batch_size, timestep_horizon, *z_features_context.shape[1:]
-                    ),
-                    z_features_static[:, None].expand(
-                        -1, num_steps, -1, -1
-                    ),
-                ],
-                dim=1,
-            )
-            z_scale_dyn = torch.cat(
-                [
-                    z_scale_v,
-                    scale_for_decode[:, None].expand(
-                        -1, num_steps, -1, -1
-                    ),
-                ],
-                dim=1,
-            )
-            z_obj_on_dyn = torch.cat(
-                [
-                    z_obj_on_v,
-                    z_obj_on_v[:, -1:].expand(-1, num_steps, -1),
-                ],
-                dim=1,
-            )
-            z_depth_dyn = torch.cat(
-                [
-                    z_depth_v,
-                    z_depth_v[:, -1:].expand(-1, num_steps, -1, -1),
-                ],
-                dim=1,
-            )
-            z_bg_features_dyn = torch.cat(
-                [
-                    z_bg_features_v,
-                    (
-                        z_bg_static
-                        if z_bg_static is not None
-                        else z_bg_features_v[:, -1]
-                    )[:, None].expand(-1, num_steps, -1),
-                ],
-                dim=1,
-            )
-            if self.attribute_dyn_module is not None:
+            if getattr(
+                self.position_dyn_module,
+                "requires_interleaved_attribute_rollout",
+                False,
+            ):
+                mean_scale = fg_dict["mu_scale"].view(
+                    batch_size,
+                    timestep_horizon,
+                    *fg_dict["mu_scale"].shape[1:],
+                )
+                mean_features = fg_dict["mu_features"].view(
+                    batch_size,
+                    timestep_horizon,
+                    *fg_dict["mu_features"].shape[1:],
+                )
+                mean_depth = fg_dict["mu_depth"].view(
+                    batch_size,
+                    timestep_horizon,
+                    *fg_dict["mu_depth"].shape[1:],
+                )
+                obj_on_a_history = fg_dict["obj_on_a"].view(
+                    batch_size,
+                    timestep_horizon,
+                    *fg_dict["obj_on_a"].shape[1:],
+                )
+                obj_on_b_history = fg_dict["obj_on_b"].view(
+                    batch_size,
+                    timestep_horizon,
+                    *fg_dict["obj_on_b"].shape[1:],
+                )
+                mean_presence = obj_on_a_history / (
+                    obj_on_a_history + obj_on_b_history
+                ).clamp_min(1e-8)
                 (
+                    z_dyn,
                     z_scale_dyn,
                     z_obj_on_dyn,
                     z_depth_dyn,
                     z_features_dyn,
                     z_bg_features_dyn,
-                ) = self.attribute_dyn_module.sample_with_positions(
-                    z_dyn,
+                ) = self._sample_interleaved_temporal_pair_rollout(
+                    mu_q_v,
                     z_scale_v,
                     z_obj_on_v,
                     z_depth_v,
                     z_features_v,
                     z_bg_features_v,
+                    mean_scale,
+                    mean_presence,
+                    mean_depth,
+                    mean_features,
                     steps=num_steps,
                     deterministic=deterministic,
+                    environment_tokens=environment_tokens,
+                    position_intervention=position_intervention,
                 )
+            else:
+                pair_attributes_for_prior = None
+                if getattr(
+                    self.position_dyn_module,
+                    "requires_pair_attributes",
+                    False,
+                ):
+                    pair_attributes_for_prior = (
+                        self._build_static_foreground_pair_attributes(
+                            fg_dict["mu_scale"],
+                            fg_dict["mu_features"],
+                            fg_dict["mu_depth"],
+                            fg_dict["obj_on_a"],
+                            fg_dict["obj_on_b"],
+                            batch_size,
+                            timestep_horizon,
+                            num_static_frames,
+                        )
+                    )
+                z_dyn = self.position_dyn_module.sample(
+                    mu_q_v,
+                    steps=num_steps,
+                    scale=scale_for_prior,
+                    content=z_features_static,
+                    pair_attributes=pair_attributes_for_prior,
+                    environment_tokens=environment_tokens,
+                    deterministic=deterministic,
+                    intervention=position_intervention,
+                )
+
+                z_features_dyn = torch.cat(
+                    [
+                        z_features_context.view(
+                            batch_size,
+                            timestep_horizon,
+                            *z_features_context.shape[1:],
+                        ),
+                        z_features_static[:, None].expand(
+                            -1, num_steps, -1, -1
+                        ),
+                    ],
+                    dim=1,
+                )
+                z_scale_dyn = torch.cat(
+                    [
+                        z_scale_v,
+                        scale_for_decode[:, None].expand(
+                            -1, num_steps, -1, -1
+                        ),
+                    ],
+                    dim=1,
+                )
+                z_obj_on_dyn = torch.cat(
+                    [
+                        z_obj_on_v,
+                        z_obj_on_v[:, -1:].expand(-1, num_steps, -1),
+                    ],
+                    dim=1,
+                )
+                z_depth_dyn = torch.cat(
+                    [
+                        z_depth_v,
+                        z_depth_v[:, -1:].expand(
+                            -1, num_steps, -1, -1
+                        ),
+                    ],
+                    dim=1,
+                )
+                z_bg_features_dyn = torch.cat(
+                    [
+                        z_bg_features_v,
+                        (
+                            z_bg_static
+                            if z_bg_static is not None
+                            else z_bg_features_v[:, -1]
+                        )[:, None].expand(-1, num_steps, -1),
+                    ],
+                    dim=1,
+                )
+                if self.attribute_dyn_module is not None:
+                    (
+                        z_scale_dyn,
+                        z_obj_on_dyn,
+                        z_depth_dyn,
+                        z_features_dyn,
+                        z_bg_features_dyn,
+                    ) = self.attribute_dyn_module.sample_with_positions(
+                        z_dyn,
+                        z_scale_v,
+                        z_obj_on_v,
+                        z_depth_v,
+                        z_features_v,
+                        z_bg_features_v,
+                        steps=num_steps,
+                        deterministic=deterministic,
+                    )
         else:
             if position_intervention is not None:
                 raise ValueError(
@@ -3966,7 +4370,9 @@ class ObjectDynamicsDLP(nn.Module):
                           train_prior=False, num_static_frames=4, continuation_state=None, recenter_bg=None,
                           offset_scale=1.0, proposal_context_indices=None,
                           proposal_context_aggregate="pool_nms",
-                          proposal_context_scale_source="selected_context"):
+                          proposal_context_scale_source="selected_context",
+                          sequence_indices=None,
+                          continuation_refinement_iter=True):
         """
         sequential encoding (+ object decoding) per-timestep, for tracking purposes
         reshape: whether to reshape to [bs * timestep_horizon, ...]
@@ -3976,6 +4382,38 @@ class ObjectDynamicsDLP(nn.Module):
         """
         # x: [bs, T + 1, ...]
         batch_size, timestep_horizon = x.size(0), x.size(1)
+        if sequence_indices is None:
+            sequence_indices = list(range(batch_size))
+        elif torch.is_tensor(sequence_indices):
+            sequence_indices = sequence_indices.detach().cpu().reshape(-1).tolist()
+        else:
+            sequence_indices = list(sequence_indices)
+        if len(sequence_indices) != batch_size:
+            raise ValueError(
+                "sequence_indices must contain one value per video; got "
+                f"{len(sequence_indices)} for batch size {batch_size}"
+            )
+
+        def finite_context(timestep):
+            return {
+                "video_indices": sequence_indices,
+                "timestep": int(timestep),
+            }
+
+        def check_position_and_scale(fg_output, timestep):
+            context = finite_context(timestep)
+            for tensor_name, value in (
+                ("position means", fg_output['z_base'] + fg_output['mu_offset']),
+                ("sampled positions", fg_output['z']),
+                ("scale means", fg_output['mu_scale']),
+                ("sampled scales", fg_output['z_scale']),
+            ):
+                check_tracking_tensor(
+                    value,
+                    tensor_name=tensor_name,
+                    timestep=context["timestep"],
+                    video_indices=context["video_indices"],
+                )
         if x_prior is None:
             x_prior = x
 
@@ -4000,7 +4438,8 @@ class ObjectDynamicsDLP(nn.Module):
             fg_dict = self.fg_module.encode_all(
                 x[:, 0], deterministic=deterministic, 
                 warmup=warmup, noisy=noisy,
-                kp_init=kp_init, refinement_iter=True, 
+                kp_init=kp_init,
+                refinement_iter=bool(continuation_refinement_iter),
                 cropped_objects_prev=cropped_objects_prev, 
                 scale_prev=scale_prev,
                 scale_override=scale_static_override,
@@ -4008,6 +4447,7 @@ class ObjectDynamicsDLP(nn.Module):
                 offset_scale=offset_scale,
                 sample_position=not deterministic,
                 use_mean_for_features=self._use_mean_tracking(),
+                finite_context=finite_context(0),
             )
 
         else:
@@ -4103,10 +4543,12 @@ class ObjectDynamicsDLP(nn.Module):
                                                 sample_position=self._sample_position_for_frame(
                                                     0, deterministic, num_static_frames
                                                 ),
-                                                use_mean_for_features=self._use_mean_tracking())
+                                                use_mean_for_features=self._use_mean_tracking(),
+                                                finite_context=finite_context(0))
             
             kp_p = kp_p.detach()  # freeze w.r.t to kl-divergence
         
+        check_position_and_scale(fg_dict, 0)
         mu = fg_dict['mu']
         logvar = fg_dict['logvar']
 
@@ -4171,7 +4613,9 @@ class ObjectDynamicsDLP(nn.Module):
                                                 sample_position=self._sample_position_for_frame(
                                                     i, deterministic, num_static_frames
                                                 ),
-                                                use_mean_for_features=self._use_mean_tracking())
+                                                use_mean_for_features=self._use_mean_tracking(),
+                                                finite_context=finite_context(i))
+            check_position_and_scale(fg_dict, i)
             mu = fg_dict['mu']
             logvar = fg_dict['logvar']
             z_base = fg_dict['z_base']
@@ -4339,7 +4783,8 @@ class ObjectDynamicsDLP(nn.Module):
                 forward_dyn=True, train_enc_prior=True, num_static_frames=None, continuation_state=None,
                 apply_bg_shuffle=False, use_tracking_encoder=None, run_dynamics=None, offset_scale=1.0,
                 proposal_context_indices=None, proposal_context_aggregate="pool_nms",
-                proposal_context_scale_source="selected_context"):
+                proposal_context_scale_source="selected_context",
+                continuation_refinement_iter=True):
         # x: [bs, T + 1, ...]
         batch_size, timestep_horizon = x.size(0), x.size(1)
         if num_static_frames is None:
@@ -4364,7 +4809,8 @@ class ObjectDynamicsDLP(nn.Module):
                                              offset_scale=offset_scale,
                                              proposal_context_indices=proposal_context_indices,
                                              proposal_context_aggregate=proposal_context_aggregate,
-                                             proposal_context_scale_source=proposal_context_scale_source)
+                                             proposal_context_scale_source=proposal_context_scale_source,
+                                             continuation_refinement_iter=continuation_refinement_iter)
         else:
             # framewise
             x_prior_in = x_in if x_prior is None else x_prior.view(-1, *x_prior.shape[2:])
@@ -4497,6 +4943,41 @@ class ObjectDynamicsDLP(nn.Module):
                         timestep_horizon,
                         *z_features_decode.shape[1:],
                     )[:, :num_static_frames].mean(dim=1)
+                pair_attributes_for_prior = None
+                if getattr(
+                    self.position_dyn_module,
+                    "requires_pair_attributes",
+                    False,
+                ):
+                    if getattr(
+                        self.position_dyn_module,
+                        "requires_temporal_pair_attributes",
+                        False,
+                    ):
+                        pair_attributes_for_prior = (
+                            self._build_temporal_foreground_pair_attributes(
+                                mu_scale,
+                                mu_features,
+                                mu_depth,
+                                obj_on_a,
+                                obj_on_b,
+                                batch_size,
+                                timestep_horizon,
+                            )[:, :-1]
+                        )
+                    else:
+                        pair_attributes_for_prior = (
+                            self._build_static_foreground_pair_attributes(
+                                mu_scale,
+                                mu_features,
+                                mu_depth,
+                                obj_on_a,
+                                obj_on_b,
+                                batch_size,
+                                timestep_horizon,
+                                num_static_frames,
+                            )
+                        )
                 environment_tokens = None
                 if hasattr(self.position_dyn_module, "encode_environment"):
                     environment_tokens = (
@@ -4509,11 +4990,18 @@ class ObjectDynamicsDLP(nn.Module):
                             )[:, :num_static_frames],
                         )
                     )
+                position_prior_kwargs = {
+                    "scale": scale_for_prior,
+                    "content": content_for_prior,
+                    "environment_tokens": environment_tokens,
+                }
+                if pair_attributes_for_prior is not None:
+                    position_prior_kwargs["pair_attributes"] = (
+                        pair_attributes_for_prior
+                    )
                 dyn_out = self.position_dyn_module(
                     q_v,
-                    scale=scale_for_prior,
-                    content=content_for_prior,
-                    environment_tokens=environment_tokens,
+                    **position_prior_kwargs,
                 )
                 mu_dyn = dyn_out["mu"]
                 logvar_dyn = dyn_out["logvar"]

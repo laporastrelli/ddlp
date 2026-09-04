@@ -1,0 +1,36 @@
+{
+  "repository": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant",
+  "experiment": "randomized_ms_b_v2_native_trunks",
+  "runs": [
+    {
+      "dataset": "balls",
+      "cell": "B-TF-trunk",
+      "seed": 0,
+      "config": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/randomized_ms_b_v2_factorial/trunks/seed_0.json",
+      "stage1_dir": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/randomized_ms_b_v2_factorial/trunks/B-TF/seed_0/stage1",
+      "stage1_checkpoint": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/randomized_ms_b_v2_factorial/trunks/B-TF/seed_0/stage1/saves/stage1_native_last.pth",
+      "stage2_dir": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/randomized_ms_b_v2_factorial/trunks/B-TF/seed_0/stage2",
+      "stage2_checkpoint": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/randomized_ms_b_v2_factorial/trunks/B-TF/seed_0/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "B-TF-trunk",
+      "seed": 1,
+      "config": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/randomized_ms_b_v2_factorial/trunks/seed_1.json",
+      "stage1_dir": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/randomized_ms_b_v2_factorial/trunks/B-TF/seed_1/stage1",
+      "stage1_checkpoint": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/randomized_ms_b_v2_factorial/trunks/B-TF/seed_1/stage1/saves/stage1_native_last.pth",
+      "stage2_dir": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/randomized_ms_b_v2_factorial/trunks/B-TF/seed_1/stage2",
+      "stage2_checkpoint": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/randomized_ms_b_v2_factorial/trunks/B-TF/seed_1/stage2/saves/stage2_rollout_best.pth"
+    },
+    {
+      "dataset": "balls",
+      "cell": "B-TF-trunk",
+      "seed": 2,
+      "config": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/randomized_ms_b_v2_factorial/trunks/seed_2.json",
+      "stage1_dir": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/randomized_ms_b_v2_factorial/trunks/B-TF/seed_2/stage1",
+      "stage1_checkpoint": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/randomized_ms_b_v2_factorial/trunks/B-TF/seed_2/stage1/saves/stage1_native_last.pth",
+      "stage2_dir": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/randomized_ms_b_v2_factorial/trunks/B-TF/seed_2/stage2",
+      "stage2_checkpoint": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/randomized_ms_b_v2_factorial/trunks/B-TF/seed_2/stage2/saves/stage2_rollout_best.pth"
+    }
+  ]
+}

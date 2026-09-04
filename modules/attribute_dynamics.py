@@ -159,6 +159,125 @@ class AttributeDynamicsDLP(nn.Module):
     def _sample_gaussian(mu, logvar, deterministic):
         return mu if deterministic else reparameterize(mu, logvar)
 
+    def sample_next_with_positions(
+        self,
+        q,
+        scale,
+        obj_on,
+        depth,
+        features,
+        background,
+        *,
+        deterministic,
+    ):
+        """Sample one attribute token after its position has been generated.
+
+        ``q`` must contain exactly one more time step than each attribute
+        history.  Both the sampled values used for decoding and the prior
+        means used to condition the next B++ motion step are returned.
+        """
+        attribute_length = scale.shape[1]
+        if q.shape[1] != attribute_length + 1:
+            raise ValueError(
+                "One-step attribute rollout requires q to be exactly one "
+                "token longer than its attribute histories; got "
+                f"q={q.shape[1]}, attributes={attribute_length}"
+            )
+        for name, value in {
+            "obj_on": obj_on,
+            "depth": depth,
+            "features": features,
+            "background": background,
+        }.items():
+            if value.shape[1] != attribute_length:
+                raise ValueError(
+                    f"{name} history has length {value.shape[1]}, expected "
+                    f"{attribute_length}"
+                )
+        start = max(0, attribute_length - self.history_length)
+        output = self.forward(
+            q[:, start + 1 : attribute_length + 1],
+            scale[:, start:attribute_length],
+            obj_on[:, start:attribute_length],
+            depth[:, start:attribute_length],
+            features[:, start:attribute_length],
+            background[:, start:attribute_length],
+        )
+        mu_features = output["mu_features"][:, -1:]
+        next_features = self._sample_gaussian(
+            mu_features,
+            output["logvar_features"][:, -1:],
+            deterministic,
+        )
+        mu_background = output["mu_bg_features"][:, -1:]
+        next_background = self._sample_gaussian(
+            mu_background,
+            output["logvar_bg_features"][:, -1:],
+            deterministic,
+        )
+
+        if self.predict_all_native:
+            if self.use_scale:
+                mu_scale = output["mu_scale"][:, -1:]
+                next_scale = self._sample_gaussian(
+                    mu_scale,
+                    output["logvar_scale"][:, -1:],
+                    deterministic,
+                )
+            else:
+                mu_scale = scale[:, -1:]
+                next_scale = mu_scale
+            if self.use_depth:
+                mu_depth = output["mu_depth"][:, -1:]
+                next_depth = self._sample_gaussian(
+                    mu_depth,
+                    output["logvar_depth"][:, -1:],
+                    deterministic,
+                )
+            else:
+                mu_depth = torch.zeros_like(depth[:, -1:])
+                next_depth = mu_depth
+            if self.use_transparency:
+                alpha = output["obj_on_a"][:, -1:].clamp_min(1e-5)
+                beta = output["obj_on_b"][:, -1:].clamp_min(1e-5)
+                presence_mean = alpha / (alpha + beta)
+                next_obj_on = (
+                    presence_mean
+                    if deterministic
+                    else Beta(alpha, beta).sample()
+                )
+            else:
+                presence_mean = torch.ones_like(obj_on[:, -1:])
+                next_obj_on = presence_mean
+        else:
+            mu_scale = scale[:, -1:]
+            next_scale = mu_scale
+            mu_depth = (
+                depth[:, -1:]
+                if self.use_depth
+                else torch.zeros_like(depth[:, -1:])
+            )
+            next_depth = mu_depth
+            presence_mean = (
+                obj_on[:, -1:]
+                if self.use_transparency
+                else torch.ones_like(obj_on[:, -1:])
+            )
+            next_obj_on = presence_mean
+
+        return {
+            "scale": next_scale,
+            "obj_on": next_obj_on,
+            "depth": next_depth,
+            "features": next_features,
+            "background": next_background,
+            "mu_scale": mu_scale,
+            "presence_mean": presence_mean,
+            "mu_depth": mu_depth,
+            "mu_features": mu_features,
+            "mu_background": mu_background,
+        }
+
     def sample_with_positions(
         self,
         q,
@@ -176,74 +295,22 @@ class AttributeDynamicsDLP(nn.Module):
             raise ValueError("q must include conditioning positions")
         for step in range(int(steps)):
             end = context_length + step
-            start = max(0, end - self.history_length)
-            # The motion prior has already generated q[:, end]. Align each
-            # attribute-history token at r with target position q[:, r + 1],
-            # so the final output conditions on the contemporaneous m_end.
-            output = self.forward(
-                q[:, start + 1 : end + 1],
-                scale[:, start:end],
-                obj_on[:, start:end],
-                depth[:, start:end],
-                features[:, start:end],
-                background[:, start:end],
+            next_values = self.sample_next_with_positions(
+                q[:, : end + 1],
+                scale,
+                obj_on,
+                depth,
+                features,
+                background,
+                deterministic=deterministic,
             )
-            mu_features = output["mu_features"][:, -1:]
-            logvar_features = output["logvar_features"][:, -1:]
-            next_features = self._sample_gaussian(
-                mu_features, logvar_features, deterministic
+            features = torch.cat(
+                [features, next_values["features"]], dim=1
             )
-            mu_background = output["mu_bg_features"][:, -1:]
-            logvar_background = output["logvar_bg_features"][:, -1:]
-            next_background = self._sample_gaussian(
-                mu_background, logvar_background, deterministic
-            )
-
-            if self.predict_all_native:
-                if self.use_scale:
-                    mu_scale = output["mu_scale"][:, -1:]
-                    logvar_scale = output["logvar_scale"][:, -1:]
-                    next_scale = self._sample_gaussian(
-                        mu_scale, logvar_scale, deterministic
-                    )
-                else:
-                    next_scale = scale[:, -1:]
-                if self.use_depth:
-                    mu_depth = output["mu_depth"][:, -1:]
-                    logvar_depth = output["logvar_depth"][:, -1:]
-                    next_depth = self._sample_gaussian(
-                        mu_depth, logvar_depth, deterministic
-                    )
-                else:
-                    next_depth = torch.zeros_like(depth[:, -1:])
-                if self.use_transparency:
-                    alpha = output["obj_on_a"][:, -1:].clamp_min(1e-5)
-                    beta = output["obj_on_b"][:, -1:].clamp_min(1e-5)
-                    next_obj_on = (
-                        alpha / (alpha + beta)
-                        if deterministic
-                        else Beta(alpha, beta).sample()
-                    )
-                else:
-                    next_obj_on = torch.ones_like(obj_on[:, -1:])
-            else:
-                next_scale = scale[:, -1:]
-                next_depth = (
-                    depth[:, -1:]
-                    if self.use_depth
-                    else torch.zeros_like(depth[:, -1:])
-                )
-                next_obj_on = (
-                    obj_on[:, -1:]
-                    if self.use_transparency
-                    else torch.ones_like(obj_on[:, -1:])
-                )
-
-            features = torch.cat([features, next_features], dim=1)
             background = torch.cat(
-                [background, next_background], dim=1
+                [background, next_values["background"]], dim=1
             )
-            scale = torch.cat([scale, next_scale], dim=1)
-            depth = torch.cat([depth, next_depth], dim=1)
-            obj_on = torch.cat([obj_on, next_obj_on], dim=1)
+            scale = torch.cat([scale, next_values["scale"]], dim=1)
+            depth = torch.cat([depth, next_values["depth"]], dim=1)
+            obj_on = torch.cat([obj_on, next_values["obj_on"]], dim=1)
         return scale, obj_on, depth, features, background

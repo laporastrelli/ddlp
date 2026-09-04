@@ -50,6 +50,7 @@ from utils.model_config import (
     object_dynamics_model_kwargs,
     proposal_context_log_message,
 )
+from utils.interleaved_shooting import validate_interleaved_config
 from eval.eval_model import evaluate_validation_elbo_dyn, animate_trajectory_ddlp
 from eval.eval_gen_metrics import eval_ddlp_im_metric
 from accelerate import Accelerator, DistributedDataParallelKwargs
@@ -79,6 +80,13 @@ def train_ddlp(
         if num_epochs_override <= 0:
             raise ValueError("num_epochs_override must be positive")
         config['num_epochs'] = num_epochs_override
+    shooting_config = validate_interleaved_config(config)
+    if shooting_config["probabilistic_regime"] == "interleaved":
+        raise RuntimeError(
+            "Interleaved shooting is implemented only in train_ddlp.py. "
+            "Use experiments/run_matrix.py --trainer single; the Accelerate "
+            "trainer previously ignored the interleaved objective."
+        )
     dynamics_mode_cfg = str(config.get('dynamics_mode', 'scheduled')).strip().lower()
     find_unused_parameters = (
         config['start_dyn_epoch'] > 0
@@ -128,6 +136,11 @@ def train_ddlp(
         )
     lr = config['lr']
     num_epochs = config['num_epochs']
+    max_train_steps = config.get('max_train_steps')
+    if max_train_steps is not None:
+        max_train_steps = int(max_train_steps)
+        if max_train_steps <= 0:
+            raise ValueError("max_train_steps must be positive when provided")
     topk = min(config['topk'], config['n_kp_enc'])  # top-k particles to plot
     eval_epoch_freq = config['eval_epoch_freq']
     weight_decay = config['weight_decay']
@@ -564,10 +577,14 @@ def train_ddlp(
 
     proposal_freeze_last_active = None
     proposal_context_last_message = None
+    optimizer_steps_this_run = 0
+    reached_max_train_steps = False
+    last_epoch = train_start_epoch - 1
     proposal_context_configured = str(
         config.get('proposal_context_mode', 'none')
     ).strip().lower() not in {'', 'none', 'off', 'false', 'disabled', 'legacy', 'first_frame'}
     for epoch in range(train_start_epoch, num_epochs):
+        last_epoch = epoch
         model.train()
         epoch_state = resolve_stage1_epoch_state(
             config,
@@ -773,6 +790,11 @@ def train_ddlp(
                 # torch.nn.utils.clip_grad_norm_(model.module.fg_module.prior.parameters(), 0.1)
                 optimizer.step()
                 optimizer.zero_grad()
+                optimizer_steps_this_run += 1
+                reached_max_train_steps = (
+                    max_train_steps is not None
+                    and optimizer_steps_this_run >= max_train_steps
+                )
 
             # output for logging and plotting
             mu_p = model_output['kp_p']
@@ -843,6 +865,9 @@ def train_ddlp(
                              kl=loss_kl.data.cpu().item(), on_l1=obj_on_l1.cpu().item(),
                              kl_dyn=loss_kl_dyn.data.cpu().item(),
                              kl_over=loss_latent_overshooting.data.cpu().item())
+
+            if reached_max_train_steps:
+                break
 
             # break  # for debug
         pbar.close()
@@ -936,6 +961,13 @@ def train_ddlp(
         # wait an unwrap model
         accelerator.wait_for_everyone()
         unwrapped_model = accelerator.unwrap_model(model)
+
+        if reached_max_train_steps:
+            accelerator.print(
+                "reached max_train_steps="
+                f"{max_train_steps}; skipping epoch validation and stopping"
+            )
+            break
 
         if epoch % eval_epoch_freq == 0 or epoch == num_epochs - 1:
             if accelerator.is_main_process:
@@ -1031,9 +1063,12 @@ def train_ddlp(
                     checkpoint,
                     os.path.join(save_dir, 'stage1_native_last.pth'),
                 )
-            animate_trajectory_ddlp(unwrapped_model, config, epoch, device=accelerator.device, fig_dir=fig_dir,
-                                    timestep_horizon=train_animation_horizon, num_trajetories=1,
-                                    accelerator=accelerator, train=True, cond_steps=cond_steps)
+            if epoch >= start_epoch:
+                animate_trajectory_ddlp(unwrapped_model, config, epoch, device=accelerator.device, fig_dir=fig_dir,
+                                        timestep_horizon=train_animation_horizon, num_trajetories=1,
+                                        accelerator=accelerator, train=True, cond_steps=cond_steps)
+            else:
+                accelerator.print(f"skipping trajectory animations until start_dyn_epoch={start_epoch}")
             eval_model = unwrapped_model
             accelerator.print("validation step...")
             # Validation ELBO uses timestep_horizon (model's max capacity).
@@ -1073,7 +1108,7 @@ def train_ddlp(
                     os.path.join(save_dir, 'stage1_native_best.pth'),
                 )
             torch.cuda.empty_cache()
-            if eval_im_metrics and epoch > 0:
+            if eval_im_metrics and epoch > 0 and epoch >= start_epoch:
                 if accelerator.is_main_process:
                     valid_imm_results = eval_ddlp_im_metric(unwrapped_model, accelerator.device, config,
                                                             timestep_horizon=validation_horizon, val_mode='val',
@@ -1085,7 +1120,7 @@ def train_ddlp(
                     val_lpips = valid_imm_results['lpips']
                     accelerator.print(log_str)
                     log_line(log_dir, log_str)
-                    if (not torch.isinf(torch.tensor(val_lpips))) and (best_val_lpips > val_lpips):
+                    if torch.isfinite(torch.tensor(val_lpips)) and (best_val_lpips > val_lpips):
                         log_str = f'validation lpips updated: {best_val_lpips:.3f} -> {val_lpips:.3f}\n'
                         accelerator.print(log_str)
                         log_line(log_dir, log_str)
@@ -1145,7 +1180,7 @@ def train_ddlp(
             'model_state_dict': unwrapped_model.state_dict(),
             'optimizer_state_dict': optimizer.state_dict(),
             'scheduler_state_dict': scheduler.state_dict(),
-            'epoch': num_epochs - 1,
+            'epoch': last_epoch,
             'iteration': iteration,
             'training_stage': 'native_ddlp',
         }

@@ -22,6 +22,9 @@ def stage6_position_model_kwargs(config):
         "dynamics_pair_bias_max_abs": config.get(
             "dynamics_pair_bias_max_abs", 1.0
         ),
+        "dynamics_pair_bias_directional_max_abs": config.get(
+            "dynamics_pair_bias_directional_max_abs", 1.0
+        ),
         "dynamics_pair_bias_num_layers": config.get(
             "dynamics_pair_bias_num_layers", 2
         ),

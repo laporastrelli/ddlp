@@ -12,6 +12,7 @@ import argparse
 import json
 from tqdm import tqdm
 from models import ObjectDynamicsDLP
+from utils.finite_tracking import NonFiniteTrackingError
 from utils.model_config import stage6_position_model_kwargs
 # datasets
 from datasets.get_dataset import get_video_dataset, get_image_dataset
@@ -69,6 +70,95 @@ def _evaluate_frame_chunks(evaluator, x, y, chunk_size):
         for name, values in chunk_results.items()
     }
 
+def _sample_valid_auxiliary_trajectories(
+    model,
+    x,
+    *,
+    cond_steps,
+    num_steps,
+    sequence_indices,
+):
+    """Sample a metric batch, isolating and skipping invalid videos."""
+    sample_kwargs = {
+        "cond_steps": cond_steps,
+        "num_steps": num_steps,
+    }
+    try:
+        generated = model.sample(
+            x,
+            sequence_indices=sequence_indices,
+            **sample_kwargs,
+        )
+    except NonFiniteTrackingError as batch_error:
+        print(
+            "[aux-metrics] invalid tracking state in batch; retrying each "
+            f"trajectory separately: {batch_error}"
+        )
+        valid_inputs = []
+        valid_generated = []
+        skipped = []
+        for local_index, video_index in enumerate(sequence_indices):
+            try:
+                generated_one = model.sample(
+                    x[local_index:local_index + 1],
+                    sequence_indices=[video_index],
+                    **sample_kwargs,
+                )
+            except NonFiniteTrackingError as trajectory_error:
+                reason = str(trajectory_error)
+                print(
+                    f"[aux-metrics] skipping video_index={video_index}: "
+                    f"{reason}"
+                )
+                skipped.append({
+                    "video_index": int(video_index),
+                    "reason": reason,
+                })
+                continue
+            if not bool(torch.isfinite(generated_one).all()):
+                reason = "generated trajectory contains non-finite values"
+                print(
+                    f"[aux-metrics] skipping video_index={video_index}: "
+                    f"{reason}"
+                )
+                skipped.append({
+                    "video_index": int(video_index),
+                    "reason": reason,
+                })
+                continue
+            valid_inputs.append(x[local_index:local_index + 1])
+            valid_generated.append(generated_one)
+        if not valid_inputs:
+            return x[:0], None, skipped
+        return (
+            torch.cat(valid_inputs, dim=0),
+            torch.cat(valid_generated, dim=0),
+            skipped,
+        )
+
+    input_finite = torch.isfinite(x).reshape(x.shape[0], -1).all(dim=1)
+    generated_finite = torch.isfinite(generated).reshape(
+        generated.shape[0], -1
+    ).all(dim=1)
+    valid_mask = input_finite & generated_finite
+    skipped = []
+    for local_index in (~valid_mask).nonzero(
+        as_tuple=False
+    ).detach().cpu().flatten().tolist():
+        video_index = int(sequence_indices[local_index])
+        reason = (
+            "input trajectory contains non-finite values"
+            if not bool(input_finite[local_index])
+            else "generated trajectory contains non-finite values"
+        )
+        print(
+            f"[aux-metrics] skipping video_index={video_index}: {reason}"
+        )
+        skipped.append({
+            "video_index": video_index,
+            "reason": reason,
+        })
+    return x[valid_mask], generated[valid_mask], skipped
 
 def eval_ddlp_im_metric(model, device, config, timestep_horizon=50, val_mode='val', eval_dir='./',
                         cond_steps=10,
@@ -109,10 +199,28 @@ def eval_ddlp_im_metric(model, device, config, timestep_horizon=50, val_mode='va
     ssims = []
     psnrs = []
     lpipss = []
+    skipped_trajectories = []
+    valid_trajectories = 0
     for i, batch in enumerate(tqdm(dataloader)):
         x = batch[0][:, :timestep_horizon].to(device)
+        sequence_indices = list(range(
+            i * batch_size,
+            i * batch_size + x.shape[0],
+        ))
         with torch.no_grad():
-            generated = model.sample(x, cond_steps=cond_steps, num_steps=timestep_horizon - cond_steps)
+            x, generated, skipped = _sample_valid_auxiliary_trajectories(
+                model,
+                x,
+                cond_steps=cond_steps,
+                num_steps=timestep_horizon - cond_steps,
+                sequence_indices=sequence_indices,
+            )
+            skipped_trajectories.extend(skipped)
+            if generated is None:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                continue
+            valid_trajectories += int(x.shape[0])
             generated = generated.clamp(0, 1)
             assert x.shape[1] == generated.shape[1], "prediction and gt frames shape don't match"
             target_frames = x[:, cond_steps:].reshape(
@@ -138,24 +246,30 @@ def eval_ddlp_im_metric(model, device, config, timestep_horizon=50, val_mode='va
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    if 'ssim' in metrics:
-        ssims = torch.cat(ssims, dim=0)
-        mean_ssim = ssims.mean().data.cpu().item()
-        std_ssim = ssims.std().data.cpu().item()
-        results['ssim'] = mean_ssim
-        results['ssim_std'] = std_ssim
-    if 'psnr' in metrics:
-        psnrs = torch.cat(psnrs, dim=0)
-        mean_psnr = psnrs.mean().data.cpu().item()
-        std_psnr = psnrs.std().data.cpu().item()
-        results['psnr'] = mean_psnr
-        results['psnr_std'] = std_psnr
-    if 'lpips' in metrics:
-        lpipss = torch.cat(lpipss, dim=0)
-        mean_lpips = lpipss.mean().data.cpu().item()
-        std_lpips = lpipss.std().data.cpu().item()
-        results['lpips'] = mean_lpips
-        results['lpips_std'] = std_lpips
+    metric_values = {
+        "ssim": ssims,
+        "psnr": psnrs,
+        "lpips": lpipss,
+    }
+    for metric_name in metrics:
+        values = metric_values[metric_name]
+        if values:
+            values = torch.cat(values, dim=0)
+            results[metric_name] = values.mean().data.cpu().item()
+            results[f"{metric_name}_std"] = values.std().data.cpu().item()
+        else:
+            results[metric_name] = float("nan")
+            results[f"{metric_name}_std"] = float("nan")
+
+    results["num_valid_trajectories"] = valid_trajectories
+    results["num_skipped_trajectories"] = len(skipped_trajectories)
+    results["skipped_trajectories"] = skipped_trajectories
+    if skipped_trajectories:
+        print(
+            "[aux-metrics] completed after skipping "
+            f"{len(skipped_trajectories)} invalid trajectories; "
+            f"evaluated {valid_trajectories}"
+        )
 
     # save results
     path_to_conf = os.path.join(eval_dir, 'last_val_image_metrics.json')

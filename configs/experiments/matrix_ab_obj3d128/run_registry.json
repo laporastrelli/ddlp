@@ -1,0 +1,33 @@
+{
+  "description": "Matched scratch OBJ3D128 Cell-A/Cell-B comparison. Native OBJ3D dataset, capacity, loss, and schedule settings are retained; dynamics begin at epoch 15 by explicit experiment request.",
+  "base_config": "/data2/users/lr4617/ddlp/configs/obj3d128.json",
+  "dataset_root": "/vol/bitbucket/lr4617/datasets/OBJ3D",
+  "runs": [
+    {
+      "cell": "A_legacy_no_depth_no_transparency_matched",
+      "prior_type": "legacy",
+      "seed": 0,
+      "config": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_ab_obj3d128/A_legacy_no_depth_no_transparency_matched/seed_0.json",
+      "smoke_config": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_ab_obj3d128/smoke/A_legacy_no_depth_no_transparency_matched/seed_0.json",
+      "output_dir": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/obj3d128/A_legacy_no_depth_no_transparency_matched/seed_0/stage1",
+      "initialization": "scratch",
+      "num_epochs": 150,
+      "start_dyn_epoch": 15,
+      "num_processes": 2,
+      "requested_global_batch_size": 4
+    },
+    {
+      "cell": "B_native_delta_no_depth_no_transparency_full_history",
+      "prior_type": "position_only_native_delta",
+      "seed": 0,
+      "config": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_ab_obj3d128/B_native_delta_no_depth_no_transparency_full_history/seed_0.json",
+      "smoke_config": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/configs/experiments/matrix_ab_obj3d128/smoke/B_native_delta_no_depth_no_transparency_full_history/seed_0.json",
+      "output_dir": "/vol/bitbucket/lr4617/ddlp_minimal_equivariant/outputs/matrix_a_g/obj3d128/B_native_delta_no_depth_no_transparency_full_history/seed_0/stage1",
+      "initialization": "scratch",
+      "num_epochs": 150,
+      "start_dyn_epoch": 15,
+      "num_processes": 2,
+      "requested_global_batch_size": 4
+    }
+  ]
+}

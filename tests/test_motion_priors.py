@@ -10,6 +10,7 @@ from modules.motion_priors.base import (
     pixel_to_normalized_coordinates,
 )
 from modules.motion_priors.absolute import (
+    AllForegroundPairBiasNativeDeltaPrior,
     PositionOnlyNativeDeltaPrior,
     PositionVelocityNativeDeltaPrior,
     ScaleContentPairBiasNativeDeltaPrior,
@@ -17,6 +18,8 @@ from modules.motion_priors.absolute import (
     ScaleConditionedNativeDeltaPrior,
     ScalePairBiasNativeDeltaPrior,
     StaticPairAttentionBias,
+    TemporalAllForegroundPairBiasNativeDeltaPrior,
+    TemporalPairAttentionBias,
 )
 from modules.motion_priors.collision import FreeCollisionPositionPrior
 from modules.motion_priors.factory import (
@@ -706,6 +709,34 @@ def _scale_content_pair_bias_native_delta(**kwargs):
     return ScaleContentPairBiasNativeDeltaPrior(**defaults)
 
 
+def _all_foreground_pair_bias_native_delta(**kwargs):
+    defaults = dict(
+        block_size=5,
+        image_size=64,
+        hidden_dim=32,
+        n_head=4,
+        n_layer=2,
+        content_dim=3,
+        pair_bias_hidden_dim=16,
+    )
+    defaults.update(kwargs)
+    return AllForegroundPairBiasNativeDeltaPrior(**defaults)
+
+
+def _temporal_all_foreground_pair_bias_native_delta(**kwargs):
+    defaults = dict(
+        block_size=5,
+        image_size=64,
+        hidden_dim=32,
+        n_head=4,
+        n_layer=2,
+        content_dim=3,
+        pair_bias_hidden_dim=16,
+    )
+    defaults.update(kwargs)
+    return TemporalAllForegroundPairBiasNativeDeltaPrior(**defaults)
+
+
 def _activate_pair_bias_prior(prior):
     with torch.no_grad():
         prior.pair_bias_encoder.network[-1].weight.normal_(std=0.2)
@@ -732,6 +763,171 @@ def test_static_pair_attention_bias_is_symmetric_bounded_and_off_diagonal():
         bias.diagonal(dim1=-2, dim2=-1),
         torch.zeros(2, 4, 3),
     )
+
+
+def test_temporal_pair_attention_bias_is_symmetric_bounded_and_off_diagonal():
+    torch.manual_seed(48)
+    encoder = TemporalPairAttentionBias(
+        attribute_dim=3,
+        hidden_dim=16,
+        n_head=4,
+        symmetric=True,
+        max_abs=1.25,
+    )
+    with torch.no_grad():
+        encoder.network[-1].weight.normal_(std=0.5)
+        encoder.network[-1].bias.normal_(std=0.5)
+    bias = encoder(torch.randn(2, 5, 3, 3))
+    assert bias.shape == (2, 4, 3, 5, 3, 5)
+    assert torch.allclose(bias, bias.permute(0, 1, 4, 5, 2, 3))
+    assert bias.abs().max() <= 1.250001
+    for particle in range(3):
+        assert torch.equal(
+            bias[:, :, particle, :, particle, :],
+            torch.zeros(2, 4, 5, 5),
+        )
+
+
+def test_temporal_pair_attention_bias_adds_signed_depth_direction():
+    encoder = TemporalPairAttentionBias(
+        attribute_dim=3,
+        hidden_dim=4,
+        n_head=1,
+        symmetric=True,
+        max_abs=1.25,
+        directional_depth_index=2,
+        directional_max_abs=0.75,
+    )
+    with torch.no_grad():
+        encoder.directional_network[0].weight.zero_()
+        encoder.directional_network[0].bias.zero_()
+        encoder.directional_network[0].weight[0, -1] = 1.0
+        encoder.directional_network[-1].weight.zero_()
+        encoder.directional_network[-1].bias.zero_()
+        encoder.directional_network[-1].weight[0, 0] = 1.0
+    attributes = torch.tensor(
+        [[[[0.0, 0.0, -1.0], [0.0, 0.0, 1.0]]]]
+    )
+    total, symmetric, directional = encoder.forward_components(attributes)
+    assert torch.count_nonzero(symmetric) == 0
+    assert torch.equal(total, directional)
+    assert directional.abs().max() <= 0.750001
+    assert not torch.equal(
+        directional[:, :, 0, :, 1, :],
+        directional[:, :, 1, :, 0, :],
+    )
+    assert torch.count_nonzero(
+        directional[:, :, 0, :, 0, :]
+    ) == 0
+
+
+def test_temporal_all_foreground_pair_bias_contract_and_causality():
+    torch.manual_seed(84)
+    prior = _temporal_all_foreground_pair_bias_native_delta().eval()
+    q = torch.randn(2, 5, 3, 2).tanh()
+    attributes = torch.randn(2, 5, 3, 7)
+    with pytest.raises(ValueError, match="requires pair_attributes"):
+        prior(q)
+    with pytest.raises(ValueError, match=r"\[B,T,K,7\]"):
+        prior(q, pair_attributes=attributes[:, :-1])
+    initial = prior(q, pair_attributes=attributes)
+    assert initial["diagnostics"]["pair_attention_bias"].shape == (
+        2,
+        4,
+        3,
+        5,
+        3,
+        5,
+    )
+    assert torch.count_nonzero(
+        initial["diagnostics"]["pair_attention_bias"]
+    ) == 0
+    assert prior.pair_bias_encoder.directional_depth_index == 5
+    assert (
+        prior.pair_bias_encoder.directional_network[0].in_features
+        == 15
+    )
+    assert initial["diagnostics"][
+        "pair_attention_bias_directional_depth"
+    ].shape == initial["diagnostics"]["pair_attention_bias"].shape
+
+    _activate_pair_bias_prior(prior)
+    changed_q = q.clone()
+    changed_attributes = attributes.clone()
+    changed_q[:, -1] += 0.5
+    changed_attributes[:, -1] += 2.0
+    original = prior(q, pair_attributes=attributes)["mu"]
+    changed = prior(
+        changed_q,
+        pair_attributes=changed_attributes,
+    )["mu"]
+    assert torch.allclose(
+        original[:, :-1],
+        changed[:, :-1],
+        atol=1e-6,
+        rtol=1e-6,
+    )
+
+
+def test_temporal_all_foreground_pair_bias_is_permutation_equivariant():
+    torch.manual_seed(85)
+    prior = _temporal_all_foreground_pair_bias_native_delta().eval()
+    _activate_pair_bias_prior(prior)
+    q = torch.randn(2, 5, 3, 2).tanh()
+    attributes = torch.randn(2, 5, 3, 7)
+    permutation = torch.tensor([2, 0, 1])
+    output = prior(q, pair_attributes=attributes)["mu"]
+    permuted = prior(
+        q[:, :, permutation],
+        pair_attributes=attributes[:, :, permutation],
+    )["mu"]
+    assert torch.allclose(
+        permuted,
+        output[:, :, permutation],
+        atol=1e-6,
+        rtol=1e-6,
+    )
+
+
+def test_all_foreground_pair_bias_requires_expected_attribute_shape():
+    prior = _all_foreground_pair_bias_native_delta()
+    q = torch.randn(2, 5, 3, 2).tanh()
+    with pytest.raises(ValueError, match="all-foreground attributes"):
+        prior(q)
+    with pytest.raises(ValueError, match=r"\[B,K,7\]"):
+        prior(q, pair_attributes=torch.randn(2, 3, 6))
+    output = prior(q, pair_attributes=torch.randn(2, 3, 7))
+    assert output["diagnostics"]["pair_attention_bias"].shape == (
+        2,
+        4,
+        3,
+        3,
+    )
+    assert torch.count_nonzero(
+        output["diagnostics"]["pair_attention_bias"]
+    ) == 0
+
+
+def test_all_foreground_pair_bias_is_permutation_equivariant_and_detached():
+    torch.manual_seed(83)
+    prior = _all_foreground_pair_bias_native_delta().eval()
+    _activate_pair_bias_prior(prior)
+    q = torch.randn(2, 5, 3, 2).tanh()
+    attributes = torch.randn(2, 3, 7, requires_grad=True)
+    permutation = torch.tensor([2, 0, 1])
+    output = prior(q, pair_attributes=attributes)["mu"]
+    permuted = prior(
+        q[:, :, permutation],
+        pair_attributes=attributes[:, permutation],
+    )["mu"]
+    assert torch.allclose(
+        permuted,
+        output[:, :, permutation],
+        atol=1e-6,
+        rtol=1e-6,
+    )
+    output.square().mean().backward()
+    assert attributes.grad is None
 
 
 @pytest.mark.parametrize(
@@ -984,6 +1180,16 @@ def test_pair_bias_native_delta_remains_causal():
             "scale_content_attention_bias_native_delta",
             "scale_content_pair_bias_native_delta",
             ScaleContentPairBiasNativeDeltaPrior,
+        ),
+        (
+            "all_fg_pair_bias_native_delta",
+            "all_foreground_pair_bias_native_delta",
+            AllForegroundPairBiasNativeDeltaPrior,
+        ),
+        (
+            "temporal_all_fg_pair_bias_native_delta",
+            "temporal_all_foreground_pair_bias_native_delta",
+            TemporalAllForegroundPairBiasNativeDeltaPrior,
         ),
     ],
 )

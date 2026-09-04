@@ -577,6 +577,162 @@ class StaticPairAttentionBias(nn.Module):
         return bias.permute(0, 3, 1, 2).contiguous()
 
 
+class TemporalPairAttentionBias(nn.Module):
+    """Build bounded per-head biases between pairs of attribute tokens.
+
+    The input descriptor is token-wise, ``c[t, i]``.  Consequently the
+    returned bias can distinguish both the query time/particle ``(t, i)``
+    and key time/particle ``(r, j)``.  As in the static B+ adapter, the
+    sum/absolute-difference representation is symmetric under exchanging
+    the two complete tokens.  When ``directional_depth_index`` is supplied,
+    a second ordered MLP receives ``[c_receiver, c_sender,
+    d_receiver-d_sender]``.  Same-particle interactions are left to the
+    native temporal attention path.
+    """
+
+    def __init__(
+        self,
+        *,
+        attribute_dim,
+        hidden_dim,
+        n_head,
+        symmetric=True,
+        max_abs=1.0,
+        directional_depth_index=None,
+        directional_max_abs=1.0,
+    ):
+        super().__init__()
+        self.attribute_dim = int(attribute_dim)
+        self.hidden_dim = int(hidden_dim)
+        self.n_head = int(n_head)
+        self.symmetric = bool(symmetric)
+        self.max_abs = float(max_abs)
+        self.directional_depth_index = (
+            None
+            if directional_depth_index is None
+            else int(directional_depth_index)
+        )
+        self.directional_max_abs = float(directional_max_abs)
+        if self.attribute_dim < 1:
+            raise ValueError("attribute_dim must be positive")
+        if self.hidden_dim < 1:
+            raise ValueError("hidden_dim must be positive")
+        if self.n_head < 1:
+            raise ValueError("n_head must be positive")
+        if self.max_abs <= 0.0:
+            raise ValueError("max_abs must be positive")
+        if self.directional_depth_index is not None:
+            if not 0 <= self.directional_depth_index < self.attribute_dim:
+                raise ValueError(
+                    "directional_depth_index must identify an attribute "
+                    f"dimension, got {self.directional_depth_index} for "
+                    f"attribute_dim={self.attribute_dim}"
+                )
+            if self.directional_max_abs <= 0.0:
+                raise ValueError("directional_max_abs must be positive")
+
+        self.network = nn.Sequential(
+            nn.Linear(2 * self.attribute_dim, self.hidden_dim),
+            nn.GELU(),
+            nn.Linear(self.hidden_dim, self.n_head),
+        )
+        # B++ starts as the native B prior and learns the new path gradually.
+        nn.init.zeros_(self.network[-1].weight)
+        nn.init.zeros_(self.network[-1].bias)
+        if self.directional_depth_index is None:
+            self.directional_network = None
+        else:
+            self.directional_network = nn.Sequential(
+                nn.Linear(
+                    2 * self.attribute_dim + 1,
+                    self.hidden_dim,
+                ),
+                nn.GELU(),
+                nn.Linear(self.hidden_dim, self.n_head),
+            )
+            nn.init.zeros_(self.directional_network[-1].weight)
+            nn.init.zeros_(self.directional_network[-1].bias)
+
+    def forward_components(self, attributes):
+        if (
+            attributes.ndim != 4
+            or attributes.shape[-1] != self.attribute_dim
+        ):
+            raise ValueError(
+                "Expected temporal attributes [B,T,K,"
+                f"{self.attribute_dim}], got {tuple(attributes.shape)}"
+            )
+        particles = attributes.shape[2]
+        # Transformer attention is laid out [B,H,K,T,K,T], so build the
+        # receiver/sender token grid in that order.
+        particle_major = attributes.permute(0, 2, 1, 3)
+        receiver = particle_major[:, :, :, None, None, :]
+        sender = particle_major[:, None, None, :, :, :]
+        if self.symmetric:
+            pair_features = torch.cat(
+                [
+                    receiver + sender,
+                    (receiver - sender).abs(),
+                ],
+                dim=-1,
+            )
+        else:
+            receiver, sender = torch.broadcast_tensors(receiver, sender)
+            pair_features = torch.cat([receiver, sender], dim=-1)
+        raw_bias = self.network(pair_features)
+        symmetric_bias = self.max_abs * torch.tanh(raw_bias)
+        if self.directional_network is None:
+            directional_bias = torch.zeros_like(symmetric_bias)
+        else:
+            receiver_full, sender_full = torch.broadcast_tensors(
+                receiver, sender
+            )
+            depth_slice = slice(
+                self.directional_depth_index,
+                self.directional_depth_index + 1,
+            )
+            signed_depth_difference = (
+                receiver_full[..., depth_slice]
+                - sender_full[..., depth_slice]
+            )
+            directional_features = torch.cat(
+                [
+                    receiver_full,
+                    sender_full,
+                    signed_depth_difference,
+                ],
+                dim=-1,
+            )
+            directional_bias = self.directional_max_abs * torch.tanh(
+                self.directional_network(directional_features)
+            )
+        off_diagonal = (
+            ~torch.eye(
+                particles,
+                device=attributes.device,
+                dtype=torch.bool,
+            )
+        ).view(1, particles, 1, particles, 1, 1)
+        off_diagonal = off_diagonal.to(dtype=symmetric_bias.dtype)
+        symmetric_bias = symmetric_bias * off_diagonal
+        directional_bias = directional_bias * off_diagonal
+
+        def attention_layout(value):
+            return value.permute(0, 5, 1, 2, 3, 4).contiguous()
+
+        symmetric_bias = attention_layout(symmetric_bias)
+        directional_bias = attention_layout(directional_bias)
+        return (
+            symmetric_bias + directional_bias,
+            symmetric_bias,
+            directional_bias,
+        )
+
+    def forward(self, attributes):
+        total_bias, _, _ = self.forward_components(attributes)
+        return total_bias
+
+
 class _PairBiasNativeDeltaPrior(PositionOnlyNativeDeltaPrior):
     """Shared q-only residual path with a static particle-pair bias adapter."""
 
@@ -886,5 +1042,222 @@ class ScaleContentPairBiasNativeDeltaPrior(
                 "scale_norm": scale_norm,
                 "content_static": content,
                 "content_pair_bias_normalized": content_norm,
+            },
+        )
+
+
+class AllForegroundPairBiasNativeDeltaPrior(
+    _PairBiasNativeDeltaPrior
+):
+    """Q-only native-delta prior with an all-foreground pair bias.
+
+    ``pair_attributes`` contains the static, normalized concatenation of
+    scale, appearance, depth, and object-on/transparency attributes.  It is
+    deliberately assembled outside this module so teacher-forced training
+    and autoregressive rollout share exactly the same burn-in summary.
+    """
+
+    requires_pair_attributes = True
+
+    def __init__(
+        self,
+        *,
+        block_size,
+        image_size=64,
+        hidden_dim=128,
+        n_head=4,
+        n_layer=3,
+        dropout=0.0,
+        max_delta=1.0,
+        std_min_px=0.1,
+        std_init_px=0.5,
+        std_max_px=4.0,
+        content_dim,
+        pair_bias_hidden_dim=64,
+        pair_bias_symmetric=True,
+        pair_bias_max_abs=1.0,
+        pair_bias_num_layers=2,
+        pair_bias_detach_static=True,
+        pair_bias_content_norm="layernorm",
+    ):
+        self.content_dim = int(content_dim)
+        if self.content_dim < 1:
+            raise ValueError(
+                "AllForegroundPairBiasNativeDeltaPrior requires "
+                "content_dim >= 1"
+            )
+        self.pair_attribute_dim = self.content_dim + 4
+        self.pair_bias_content_norm = str(
+            pair_bias_content_norm
+        ).strip().lower()
+        if self.pair_bias_content_norm != "layernorm":
+            raise ValueError(
+                "AllForegroundPairBiasNativeDeltaPrior requires "
+                "pair_bias_content_norm='layernorm' because its external "
+                "attribute builder uses per-slot layer normalization"
+            )
+        super().__init__(
+            pair_attribute_dim=self.pair_attribute_dim,
+            block_size=block_size,
+            image_size=image_size,
+            hidden_dim=hidden_dim,
+            n_head=n_head,
+            n_layer=n_layer,
+            dropout=dropout,
+            max_delta=max_delta,
+            std_min_px=std_min_px,
+            std_init_px=std_init_px,
+            std_max_px=std_max_px,
+            pair_bias_hidden_dim=pair_bias_hidden_dim,
+            pair_bias_symmetric=pair_bias_symmetric,
+            pair_bias_max_abs=pair_bias_max_abs,
+            pair_bias_num_layers=pair_bias_num_layers,
+            pair_bias_detach_static=pair_bias_detach_static,
+        )
+
+    def forward(
+        self,
+        q_history,
+        *,
+        scale=None,
+        content=None,
+        pair_attributes=None,
+        environment_tokens=None,
+    ):
+        del scale, content, environment_tokens
+        self._validate_q_history(q_history)
+        attributes = self._validate_static_attribute(
+            pair_attributes,
+            name="all-foreground attributes",
+            q_history=q_history,
+            feature_dim=self.pair_attribute_dim,
+        )
+        if self.pair_bias_detach_static:
+            attributes = attributes.detach()
+        return self._predict_with_pair_bias(
+            q_history,
+            attributes,
+            diagnostics={
+                "pair_attributes_static": attributes,
+            },
+        )
+
+
+class TemporalAllForegroundPairBiasNativeDeltaPrior(
+    AllForegroundPairBiasNativeDeltaPrior
+):
+    """B++: native-delta motion with token-wise foreground pair biases.
+
+    ``pair_attributes[b, t, i]`` contains the contemporaneous scale,
+    appearance, depth, and presence descriptor for the position token
+    ``q_history[b, t, i]``.  The total bias is the sum of the symmetric
+    token-pair term and an ordered depth-aware term using the signed
+    normalized-depth difference.  Autoregressive sampling must therefore
+    alternate one motion step with one attribute step;
+    ``ObjectDynamicsDLP.sample`` implements that protocol when it sees the
+    marker below.
+    """
+
+    requires_temporal_pair_attributes = True
+    requires_interleaved_attribute_rollout = True
+
+    def __init__(
+        self,
+        *,
+        pair_bias_hidden_dim=64,
+        pair_bias_symmetric=True,
+        pair_bias_max_abs=1.0,
+        pair_bias_directional_max_abs=1.0,
+        **kwargs,
+    ):
+        super().__init__(
+            pair_bias_hidden_dim=pair_bias_hidden_dim,
+            pair_bias_symmetric=pair_bias_symmetric,
+            pair_bias_max_abs=pair_bias_max_abs,
+            **kwargs,
+        )
+        self.pair_bias_encoder = TemporalPairAttentionBias(
+            attribute_dim=self.pair_attribute_dim,
+            hidden_dim=pair_bias_hidden_dim,
+            n_head=self.transformer.blocks[0].attn.n_head,
+            symmetric=pair_bias_symmetric,
+            max_abs=pair_bias_max_abs,
+            directional_depth_index=2 + self.content_dim,
+            directional_max_abs=pair_bias_directional_max_abs,
+        )
+
+    def _predict_with_pair_bias(
+        self,
+        q_history,
+        attributes,
+        diagnostics,
+    ):
+        (
+            pair_attention_bias,
+            symmetric_bias,
+            directional_bias,
+        ) = self.pair_bias_encoder.forward_components(attributes)
+        pair_diagnostics = {
+            **diagnostics,
+            "pair_attention_bias": pair_attention_bias,
+            "pair_attention_bias_symmetric": symmetric_bias,
+            "pair_attention_bias_directional_depth": directional_bias,
+            "pair_attention_bias_abs_mean": (
+                pair_attention_bias.abs().mean()
+            ),
+            "pair_attention_bias_abs_max": (
+                pair_attention_bias.abs().amax()
+            ),
+        }
+        return self._predict_from_hidden(
+            q_history,
+            self.input_projection(q_history),
+            diagnostics=pair_diagnostics,
+            particle_attention_bias=pair_attention_bias,
+            attention_bias_start_layer=self.pair_bias_start_layer,
+        )
+
+    def forward(
+        self,
+        q_history,
+        *,
+        scale=None,
+        content=None,
+        pair_attributes=None,
+        environment_tokens=None,
+    ):
+        del scale, content, environment_tokens
+        self._validate_q_history(q_history)
+        expected = (
+            q_history.shape[0],
+            q_history.shape[1],
+            q_history.shape[2],
+            self.pair_attribute_dim,
+        )
+        if pair_attributes is None:
+            raise ValueError(
+                "Temporal all-foreground pair-bias prior requires "
+                f"pair_attributes with shape {expected}"
+            )
+        if (
+            pair_attributes.ndim != 4
+            or tuple(pair_attributes.shape) != expected
+        ):
+            raise ValueError(
+                "Expected temporal all-foreground attributes "
+                f"[B,T,K,{self.pair_attribute_dim}] matching q_history, "
+                f"got {tuple(pair_attributes.shape)} for "
+                f"q_history {tuple(q_history.shape)}"
+            )
+        attributes = (
+            pair_attributes.detach()
+            if self.pair_bias_detach_static
+            else pair_attributes
+        )
+        return self._predict_with_pair_bias(
+            q_history,
+            attributes,
+            diagnostics={
+                "pair_attributes_history": attributes,
             },
         )

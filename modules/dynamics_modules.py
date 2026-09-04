@@ -137,10 +137,11 @@ class CausalParticleSelfAttention(nn.Module):
                 bias_t = bias_t.view(1, bias_t.shape[1], 1, T, 1, T)
                 att = att + bias_t
         if particle_attention_bias is not None:
-            if particle_attention_bias.ndim != 4:
+            if particle_attention_bias.ndim not in {4, 6}:
                 raise ValueError(
-                    "particle_attention_bias must have shape "
-                    f"[B,H,N,N], got {tuple(particle_attention_bias.shape)}"
+                    "particle_attention_bias must have shape [B,H,N,N] "
+                    "or [B,H,N,T,N,T], got "
+                    f"{tuple(particle_attention_bias.shape)}"
                 )
             if particle_attention_bias.shape[0] != B:
                 raise ValueError(
@@ -153,22 +154,26 @@ class CausalParticleSelfAttention(nn.Module):
                     "particle_attention_bias head dimension must be 1 or "
                     f"{self.n_head}, got {particle_attention_bias.shape[1]}"
                 )
-            if tuple(particle_attention_bias.shape[2:]) != (N, N):
+            expected_tail = (
+                (N, N)
+                if particle_attention_bias.ndim == 4
+                else (N, T, N, T)
+            )
+            if tuple(particle_attention_bias.shape[2:]) != expected_tail:
                 raise ValueError(
-                    "particle_attention_bias particle dimensions must "
-                    f"match {(N, N)}, got "
+                    "particle_attention_bias trailing dimensions must "
+                    f"match {expected_tail}, got "
                     f"{tuple(particle_attention_bias.shape[2:])}"
                 )
             particle_attention_bias = particle_attention_bias.to(
                 device=att.device,
                 dtype=att.dtype,
             )
-            att = (
-                att
-                + particle_attention_bias[
+            if particle_attention_bias.ndim == 4:
+                particle_attention_bias = particle_attention_bias[
                     :, :, :, None, :, None
                 ]
-            )
+            att = att + particle_attention_bias
         att = att.masked_fill(self.mask[:, :, :, :T, :, :T] == 0, float('-inf'))
         att = att.view(B, -1, N * T, N * T)  # (B, nh, N * T, N * T)
         att = F.softmax(att, dim=-1)

@@ -47,6 +47,7 @@ def parse_args():
         ),
     )
     parser.add_argument("--cells", nargs="+", default=["A", "B"])
+    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--stage", default="stage1")
     parser.add_argument(
         "--checkpoint",
@@ -358,9 +359,20 @@ def _resolve_checkpoint(run_dir, checkpoint):
     checkpoint = str(checkpoint)
     saves = run_dir / "saves"
     aliases = {
-        "last": ["stage1_native_last.pth", "stage2_rollout_last.pth"],
-        "best": ["stage1_native_best.pth", "stage2_rollout_best.pth"],
-        "best_lpips": ["stage1_native_best_lpips.pth"],
+        "last": [
+            "stage1_native_last.pth",
+            "stage1_sparse_ms_last.pth",
+            "stage2_rollout_last.pth",
+        ],
+        "best": [
+            "stage1_native_best.pth",
+            "stage1_sparse_ms_best.pth",
+            "stage2_rollout_best.pth",
+        ],
+        "best_lpips": [
+            "stage1_native_best_lpips.pth",
+            "stage1_sparse_ms_best_lpips.pth",
+        ],
         "stage2_last": ["stage2_rollout_last.pth"],
         "stage2_best": ["stage2_rollout_best.pth"],
     }
@@ -758,7 +770,7 @@ def _collect_cell_rollout(
     get_video_dataset,
     slot_selection,
 ):
-    run_dir = args.run_root / cell / "seed_0" / args.stage
+    run_dir = args.run_root / cell / f"seed_{args.seed}" / args.stage
     config = _load_config(run_dir)
     checkpoint_path = _resolve_checkpoint(run_dir, args.checkpoint)
     evaluation_dataset_root = (
