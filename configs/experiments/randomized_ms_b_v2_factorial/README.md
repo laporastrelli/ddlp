@@ -21,9 +21,10 @@ position, and detached posterior attributes are rendered at the sampled prior
 position. A re-entry anchor is also initialized by the current predictive
 mean; ordinary consecutive anchors use the previous posterior tracking state.
 
-All continuations use the single-GPU trainer. The Accelerate trainer rejects
-interleaved configs because it does not yet provide correct DDP synchronization
-for the iterative shooting graph.
+The original matched-trunk commands below retain the single-GPU trainer for
+reproducibility. The Accelerate trainer now supports the complete interleaved
+objective through a DDP-wrapped outer training module; the separate
+`randomized_ms_b_v2_independent_2x2` experiment uses that path on Bluejay.
 
 ## 1. Train the common trunks through epoch 14
 
