@@ -50,7 +50,16 @@ from utils.model_config import (
     object_dynamics_model_kwargs,
     proposal_context_log_message,
 )
-from utils.interleaved_shooting import validate_interleaved_config
+from utils.interleaved_shooting import (
+    shooting_activation_fraction,
+    stratified_shooting_batch_mask,
+    validate_interleaved_config,
+)
+from utils.rng_state import capture_rng_state, restore_rng_state
+from utils.stage1_training_objective import (
+    Stage1TrainingObjective,
+    unwrap_stage1_model,
+)
 from eval.eval_model import evaluate_validation_elbo_dyn, animate_trajectory_ddlp
 from eval.eval_gen_metrics import eval_ddlp_im_metric
 from accelerate import Accelerator, DistributedDataParallelKwargs
@@ -58,6 +67,127 @@ from accelerate import Accelerator, DistributedDataParallelKwargs
 matplotlib.use("Agg")
 torch.backends.cudnn.benchmark = False
 torch.backends.cudnn.deterministic = True
+
+
+_SHOOTING_DIAGNOSTIC_KEYS = (
+    'shooting_position_anchor_kl',
+    'shooting_attribute_kl',
+    'shooting_attribute_kl_scale',
+    'shooting_attribute_kl_content',
+    'shooting_attribute_kl_background',
+    'shooting_prior_frame_rec',
+    'shooting_posterior_frame_rec',
+    'shooting_dynamic_discount_sum',
+    'shooting_anchor_discount_sum',
+    'shooting_attribute_discount_sum',
+    'shooting_reconstruction_denominator',
+    'loss_position_bound',
+    'shooting_schedule_active',
+    'shooting_grad_posterior',
+    'shooting_grad_decoder',
+    'shooting_grad_position_prior',
+    'shooting_grad_attribute_prior',
+)
+
+
+def _named_gradient_norm(model, prefixes):
+    squared = None
+    for name, parameter in model.named_parameters():
+        if parameter.grad is None or not name.startswith(prefixes):
+            continue
+        value = parameter.grad.detach().float().square().sum()
+        squared = value if squared is None else squared + value
+    if squared is None:
+        return torch.zeros((), device=next(model.parameters()).device)
+    return squared.sqrt()
+
+
+def _shooting_gradient_norms(model):
+    return {
+        'shooting_grad_posterior': _named_gradient_norm(
+            model,
+            (
+                'fg_module.particle_attribute_enc.',
+                'fg_module.particle_features_enc.',
+                'bg_module.bg_cnn_enc.',
+                'bg_module.bg_enc.',
+            ),
+        ),
+        'shooting_grad_decoder': _named_gradient_norm(
+            model,
+            (
+                'fg_module.object_dec.',
+                'bg_module.latent_to_feat_map.',
+                'bg_module.dec.',
+            ),
+        ),
+        'shooting_grad_position_prior': _named_gradient_norm(
+            model, ('position_dyn_module.',)
+        ),
+        'shooting_grad_attribute_prior': _named_gradient_norm(
+            model, ('attribute_dyn_module.',)
+        ),
+    }
+
+
+def _distributed_mean_values(accelerator, values):
+    """Rank-average scalar diagnostics with one collective per batch."""
+    keys = list(values)
+    local_values = []
+    for key in keys:
+        value = values[key]
+        if not torch.is_tensor(value):
+            value = torch.tensor(float(value), device=accelerator.device)
+        local_values.append(value.detach().float().mean())
+    local = torch.stack(local_values).reshape(1, -1)
+    gathered = accelerator.gather(local)
+    means = gathered.mean(dim=0).cpu().tolist()
+    return dict(zip(keys, means))
+
+
+def _gather_rng_states(accelerator):
+    """Collect each rank's process RNG state at an epoch boundary."""
+    local_state = capture_rng_state()
+    if accelerator.num_processes == 1:
+        return [local_state]
+    if not torch.distributed.is_initialized():
+        raise RuntimeError("distributed RNG gathering requires a process group")
+    states = [None] * accelerator.num_processes
+    torch.distributed.all_gather_object(states, local_state)
+    return states
+
+
+def _restore_rank_rng_state(checkpoint, accelerator, *, required):
+    states = checkpoint.get('rng_state_by_rank')
+    if states is None:
+        if required:
+            raise ValueError(
+                "This distributed resume requires rng_state_by_rank"
+            )
+        return False
+    if len(states) != accelerator.num_processes:
+        raise ValueError(
+            "checkpoint RNG rank count does not match this launch: "
+            f"{len(states)} != {accelerator.num_processes}"
+        )
+    restore_rng_state(states[accelerator.process_index])
+    return True
+
+
+def _checkpoint_payload(
+    model, optimizer, scheduler, *, epoch, iteration, optimizer_step,
+    rng_state_by_rank, metadata,
+):
+    return {
+        'model_state_dict': model.state_dict(),
+        'optimizer_state_dict': optimizer.state_dict(),
+        'scheduler_state_dict': scheduler.state_dict(),
+        'epoch': int(epoch),
+        'iteration': int(iteration),
+        'optimizer_step': int(optimizer_step),
+        'rng_state_by_rank': rng_state_by_rank,
+        **metadata,
+    }
 
 
 def build_model_from_config(config):
@@ -81,15 +211,13 @@ def train_ddlp(
             raise ValueError("num_epochs_override must be positive")
         config['num_epochs'] = num_epochs_override
     shooting_config = validate_interleaved_config(config)
-    if shooting_config["probabilistic_regime"] == "interleaved":
-        raise RuntimeError(
-            "Interleaved shooting is implemented only in train_ddlp.py. "
-            "Use experiments/run_matrix.py --trainer single; the Accelerate "
-            "trainer previously ignored the interleaved objective."
-        )
+    probabilistic_regime = shooting_config["probabilistic_regime"]
+    interleaved_training = probabilistic_regime == "interleaved"
+    training_stage = shooting_config["training_stage"]
     dynamics_mode_cfg = str(config.get('dynamics_mode', 'scheduled')).strip().lower()
     find_unused_parameters = (
-        config['start_dyn_epoch'] > 0
+        interleaved_training
+        or config['start_dyn_epoch'] > 0
         or not config['train_enc_prior']
         or dynamics_mode_cfg == 'none'
     )
@@ -113,6 +241,15 @@ def train_ddlp(
         config.get('train_animation_horizon', animation_horizon)
     )
     validation_horizon = int(config.get('validation_horizon', animation_horizon))
+    configured_num_processes = config.get('accelerate_num_processes')
+    if (
+        configured_num_processes is not None
+        and int(configured_num_processes) != accelerator.num_processes
+    ):
+        raise ValueError(
+            "Accelerate process count does not match the experiment config: "
+            f"{accelerator.num_processes} != {configured_num_processes}"
+        )
     distributed_batch = resolve_distributed_batch(
         config, accelerator.num_processes
     )
@@ -199,12 +336,11 @@ def train_ddlp(
     sequence_encoder_mode = str(config.get('sequence_encoder_mode', 'legacy')).strip().lower()
     dynamics_mode = str(config.get('dynamics_mode', 'scheduled')).strip().lower()
     deterministic_model = bool(config.get('deterministic_model', False))
-    training_stage = str(
-        config.get('training_stage', 'native_ddlp')
-    ).strip().lower()
-    if training_stage not in {'native_ddlp', 'stage1'}:
+    if training_stage not in {
+        'native_ddlp', 'stage1', 'sparse_variational_multiple_shooting'
+    }:
         raise ValueError(
-            "train_ddlp_accelerate.py implements Stage 1 native DDLP training. "
+            "train_ddlp_accelerate.py implements Stage 1 DDLP training. "
             "Use train_prior_rollout.py for Stage 2."
         )
     posterior_stochastic_start_epoch = config.get(
@@ -394,11 +530,14 @@ def train_ddlp(
             raise ValueError("position_prior_lag must be at least 2")
         if latent_overshooting_beta < 0:
             raise ValueError("latent_overshooting_beta must be non-negative")
-    train_sequence_length = (
-        timestep_horizon_extended + 1
-        if latent_overshooting_enabled
-        else timestep_horizon + 1
-    )
+    if interleaved_training:
+        train_sequence_length = int(shooting_config["train_sequence_length"])
+    else:
+        train_sequence_length = (
+            timestep_horizon_extended + 1
+            if latent_overshooting_enabled
+            else timestep_horizon + 1
+        )
 
     # load data
     dataset = get_video_dataset(
@@ -442,16 +581,19 @@ def train_ddlp(
 
     # optimizer and scheduler
     optimizer = optim.Adam(model.get_parameters(), lr=lr, betas=adam_betas, eps=adam_eps, weight_decay=weight_decay)
-    # accelerate baking
+    if interleaved_training:
+        model = Stage1TrainingObjective(model, shooting_config)
+    # Accelerate/DDP must wrap the outer objective for iterative shooting.
     model, optimizer, dataloader = accelerator.prepare(model, optimizer, dataloader)
     scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=scheduler_gamma, verbose=True)
     train_start_epoch = 0
     resume_iteration = None
+    resume_optimizer_step = None
 
     if load_model and pretrained_path is not None:
         try:
             checkpoint = torch.load(pretrained_path, map_location=accelerator.device)
-            unwrapped_model = accelerator.unwrap_model(model)
+            unwrapped_model = unwrap_stage1_model(accelerator, model)
             if checkpoint_load_mode == 'weights_only':
                 state_dict = (
                     checkpoint['model_state_dict']
@@ -487,6 +629,7 @@ def train_ddlp(
                     unwrapped_model.reset_position_logvar_outputs()
                 train_start_epoch = 0
                 resume_iteration = None
+                resume_optimizer_step = None
                 print("loaded checkpoint weights only; training state was reset")
                 print(f"initialized new keys: {incompatible.missing_keys}")
                 if skipped_shape_mismatch:
@@ -500,25 +643,58 @@ def train_ddlp(
                         f"{skipped_missing_target}"
                     )
             else:
-                resume_metadata = validate_native_full_resume_checkpoint(
-                    checkpoint,
-                    path=pretrained_path,
-                )
+                if interleaved_training:
+                    required = {
+                        'model_state_dict', 'optimizer_state_dict',
+                        'scheduler_state_dict', 'epoch', 'iteration',
+                        'optimizer_step', 'training_stage',
+                        'probabilistic_regime', 'accelerate_num_processes',
+                    }
+                    missing = sorted(required.difference(checkpoint))
+                    if missing:
+                        raise ValueError(
+                            f"{pretrained_path} is missing resume state: {missing}"
+                        )
+                    if checkpoint['probabilistic_regime'] != 'interleaved':
+                        raise ValueError(
+                            "interleaved training requires an interleaved checkpoint"
+                        )
+                    if checkpoint['training_stage'] != training_stage:
+                        raise ValueError(
+                            "interleaved checkpoint training stage does not match"
+                        )
+                    if int(checkpoint['accelerate_num_processes']) != accelerator.num_processes:
+                        raise ValueError(
+                            "resume must use the checkpoint's original rank count"
+                        )
+                    checkpoint_epoch = int(checkpoint['epoch'])
+                    resume_iteration = int(checkpoint['iteration'])
+                    train_start_epoch = checkpoint_epoch + 1
+                    resume_optimizer_step = checkpoint.get('optimizer_step')
+                else:
+                    resume_metadata = validate_native_full_resume_checkpoint(
+                        checkpoint,
+                        path=pretrained_path,
+                    )
+                    checkpoint_epoch = resume_metadata['saved_epoch']
+                    train_start_epoch = resume_metadata['resume_epoch']
+                    resume_iteration = resume_metadata['iteration']
+                    resume_optimizer_step = checkpoint.get('optimizer_step')
                 unwrapped_model.load_state_dict(checkpoint['model_state_dict'])
                 optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
                 scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
-                checkpoint_epoch = resume_metadata['saved_epoch']
-                train_start_epoch = resume_metadata['resume_epoch']
-                resume_iteration = resume_metadata['iteration']
-                print(f"loaded complete checkpoint from epoch {checkpoint_epoch}")
-                print(
-                    "restored optimization state: "
-                    f"iteration={resume_iteration}, "
-                    f"optimizer_lrs={resume_metadata['optimizer_lrs']}, "
-                    f"scheduler_last_epoch="
-                    f"{resume_metadata['scheduler_last_epoch']}, "
-                    f"scheduler_step_count="
-                    f"{resume_metadata['scheduler_step_count']}"
+                restored_rng = _restore_rank_rng_state(
+                    checkpoint,
+                    accelerator,
+                    required=(
+                        interleaved_training
+                        and bool(config.get('require_rng_state_on_resume', False))
+                    ),
+                )
+                accelerator.print(
+                    f"loaded complete checkpoint from epoch {checkpoint_epoch}; "
+                    f"iteration={resume_iteration}; "
+                    f"rank_rng_restored={restored_rng}"
                 )
         except Exception as exc:
             raise RuntimeError(
@@ -537,6 +713,14 @@ def train_ddlp(
     losses_kl_obj_on = []
     losses_latent_overshooting = []
     losses_latent_overshooting_weight = []
+    losses_shooting_anchor_kl = []
+    losses_shooting_anchor_displacement = []
+    losses_shooting_num_future_anchors = []
+    losses_shooting_num_prior_frames = []
+    losses_shooting_num_blocks = []
+    shooting_epoch_diagnostics = {
+        key: [] for key in _SHOOTING_DIAGNOSTIC_KEYS
+    }
 
     # initialize validation statistics
     valid_loss = best_valid_loss = 1e8
@@ -564,12 +748,27 @@ def train_ddlp(
     else:
         resumed_dyn_epochs = max(0, train_start_epoch - start_epoch)
         iteration = resumed_dyn_epochs * iter_per_epoch
+    if resume_optimizer_step is not None:
+        optimizer_step = int(resume_optimizer_step)
+    else:
+        optimizer_step = train_start_epoch * iter_per_epoch
+
+    checkpoint_metadata = {
+        'training_stage': training_stage,
+        'probabilistic_regime': probabilistic_regime,
+        'accelerate_num_processes': accelerator.num_processes,
+    }
+    if interleaved_training:
+        checkpoint_metadata['shooting_config'] = dict(shooting_config)
+    checkpoint_alias_prefix = (
+        'stage1_sparse_ms' if interleaved_training else 'stage1_native'
+    )
 
     if train_start_epoch >= num_epochs:
         accelerator.print(f"checkpoint already reached epoch {train_start_epoch - 1}, "
                           f"which is >= num_epochs-1 ({num_epochs - 1}). nothing to train.")
         accelerator.wait_for_everyone()
-        unwrapped_model = accelerator.unwrap_model(model)
+        unwrapped_model = unwrap_stage1_model(accelerator, model)
         return unwrapped_model
 
     if train_start_epoch > 0:
@@ -598,7 +797,7 @@ def train_ddlp(
         )
         proposal_freeze_active = epoch_state.proposal_freeze_active
         if proposal_freeze_epoch is not None:
-            unwrapped_for_freeze = accelerator.unwrap_model(model)
+            unwrapped_for_freeze = unwrap_stage1_model(accelerator, model)
             freeze_status = unwrapped_for_freeze.set_proposal_freeze(
                 freeze=proposal_freeze_active,
                 target=proposal_freeze_target,
@@ -628,7 +827,26 @@ def train_ddlp(
         batch_losses_kl_obj_on = []
         batch_losses_latent_overshooting = []
         batch_losses_latent_overshooting_weight = []
+        batch_losses_shooting_anchor_kl = []
+        batch_losses_shooting_anchor_displacement = []
+        batch_losses_shooting_num_future_anchors = []
+        batch_losses_shooting_num_prior_frames = []
+        batch_losses_shooting_num_blocks = []
+        batch_shooting_diagnostics = {
+            key: [] for key in _SHOOTING_DIAGNOSTIC_KEYS
+        }
+        batch_shooting_schedule_groups = {
+            'K1': [], 'K2': [], 'L2': [], 'L3': [],
+        }
         batch_psnrs = []
+        shooting_fraction_epoch = (
+            shooting_activation_fraction(shooting_config, epoch)
+            if interleaved_training and epoch_state.run_dynamics
+            else 0.0
+        )
+        shooting_batch_mask = stratified_shooting_batch_mask(
+            len(dataloader), shooting_fraction_epoch
+        )
 
         optimizer.zero_grad()
         pbar = tqdm(iterable=dataloader, disable=not accelerator.is_local_main_process)
@@ -665,53 +883,105 @@ def train_ddlp(
             run_dynamics = epoch_state.run_dynamics
             beta_dyn_epoch = epoch_state.beta_dyn
 
+            if interleaved_training:
+                # Branch choices must be identical on every DDP rank.
+                bg_draw = random.Random(
+                    seed + epoch * 1_000_003 + batch_index + 97_409
+                ).random()
+            else:
+                bg_draw = np.random.rand()
             apply_bg_shuffle = (
                 use_bg_shuffle and
                 (not use_sequence_shared_bg) and
                 epoch >= bg_shuffle_start_epoch and
-                np.random.rand() < bg_shuffle_prob
+                bg_draw < bg_shuffle_prob
             )
-            # forward pass
-            model_output = model(x, x_prior=x_prior, deterministic=deterministic_this_epoch,
-                                 warmup=epoch_state.warmup_active, noisy=noisy, bg_masks_from_fg=False,
-                                 forward_dyn=run_dynamics, train_enc_prior=train_enc_prior,
-                                 num_static_frames=num_static_frames, apply_bg_shuffle=apply_bg_shuffle,
-                                 use_tracking_encoder=use_tracking_encoder, run_dynamics=run_dynamics,
-                                 offset_scale=offset_scale,
-                                 proposal_context_indices=proposal_context_indices,
-                                 proposal_context_aggregate=proposal_context_aggregate,
-                                 proposal_context_scale_source=proposal_context_scale_source)
-            # calculate loss
-            unwrapped_model = accelerator.unwrap_model(model)
+            unwrapped_model = unwrap_stage1_model(accelerator, model)
             if run_dynamics:
-                discount = iteration / torch.tensor(max_iterations_per_step, device=x.device)
+                discount = iteration / torch.tensor(
+                    max_iterations_per_step, device=x.device
+                )
                 discount = discount.clamp(0.0, 1.0)
                 if is_accumulation_boundary:
                     iteration += 1
-                all_losses = unwrapped_model.calc_elbo(
-                    x, model_output, warmup=epoch_state.warmup_active,
-                    beta_kl=beta_kl, beta_dyn=beta_dyn_epoch,
-                    beta_rec=beta_rec, kl_balance=kl_balance,
-                    dynamic_discount=discount,
+            else:
+                discount = torch.zeros(
+                    size=(timestep_horizon,), device=x.device
+                )
+
+            if interleaved_training and run_dynamics:
+                x = x_full[:, :train_sequence_length].contiguous()
+                x_prior = x
+                shooting_schedule_seed = (
+                    int(shooting_config.get('shooting_schedule_seed', seed))
+                    + epoch * 1_000_003
+                    + batch_index
+                )
+                model_output, all_losses = model(
+                    objective_mode='interleaved',
+                    video=x,
+                    deterministic=deterministic_this_epoch,
+                    warmup=epoch_state.warmup_active,
+                    noisy=noisy,
+                    train_enc_prior=train_enc_prior,
+                    num_static_frames=num_static_frames,
+                    apply_bg_shuffle=apply_bg_shuffle,
+                    offset_scale=offset_scale,
+                    beta_kl=beta_kl,
+                    beta_dyn=beta_dyn_epoch,
+                    beta_rec=beta_rec,
+                    beta_dyn_rec=beta_dyn_rec,
+                    kl_balance=kl_balance,
                     recon_loss_type=recon_loss_type,
                     recon_loss_func=recon_loss_func,
-                    beta_dyn_rec=beta_dyn_rec,
-                    num_static=num_static_frames,
-                    noisy=noisy,
+                    schedule_seed=shooting_schedule_seed,
+                    shooting_active=shooting_batch_mask[batch_index],
+                    dynamic_discount=discount,
+                    proposal_context_indices=proposal_context_indices,
+                    proposal_context_aggregate=proposal_context_aggregate,
+                    proposal_context_scale_source=proposal_context_scale_source,
                 )
             else:
-                discount_factor = 0.0
-                discount = discount_factor * torch.ones(size=(timestep_horizon,), device=x.device)
-
-                all_losses = unwrapped_model.calc_elbo_static(
-                    x, model_output, warmup=epoch_state.warmup_active,
-                    beta_kl=beta_kl, beta_dyn=beta_dyn,
-                    beta_rec=beta_rec, kl_balance=kl_balance,
-                    dynamic_discount=discount,
-                    recon_loss_type=recon_loss_type,
-                    recon_loss_func=recon_loss_func,
+                model_output = model(
+                    x,
+                    x_prior=x_prior,
+                    deterministic=deterministic_this_epoch,
+                    warmup=epoch_state.warmup_active,
                     noisy=noisy,
+                    bg_masks_from_fg=False,
+                    forward_dyn=run_dynamics,
+                    train_enc_prior=train_enc_prior,
+                    num_static_frames=num_static_frames,
+                    apply_bg_shuffle=apply_bg_shuffle,
+                    use_tracking_encoder=use_tracking_encoder,
+                    run_dynamics=run_dynamics,
+                    offset_scale=offset_scale,
+                    proposal_context_indices=proposal_context_indices,
+                    proposal_context_aggregate=proposal_context_aggregate,
+                    proposal_context_scale_source=proposal_context_scale_source,
                 )
+                if run_dynamics:
+                    all_losses = unwrapped_model.calc_elbo(
+                        x, model_output, warmup=epoch_state.warmup_active,
+                        beta_kl=beta_kl, beta_dyn=beta_dyn_epoch,
+                        beta_rec=beta_rec, kl_balance=kl_balance,
+                        dynamic_discount=discount,
+                        recon_loss_type=recon_loss_type,
+                        recon_loss_func=recon_loss_func,
+                        beta_dyn_rec=beta_dyn_rec,
+                        num_static=num_static_frames,
+                        noisy=noisy,
+                    )
+                else:
+                    all_losses = unwrapped_model.calc_elbo_static(
+                        x, model_output, warmup=epoch_state.warmup_active,
+                        beta_kl=beta_kl, beta_dyn=beta_dyn,
+                        beta_rec=beta_rec, kl_balance=kl_balance,
+                        dynamic_discount=discount,
+                        recon_loss_type=recon_loss_type,
+                        recon_loss_func=recon_loss_func,
+                        noisy=noisy,
+                    )
 
             latent_overshooting_weight = 0.0
             latent_overshooting_loss = torch.zeros(
@@ -786,11 +1056,18 @@ def train_ddlp(
 
             loss = all_losses['loss']
             accelerator.backward(loss / accumulation_group_size)
+            if (
+                interleaved_training
+                and run_dynamics
+                and int(shooting_config.get('shooting_objective_version', 1)) == 2
+            ):
+                all_losses.update(_shooting_gradient_norms(unwrapped_model))
             if is_accumulation_boundary:
                 # torch.nn.utils.clip_grad_norm_(model.module.fg_module.prior.parameters(), 0.1)
                 optimizer.step()
                 optimizer.zero_grad()
                 optimizer_steps_this_run += 1
+                optimizer_step += 1
                 reached_max_train_steps = (
                     max_train_steps is not None
                     and optimizer_steps_this_run >= max_train_steps
@@ -838,22 +1115,97 @@ def train_ddlp(
             mu_tot = z_base + mu_offset
             logvar_tot = logvar_offset
             # log
-            batch_psnrs.append(psnr.data.cpu().item())
-            batch_losses.append(loss.data.cpu().item())
-            batch_losses_rec.append(loss_rec.data.cpu().item())
-            batch_losses_kl.append(loss_kl.data.cpu().item())
-            batch_losses_kl_kp.append(loss_kl_kp.data.cpu().item())
-            batch_losses_kl_feat.append(loss_kl_feat.data.cpu().item())
-            batch_losses_kl_dyn.append(loss_kl_dyn.data.cpu().item())
-            batch_losses_kl_scale.append(loss_kl_scale.data.cpu().item())
-            batch_losses_kl_depth.append(loss_kl_depth.data.cpu().item())
-            batch_losses_kl_obj_on.append(loss_kl_obj_on.data.cpu().item())
+            metric_tensors = {
+                'psnr': psnr,
+                'loss': loss,
+                'loss_rec': loss_rec,
+                'kl': loss_kl,
+                'loss_kl_kp': loss_kl_kp,
+                'loss_kl_feat': loss_kl_feat,
+                'kl_dyn': loss_kl_dyn,
+                'loss_kl_scale': loss_kl_scale,
+                'loss_kl_depth': loss_kl_depth,
+                'loss_kl_obj_on': loss_kl_obj_on,
+                'latent_overshooting_kl': loss_latent_overshooting,
+                'latent_overshooting_weight': (
+                    latent_overshooting_weight_tensor
+                ),
+            }
+            if interleaved_training and run_dynamics:
+                metric_tensors.update(
+                    {
+                        'shooting_anchor_kl': all_losses['shooting_anchor_kl'],
+                        'shooting_anchor_displacement': (
+                            all_losses['shooting_anchor_displacement']
+                        ),
+                        'shooting_num_future_anchors': (
+                            all_losses['shooting_num_future_anchors']
+                        ),
+                        'shooting_num_prior_frames': (
+                            all_losses['shooting_num_prior_frames']
+                        ),
+                        'shooting_num_blocks': all_losses.get(
+                            'shooting_num_blocks',
+                            torch.zeros((), device=x.device, dtype=loss.dtype),
+                        ),
+                    }
+                )
+                metric_tensors.update(
+                    {
+                        key: all_losses[key]
+                        for key in _SHOOTING_DIAGNOSTIC_KEYS
+                        if key in all_losses
+                    }
+                )
+            metrics = _distributed_mean_values(accelerator, metric_tensors)
+            batch_psnrs.append(metrics['psnr'])
+            batch_losses.append(metrics['loss'])
+            batch_losses_rec.append(metrics['loss_rec'])
+            batch_losses_kl.append(metrics['kl'])
+            batch_losses_kl_kp.append(metrics['loss_kl_kp'])
+            batch_losses_kl_feat.append(metrics['loss_kl_feat'])
+            batch_losses_kl_dyn.append(metrics['kl_dyn'])
+            batch_losses_kl_scale.append(metrics['loss_kl_scale'])
+            batch_losses_kl_depth.append(metrics['loss_kl_depth'])
+            batch_losses_kl_obj_on.append(metrics['loss_kl_obj_on'])
             batch_losses_latent_overshooting.append(
-                loss_latent_overshooting.data.cpu().item()
+                metrics['latent_overshooting_kl']
             )
             batch_losses_latent_overshooting_weight.append(
-                latent_overshooting_weight_tensor.data.cpu().item()
+                metrics['latent_overshooting_weight']
             )
+            if interleaved_training and run_dynamics:
+                batch_losses_shooting_anchor_kl.append(
+                    metrics['shooting_anchor_kl']
+                )
+                batch_losses_shooting_anchor_displacement.append(
+                    metrics['shooting_anchor_displacement']
+                )
+                batch_losses_shooting_num_future_anchors.append(
+                    metrics['shooting_num_future_anchors']
+                )
+                batch_losses_shooting_num_prior_frames.append(
+                    metrics['shooting_num_prior_frames']
+                )
+                batch_losses_shooting_num_blocks.append(
+                    metrics['shooting_num_blocks']
+                )
+                for key in _SHOOTING_DIAGNOSTIC_KEYS:
+                    if key in metrics:
+                        batch_shooting_diagnostics[key].append(metrics[key])
+                if bool(model_output.get('shooting_schedule_active', False)):
+                    blocks = model_output.get('shooting_blocks', [])
+                    block_count_key = f'K{len(blocks)}'
+                    if block_count_key in batch_shooting_schedule_groups:
+                        batch_shooting_schedule_groups[
+                            block_count_key
+                        ].append(metrics['loss'])
+                    for block_length in {length for _, length in blocks}:
+                        length_key = f'L{block_length}'
+                        if length_key in batch_shooting_schedule_groups:
+                            batch_shooting_schedule_groups[length_key].append(
+                                metrics['loss']
+                            )
             # progress bar
             if epoch < warmup_epoch:
                 pbar.set_description_str(f'epoch #{epoch} (warmup)')
@@ -890,6 +1242,31 @@ def train_ddlp(
             if batch_losses_latent_overshooting_weight
             else 0.0
         )
+        losses_shooting_anchor_kl.append(
+            np.mean(batch_losses_shooting_anchor_kl)
+            if batch_losses_shooting_anchor_kl else 0.0
+        )
+        losses_shooting_anchor_displacement.append(
+            np.mean(batch_losses_shooting_anchor_displacement)
+            if batch_losses_shooting_anchor_displacement else 0.0
+        )
+        losses_shooting_num_future_anchors.append(
+            np.mean(batch_losses_shooting_num_future_anchors)
+            if batch_losses_shooting_num_future_anchors else 0.0
+        )
+        losses_shooting_num_prior_frames.append(
+            np.mean(batch_losses_shooting_num_prior_frames)
+            if batch_losses_shooting_num_prior_frames else 0.0
+        )
+        losses_shooting_num_blocks.append(
+            np.mean(batch_losses_shooting_num_blocks)
+            if batch_losses_shooting_num_blocks else 0.0
+        )
+        for key in _SHOOTING_DIAGNOSTIC_KEYS:
+            values = batch_shooting_diagnostics[key]
+            shooting_epoch_diagnostics[key].append(
+                float(np.mean(values)) if values else 0.0
+            )
         if len(batch_psnrs) > 0:
             psnrs.append(np.mean(batch_psnrs))
         # scheduler
@@ -911,6 +1288,53 @@ def train_ddlp(
                 f'position_prior_lag: {position_prior_lag}, '
                 f'timestep_horizon_extended: {timestep_horizon_extended}\n'
             )
+        if interleaved_training:
+            diag = {
+                key: shooting_epoch_diagnostics[key][-1]
+                for key in _SHOOTING_DIAGNOSTIC_KEYS
+            }
+            active_count = int(round(sum(
+                batch_shooting_diagnostics['shooting_schedule_active']
+            )))
+            empty_count = (
+                len(batch_shooting_diagnostics['shooting_schedule_active'])
+                - active_count
+            )
+            grouped = {
+                key: (float(np.mean(values)) if values else float('nan'))
+                for key, values in batch_shooting_schedule_groups.items()
+            }
+            log_str += (
+                'shooting anchor KL/displacement: '
+                f'{losses_shooting_anchor_kl[-1]:.3f} / '
+                f'{losses_shooting_anchor_displacement[-1]:.3f}, '
+                f'prior frames: {losses_shooting_num_prior_frames[-1]:.2f}, '
+                f'future anchors: {losses_shooting_num_future_anchors[-1]:.2f}, '
+                f'blocks: {losses_shooting_num_blocks[-1]:.2f}, '
+                f'optimizer_step: {optimizer_step}\n'
+                'shooting v2 rec prior/posterior: '
+                f'{diag["shooting_prior_frame_rec"]:.3f} / '
+                f'{diag["shooting_posterior_frame_rec"]:.3f}, '
+                'KL position/attributes: '
+                f'{diag["shooting_position_anchor_kl"]:.3f} / '
+                f'{diag["shooting_attribute_kl"]:.3f}, '
+                f'position bound: {diag["loss_position_bound"]:.6f}\n'
+                'shooting v2 active/discount sums/rec denominator: '
+                f'{diag["shooting_schedule_active"]:.3f} / '
+                f'{diag["shooting_dynamic_discount_sum"]:.3f} / '
+                f'{diag["shooting_anchor_discount_sum"]:.3f} / '
+                f'{diag["shooting_attribute_discount_sum"]:.3f} / '
+                f'{diag["shooting_reconstruction_denominator"]:.1f}\n'
+                'shooting v2 gradients posterior/decoder/position/attribute: '
+                f'{diag["shooting_grad_posterior"]:.3f} / '
+                f'{diag["shooting_grad_decoder"]:.3f} / '
+                f'{diag["shooting_grad_position_prior"]:.3f} / '
+                f'{diag["shooting_grad_attribute_prior"]:.3f}\n'
+                f'shooting v2 executed shooting/empty batches: '
+                f'{active_count} / {empty_count}; loss K1/K2/L2/L3: '
+                f'{grouped["K1"]:.3f} / {grouped["K2"]:.3f} / '
+                f'{grouped["L2"]:.3f} / {grouped["L3"]:.3f}\n'
+            )
         if proposal_freeze_epoch is not None:
             log_str += (
                 f'proposal_freeze: active={proposal_freeze_active}, '
@@ -925,7 +1349,7 @@ def train_ddlp(
                    f' best: {best_valid_loss:.3f} @ epoch: {best_valid_epoch}\n'
         if obj_on is not None:
             log_str += f'obj_on max: {obj_on.max()}, obj_on min: {obj_on.min()}\n'
-            unwrapped_model = accelerator.unwrap_model(model)
+            unwrapped_model = unwrap_stage1_model(accelerator, model)
             scale_norm = unwrapped_model.fg_module._scale_logits_to_norm(mu_scale)
             scale_decode_norm = unwrapped_model.fg_module._scale_logits_to_norm(z_scale_decode)
             log_str += f'scale max: {scale_norm.max()}, scale min: {scale_norm.min()}\n'
@@ -960,7 +1384,7 @@ def train_ddlp(
             log_line(log_dir, log_str)
         # wait an unwrap model
         accelerator.wait_for_everyone()
-        unwrapped_model = accelerator.unwrap_model(model)
+        unwrapped_model = unwrap_stage1_model(accelerator, model)
 
         if reached_max_train_steps:
             accelerator.print(
@@ -1050,19 +1474,6 @@ def train_ddlp(
                         fg_residual[:max_imgs * 2, -3:]
                     ], dim=0).data.cpu(), '{}/image_obj_{}.jpg'.format(fig_dir, epoch),
                     nrow=8, pad_value=1)
-                checkpoint = {
-                    'model_state_dict': unwrapped_model.state_dict(),
-                    'optimizer_state_dict': optimizer.state_dict(),
-                    'scheduler_state_dict': scheduler.state_dict(),
-                    'epoch': epoch,
-                    'iteration': iteration,
-                    'training_stage': 'native_ddlp',
-                }
-                accelerator.save(checkpoint, os.path.join(save_dir, f'{ds}_ddlp{run_prefix}.pth'))
-                accelerator.save(
-                    checkpoint,
-                    os.path.join(save_dir, 'stage1_native_last.pth'),
-                )
             if epoch >= start_epoch:
                 animate_trajectory_ddlp(unwrapped_model, config, epoch, device=accelerator.device, fig_dir=fig_dir,
                                         timestep_horizon=train_animation_horizon, num_trajetories=1,
@@ -1093,56 +1504,92 @@ def train_ddlp(
                     log_line(log_dir, log_str)
                 best_valid_loss = valid_loss
                 best_valid_epoch = epoch
-                checkpoint = {
-                    'model_state_dict': unwrapped_model.state_dict(),
-                    'optimizer_state_dict': optimizer.state_dict(),
-                    'scheduler_state_dict': scheduler.state_dict(),
-                    'epoch': epoch,
-                    'iteration': iteration,
-                    'training_stage': 'native_ddlp',
-                }
-                accelerator.save(checkpoint,
-                                 os.path.join(save_dir, f'{ds}_ddlp{run_prefix}_best.pth'))
+                best_rng_states = _gather_rng_states(accelerator)
+                checkpoint = _checkpoint_payload(
+                    unwrapped_model,
+                    optimizer,
+                    scheduler,
+                    epoch=epoch,
+                    iteration=iteration,
+                    optimizer_step=optimizer_step,
+                    rng_state_by_rank=best_rng_states,
+                    metadata=checkpoint_metadata,
+                )
                 accelerator.save(
                     checkpoint,
-                    os.path.join(save_dir, 'stage1_native_best.pth'),
+                    os.path.join(save_dir, f'{ds}_ddlp{run_prefix}_best.pth'),
+                )
+                accelerator.save(
+                    checkpoint,
+                    os.path.join(
+                        save_dir, f'{checkpoint_alias_prefix}_best.pth'
+                    ),
                 )
             torch.cuda.empty_cache()
             if eval_im_metrics and epoch > 0 and epoch >= start_epoch:
                 if accelerator.is_main_process:
-                    valid_imm_results = eval_ddlp_im_metric(unwrapped_model, accelerator.device, config,
-                                                            timestep_horizon=validation_horizon, val_mode='val',
-                                                            eval_dir=log_dir,
-                                                            cond_steps=validation_cond_steps,
-                                                            batch_size=batch_size)
-                    log_str = f'validation: lpips: {valid_imm_results["lpips"]:.3f}, '
-                    log_str += f'psnr: {valid_imm_results["psnr"]:.3f}, ssim: {valid_imm_results["ssim"]:.3f}\n'
-                    val_lpips = valid_imm_results['lpips']
+                    valid_imm_results = eval_ddlp_im_metric(
+                        unwrapped_model,
+                        accelerator.device,
+                        config,
+                        timestep_horizon=validation_horizon,
+                        val_mode='val',
+                        eval_dir=log_dir,
+                        cond_steps=validation_cond_steps,
+                        batch_size=batch_size,
+                    )
+                    val_lpips = float(valid_imm_results['lpips'])
+                    log_str = (
+                        f'validation: lpips: {val_lpips:.3f}, '
+                        f'psnr: {valid_imm_results["psnr"]:.3f}, '
+                        f'ssim: {valid_imm_results["ssim"]:.3f}\n'
+                    )
                     accelerator.print(log_str)
                     log_line(log_dir, log_str)
-                    if torch.isfinite(torch.tensor(val_lpips)) and (best_val_lpips > val_lpips):
-                        log_str = f'validation lpips updated: {best_val_lpips:.3f} -> {val_lpips:.3f}\n'
+                lpips_tensor = torch.tensor(
+                    val_lpips if accelerator.is_main_process else float('inf'),
+                    device=accelerator.device,
+                )
+                if accelerator.num_processes > 1:
+                    torch.distributed.broadcast(lpips_tensor, src=0)
+                val_lpips = float(lpips_tensor.cpu().item())
+                if torch.isfinite(lpips_tensor) and best_val_lpips > val_lpips:
+                    previous_best = best_val_lpips
+                    best_val_lpips = val_lpips
+                    best_val_lpips_epoch = epoch
+                    best_lpips_rng_states = _gather_rng_states(accelerator)
+                    if accelerator.is_main_process:
+                        log_str = (
+                            f'validation lpips updated: {previous_best:.3f} '
+                            f'-> {val_lpips:.3f}\n'
+                        )
                         accelerator.print(log_str)
                         log_line(log_dir, log_str)
-                        best_val_lpips = val_lpips
-                        best_val_lpips_epoch = epoch
-                        checkpoint = {
-                            'model_state_dict': unwrapped_model.state_dict(),
-                            'optimizer_state_dict': optimizer.state_dict(),
-                            'scheduler_state_dict': scheduler.state_dict(),
-                            'epoch': epoch,
-                            'iteration': iteration,
-                            'training_stage': 'native_ddlp',
-                        }
-                        accelerator.save(checkpoint,
-                                         os.path.join(save_dir, f'{ds}_ddlp{run_prefix}_best_lpips.pth'))
+                        checkpoint = _checkpoint_payload(
+                            unwrapped_model,
+                            optimizer,
+                            scheduler,
+                            epoch=epoch,
+                            iteration=iteration,
+                            optimizer_step=optimizer_step,
+                            rng_state_by_rank=best_lpips_rng_states,
+                            metadata=checkpoint_metadata,
+                        )
                         accelerator.save(
                             checkpoint,
                             os.path.join(
-                                save_dir, 'stage1_native_best_lpips.pth'
+                                save_dir,
+                                f'{ds}_ddlp{run_prefix}_best_lpips.pth',
                             ),
                         )
-                    torch.cuda.empty_cache()
+                        accelerator.save(
+                            checkpoint,
+                            os.path.join(
+                                save_dir,
+                                f'{checkpoint_alias_prefix}_best_lpips.pth',
+                            ),
+                        )
+                torch.cuda.empty_cache()
         valid_losses.append(valid_loss)
         if eval_im_metrics:
             val_lpipss.append(val_lpips)
@@ -1173,20 +1620,51 @@ def train_ddlp(
             plt.savefig(f'{fig_dir}/{run_name}_graph.jpg')
             plt.close('all')
 
+        # Save the rolling checkpoint after validation/metrics so each rank's
+        # restored RNG state matches the start of the next training epoch.
+        accelerator.wait_for_everyone()
+        epoch_rng_states = _gather_rng_states(accelerator)
+        if accelerator.is_main_process:
+            checkpoint = _checkpoint_payload(
+                unwrapped_model,
+                optimizer,
+                scheduler,
+                epoch=epoch,
+                iteration=iteration,
+                optimizer_step=optimizer_step,
+                rng_state_by_rank=epoch_rng_states,
+                metadata=checkpoint_metadata,
+            )
+            accelerator.save(
+                checkpoint,
+                os.path.join(save_dir, f'{ds}_ddlp{run_prefix}.pth'),
+            )
+            accelerator.save(
+                checkpoint,
+                os.path.join(
+                    save_dir, f'{checkpoint_alias_prefix}_last.pth'
+                ),
+            )
+
     accelerator.wait_for_everyone()
-    unwrapped_model = accelerator.unwrap_model(model)
+    unwrapped_model = unwrap_stage1_model(accelerator, model)
+    final_rng_states = _gather_rng_states(accelerator)
     if accelerator.is_main_process:
-        final_checkpoint = {
-            'model_state_dict': unwrapped_model.state_dict(),
-            'optimizer_state_dict': optimizer.state_dict(),
-            'scheduler_state_dict': scheduler.state_dict(),
-            'epoch': last_epoch,
-            'iteration': iteration,
-            'training_stage': 'native_ddlp',
-        }
+        final_checkpoint = _checkpoint_payload(
+            unwrapped_model,
+            optimizer,
+            scheduler,
+            epoch=last_epoch,
+            iteration=iteration,
+            optimizer_step=optimizer_step,
+            rng_state_by_rank=final_rng_states,
+            metadata=checkpoint_metadata,
+        )
         accelerator.save(
             final_checkpoint,
-            os.path.join(save_dir, 'stage1_native_last.pth'),
+            os.path.join(
+                save_dir, f'{checkpoint_alias_prefix}_last.pth'
+            ),
         )
     accelerator.wait_for_everyone()
     return unwrapped_model
